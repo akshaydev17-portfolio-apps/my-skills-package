@@ -10,7 +10,7 @@
   "files": ["lib", "skills", "plugin.json", ".claude-plugin/plugin.json", "cordis.patch.yml", "README.md"],
   "scripts": { "test": "node --test test/*.test.mjs" },
   "engines": { "node": ">=20", "dsh": ">=0.1.0-rc.6" },
-  "repository": { "type": "git", "url": "git+https://github.com/akshayDev17/my-skills-package.git",
+  "repository": { "type": "git", "url": "git+https://github.com/akshaydev17-portfolio-apps/my-skills-package.git",
                   "directory": "packages/portfolio-app" },
   "publishConfig": { "access": "public" },
   "dsh": { "bundle": { "patch": "./cordis.patch.yml" } },

@@ -9,7 +9,7 @@ For each package under `packages/`, on npmjs.com ([Trusted Publishing](https://d
 
 | Field | Value |
 |---|---|
-| Repository | `akshayDev17/my-skills-package` |
+| Repository | `akshaydev17-portfolio-apps/my-skills-package` |
 | Workflow filename | `release.yml` |
 | Package | e.g. `coursework-author` |
 | Allow npm publish | **check it** |

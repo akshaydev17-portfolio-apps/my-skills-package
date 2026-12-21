@@ -20,7 +20,7 @@ this package for you.
 **Claude Code**
 
 ```sh
-claude plugin marketplace add akshayDev17/my-skills-package
+claude plugin marketplace add akshaydev17-portfolio-apps/my-skills-package
 claude plugin install coursework-tutor@akshaydev17-skills
 ```
 
@@ -30,7 +30,7 @@ If you added the marketplace before this skill was released, refresh it first:
 **Codex**
 
 ```sh
-codex plugin marketplace add akshayDev17/my-skills-package
+codex plugin marketplace add akshaydev17-portfolio-apps/my-skills-package
 codex plugin add coursework-tutor@akshaydev17-skills
 ```
 
@@ -43,7 +43,7 @@ dsh plugin --profile web add coursework-tutor
 **Gemini / Antigravity**
 
 ```sh
-agy plugin install https://github.com/akshayDev17/my-skills-package
+agy plugin install https://github.com/akshaydev17-portfolio-apps/my-skills-package
 ```
 
 Then start a new session and ask for it, for example: "Tutor this course with a closed-book student and a teacher."

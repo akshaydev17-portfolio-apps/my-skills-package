@@ -5,7 +5,7 @@
   "description": "Tutor a module-based course with a closed-book student model and an editing teacher model.",
   "author": { "name": "Akshay Prabhakant" },
   "license": "MIT",
-  "homepage": "https://github.com/akshayDev17/my-skills-package",
-  "repository": "https://github.com/akshayDev17/my-skills-package",
+  "homepage": "https://github.com/akshaydev17-portfolio-apps/my-skills-package",
+  "repository": "https://github.com/akshaydev17-portfolio-apps/my-skills-package",
   "keywords": ["coursework", "curriculum", "tutoring", "learnability"]
 }

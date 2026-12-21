@@ -24,14 +24,14 @@ accepts npm as a *plugin* source but not as a *marketplace* source.
 **Claude Code**
 
 ```sh
-claude plugin marketplace add akshayDev17/my-skills-package
+claude plugin marketplace add akshaydev17-portfolio-apps/my-skills-package
 claude plugin install coursework-author@akshaydev17-skills
 ```
 
 **Codex**
 
 ```sh
-codex plugin marketplace add akshayDev17/my-skills-package
+codex plugin marketplace add akshaydev17-portfolio-apps/my-skills-package
 codex plugin add coursework-author@akshaydev17-skills
 ```
 
@@ -44,13 +44,13 @@ dsh plugin --profile web add coursework-author
 **Gemini / Antigravity**
 
 ```sh
-agy plugin install https://github.com/akshayDev17/my-skills-package
+agy plugin install https://github.com/akshaydev17-portfolio-apps/my-skills-package
 ```
 
 `graph-notes` is Claude Code only, and comes from this repo rather than npm:
 
 ```sh
-claude plugin marketplace add akshayDev17/my-skills-package
+claude plugin marketplace add akshaydev17-portfolio-apps/my-skills-package
 claude plugin install graph-notes@akshaydev17-skills
 ```
 
