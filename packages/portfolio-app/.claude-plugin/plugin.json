@@ -4,7 +4,7 @@
   "description": "Bootstrap a sub-app's Cloudflare Access app, D1 database and GitHub production secrets, and check its path is behind Access.",
   "author": { "name": "Akshay Prabhakant" },
   "license": "MIT",
-  "homepage": "https://github.com/akshayDev17/my-skills-package",
-  "repository": "https://github.com/akshayDev17/my-skills-package",
+  "homepage": "https://github.com/akshaydev17-portfolio-apps/my-skills-package",
+  "repository": "https://github.com/akshaydev17-portfolio-apps/my-skills-package",
   "keywords": ["cloudflare", "cloudflare-access", "d1", "github-actions"]
 }

@@ -24,7 +24,7 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/akshayDev17/my-skills-package.git",
+    "url": "git+https://github.com/akshaydev17-portfolio-apps/my-skills-package.git",
     "directory": "plugins/graph-notes"
   },
   "dsh": {

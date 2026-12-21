@@ -5,7 +5,7 @@
   "description": "Audit a codebase for the design decisions and building blocks it uses, find gaps, and judge better choices.",
   "author": { "name": "Akshay Prabhakant" },
   "license": "MIT",
-  "homepage": "https://github.com/akshayDev17/my-skills-package",
-  "repository": "https://github.com/akshayDev17/my-skills-package",
+  "homepage": "https://github.com/akshaydev17-portfolio-apps/my-skills-package",
+  "repository": "https://github.com/akshaydev17-portfolio-apps/my-skills-package",
   "keywords": ["codebase", "audit", "architecture", "design-review", "gap-analysis"]
 }

@@ -43,7 +43,7 @@ no clone. Works in Claude Code only.
 ## Install
 
 ```sh
-claude plugin marketplace add akshayDev17/my-skills-package
+claude plugin marketplace add akshaydev17-portfolio-apps/my-skills-package
 claude plugin install graph-notes@akshaydev17-skills
 ```
 

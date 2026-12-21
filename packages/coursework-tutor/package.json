@@ -8,7 +8,7 @@
   "exports": { ".": "./lib/index.js", "./package.json": "./package.json" },
   "files": ["lib", "skills", "plugin.json", ".claude-plugin/plugin.json", "cordis.patch.yml", "README.md"],
   "engines": { "dsh": ">=0.1.0-rc.6" },
-  "repository": { "type": "git", "url": "git+https://github.com/akshayDev17/my-skills-package.git",
+  "repository": { "type": "git", "url": "git+https://github.com/akshaydev17-portfolio-apps/my-skills-package.git",
                   "directory": "packages/coursework-tutor" },
   "dsh": { "bundle": { "patch": "./cordis.patch.yml" } },
   "keywords": ["coursework", "curriculum", "tutoring", "learnability", "multi-agent"]
