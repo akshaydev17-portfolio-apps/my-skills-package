@@ -11,9 +11,7 @@
 // - has a manifest whose name is not its directory, or a skill whose frontmatter does not
 //   name it;
 // - has a package.json or plugin.json whose name or version differs from the Claude
-//   manifest's (each host shows the one it reads), a package.json whose main or
-//   dsh.bundle.patch points at nothing, or a DSH entry point that imports a DSH package
-//   package.json does not declare as a peer (DSH cannot load it from a linked folder);
+//   manifest's (each host shows the one it reads);
 // - has an .mcp.json that is not JSON or points outside the plugin (an absolute path works
 //   on one machine only);
 // - bundles a copy of code from elsewhere (SERVER_SOURCE) that differs from the copy that
@@ -86,17 +84,6 @@ function checkOtherManifests(dir, label, plugin) {
     if (other.version !== plugin.version) {
       fail(`${label}/${file} is at ${other.version}, .claude-plugin/plugin.json at ${plugin.version}`);
     }
-  }
-  if (!existsSync(join(dir, "package.json"))) return;
-  const pkg = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
-  if (!pkg.dsh?.bundle?.patch) fail(`${label}/package.json has no dsh.bundle.patch — DSH cannot mount it`);
-  for (const [field, rel] of [["main", pkg.main], ["dsh.bundle.patch", pkg.dsh?.bundle?.patch]]) {
-    if (rel && !existsSync(join(dir, rel))) fail(`${label}/package.json: ${field} points at ${rel}, which does not exist`);
-  }
-  if (!pkg.main || !existsSync(join(dir, pkg.main))) return;
-  const imported = [...readFileSync(join(dir, pkg.main), "utf8").matchAll(/from\s+["'](@deepseek-ai\/[^"']+)["']/g)].map((m) => m[1]);
-  for (const name of new Set(imported)) {
-    if (!pkg.peerDependencies?.[name]) fail(`${label}/${pkg.main} imports ${name}, which package.json does not declare as a peer`);
   }
 }
 

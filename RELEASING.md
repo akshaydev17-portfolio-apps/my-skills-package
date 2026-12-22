@@ -84,4 +84,4 @@ is its release. Bump `version` whenever it changes, to the same number in
 `.claude-plugin/plugin.json`, `plugin.json` and `package.json`: copies installed in Claude Code
 update only when that version changes, and DSH shows the one in `package.json`. It is not listed
 in `.agents/plugins/marketplace.json`. `scripts/check-path-plugins.mjs` checks both catalogues
-and that the manifests agree, in CI.
+and that the manifests' names and versions agree, in CI.
