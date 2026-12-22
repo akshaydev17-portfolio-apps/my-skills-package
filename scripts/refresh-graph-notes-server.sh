@@ -45,6 +45,4 @@ cp -R "$work/mcp-server" "$plugin/server"
 } > "$plugin/SERVER_SOURCE"
 
 echo "== copied mcp-server/ at $commit into plugins/graph-notes/server"
-echo "next: put the commit in plugins/graph-notes/README.md, bump the version in"
-echo "      plugins/graph-notes/.claude-plugin/plugin.json, and run"
-echo "      node scripts/check-path-plugins.mjs"
+echo "next: finish the refresh steps in plugins/graph-notes/README.md (from step 3)"
