@@ -72,12 +72,16 @@ publish, and finishes the commit + tag.
    `@scope/<skill>@<semver>`.
 4. Register its trusted publisher (above).
 
-## Claude-only plugins under `plugins/`
+## Plugins under `plugins/`
 
 A plugin under `plugins/` (such as `graph-notes`) has no npm package, tag or release run. Claude
 Code installs it from this repo's default branch, by the path its entry in
-`.claude-plugin/marketplace.json` names (`"source": "./plugins/<plugin>"`). Merging a change to it
-is its release. Bump `version` in its `.claude-plugin/plugin.json` whenever it changes, because
-installed copies update only when that version changes. It is not listed in
-`.agents/plugins/marketplace.json`, and `scripts/check-path-plugins.mjs` checks both catalogues
-in CI.
+`.claude-plugin/marketplace.json` names (`"source": "./plugins/<plugin>"`). DeepSeek Harness
+installs it from the same branch by git address
+(`dsh plugin --profile <profile> add "github:<owner>/<repo>#path:/plugins/<plugin>"`), which
+needs the plugin's `package.json`, `cordis.patch.yml` and `lib/index.js`. Merging a change to it
+is its release. Bump `version` whenever it changes, to the same number in
+`.claude-plugin/plugin.json`, `plugin.json` and `package.json`: copies installed in Claude Code
+update only when that version changes, and DSH shows the one in `package.json`. It is not listed
+in `.agents/plugins/marketplace.json`. `scripts/check-path-plugins.mjs` checks both catalogues
+and that the manifests' names and versions agree, in CI.

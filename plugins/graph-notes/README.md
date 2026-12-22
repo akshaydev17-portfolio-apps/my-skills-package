@@ -1,11 +1,11 @@
-# graph-notes (Claude Code plugin)
+# graph-notes (Claude Code and DeepSeek Harness plugin)
 
-Lets Claude Code read and edit your graphs in the
+Lets Claude Code or DeepSeek Harness (DSH) read and edit your graphs in the
 [graph-notes](https://akshayprabhakant.com/graph) app. A graph is a knowledge graph of notes,
 links and clusters, kept as an Obsidian canvas. The plugin bundles two things:
 
 - **The graph-notes MCP server** (`server/`), a local stdio server (Python, FastMCP) that Claude
-  Code starts from this plugin's `.mcp.json`. Its tools list, read, create, copy and rename
+  Code starts from this plugin's `.mcp.json` and DSH starts from `lib/index.js`. Its tools list, read, create, copy and rename
   graphs; add, change, remove, link and unlink notes; make web-page cards and edit web-page and
   file cards; change links in place; set colours, card borders, shapes and text alignment, and
   link line styles, paths and sides; move and resize notes and boxes; draw, nest, rename, refit,
@@ -27,11 +27,13 @@ links and clusters, kept as an Obsidian canvas. The plugin bundles two things:
   move things, put pictures in notes, build and explain workflows, and undo a change.
 
 The server's code is bundled in the plugin, so you need no access to the graph-notes repo and
-no clone. Works in Claude Code only.
+no clone. Works in Claude Code and in DeepSeek Harness.
 
 ## Requirements
 
-- [Claude Code](https://code.claude.com).
+- [Claude Code](https://code.claude.com), or
+  [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (`dsh`) with `pnpm` and `git`
+  on your `PATH`: `dsh plugin` hands the install to pnpm, which reads this repo through git.
 - [uv](https://docs.astral.sh/uv/). It runs the bundled server, and fetches Python 3.11+ and the
   locked dependencies on first start.
 - [cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/),
@@ -41,6 +43,8 @@ no clone. Works in Claude Code only.
   message.
 
 ## Install
+
+### Claude Code
 
 ```sh
 claude plugin marketplace add akshaydev17-portfolio-apps/my-skills-package
@@ -59,6 +63,51 @@ shell and cannot find `uv`, start it from a terminal or put `uv` in a system pat
 `/usr/local/bin`. The server itself also looks for `cloudflared` in `/opt/homebrew/bin` and
 `/usr/local/bin`.
 
+### DeepSeek Harness
+
+```sh
+dsh plugin --profile web add "github:akshaydev17-portfolio-apps/my-skills-package#path:/plugins/graph-notes"
+```
+
+`web` is the profile the plugin goes into; name the one you run. The plugin is not on npm, so
+the install reads this repo's default branch, and `path:` picks this directory out of it. pnpm
+warns about two missing peers (`@deepseek-ai/dsh-mcp-client` and
+`@deepseek-ai/dsh-skill-filesystem`). That is expected: DSH supplies both itself.
+
+Then start DSH (`dsh web`), or restart it if it was running. To see what loaded:
+
+- In the web app, **Plugins** lists graph-notes under *Installed plugins*, switched on.
+- In a session, typing `/graph` offers the `graph-notes` skill, and the server's tools are
+  there as `mcp__graph-notes__<tool>`.
+- From a terminal, `dsh --profile web --dump-config | grep graph-notes` prints the plugin's
+  entry without starting anything.
+
+DSH starts the server with `uv` when the profile starts, and hands it the `PATH` DSH itself was
+started with, so `uv` has to be on that `PATH`; the server looks for `cloudflared` there and in
+`/opt/homebrew/bin` and `/usr/local/bin`. The first start builds the server's environment,
+which takes a few seconds. The environment goes in `server/.venv` inside
+the installed plugin (`~/.dsh/profiles/web/node_modules/graph-notes`, or under `$DSH_HOME` if
+you set it).
+
+To update to the newest version on the default branch, or to remove the plugin:
+
+```sh
+dsh plugin --profile web update graph-notes
+dsh plugin --profile web remove graph-notes
+```
+
+An update replaces the installed plugin directory, so uv builds the environment again on the
+next start. Restart DSH after either command.
+
+To run the plugin from a checkout instead (to try a change before it merges), give the folder's
+absolute path. DSH links the folder rather than copying it, so the next start runs whatever the
+checkout holds, and the environment is built in the checkout's `server/.venv`, which git
+ignores:
+
+```sh
+dsh plugin --profile web add /absolute/path/to/my-skills-package/plugins/graph-notes
+```
+
 ## Signing in (24 hours)
 
 There is nothing to set up. If there is no saved sign-in, the first tool call opens your browser
@@ -70,6 +119,10 @@ server reuses it. After that, the next call opens the browser again. To sign in 
 cloudflared access login https://akshayprabhakant.com/graph/signin
 ```
 
+In DeepSeek Harness, sign in ahead of time with that command. DSH gives each tool call one
+minute by default, which is less than the five minutes the server waits for a sign-in, so a
+sign-in that takes longer than a minute fails the call that started it.
+
 The session stays in the server's memory and goes only into the request header. It is never
 printed, logged or written anywhere. `GRAPH_NOTES_URL` points the server at another deployment
 of the app.
@@ -78,7 +131,8 @@ of the app.
 
 Ask for what you want, for example "add what we just decided to my `example` graph" or "show me
 the notes in the `reading-list` graph". The tools appear as
-`mcp__plugin_graph-notes_graph-notes__<tool>`.
+`mcp__plugin_graph-notes_graph-notes__<tool>` in Claude Code and as `mcp__graph-notes__<tool>`
+in DeepSeek Harness.
 
 ## How the copy is kept in step with graph-notes
 
@@ -107,16 +161,18 @@ To refresh the copy after a change to the server in graph-notes:
    web app's TypeScript that the picture tests check the server against with node 22.6+),
    replaces `server/` and
    rewrites `SERVER_SOURCE`. It writes nothing into the graph-notes checkout.
-3. Put the new commit in the "Copied from" line above, bump `version` in
-   `.claude-plugin/plugin.json` (installed copies update only when it changes), update the
+3. Put the new commit in the "Copied from" line above, bump `version` to the same number in
+   `.claude-plugin/plugin.json`, `plugin.json` and `package.json` (copies installed in Claude
+   Code update only when it changes, and DSH shows the one in `package.json`), update the
    skill if the tools changed, and run `node scripts/check-path-plugins.mjs`.
-4. Open a PR here. Merging it is the release: the marketplace serves this directory from the
-   default branch, and nothing is published to npm.
+4. Open a PR here. Merging it is the release: Claude Code's marketplace and DSH's install both
+   read this directory from the default branch, and nothing is published to npm.
 
 ## Tests
 
 - `test/test_plugin.py` runs the exact command in `.mcp.json`, with the plugin root and data
-  directory filled in as Claude Code does. A real MCP client talks to it over stdio, and the
+  directory filled in as Claude Code does. (`lib/index.js` starts the same command for DSH, with
+  the server's own folder for the environment; no test here runs DSH.) A real MCP client talks to it over stdio, and the
   server reads a graph from a stand-in app on a local port through a stand-in `cloudflared`.
   CI runs it:
 
@@ -134,8 +190,12 @@ To refresh the copy after a change to the server in graph-notes:
 ## Layout
 
 ```
-.claude-plugin/plugin.json  the plugin manifest
-.mcp.json                   starts server/ with uv from ${CLAUDE_PLUGIN_ROOT}, its environment in ${CLAUDE_PLUGIN_DATA}
+.claude-plugin/plugin.json  the Claude Code manifest
+.mcp.json                   Claude Code: starts server/ with uv from ${CLAUDE_PLUGIN_ROOT}, its environment in ${CLAUDE_PLUGIN_DATA}
+package.json                DSH: what pnpm installs (name, version, files) and where the patch is (dsh.bundle.patch)
+cordis.patch.yml            DSH: adds lib/index.js to the profile it is installed into
+lib/index.js                DSH: serves skills/ and starts server/ with uv, as the MCP server graph-notes
+plugin.json                 the Agent Plugins manifest
 skills/graph-notes/         the skill: what a graph is, and how to edit one well
 server/                     the copy of graph-notes' mcp-server/ (never hand-edited)
 SERVER_SOURCE               the commit server/ was copied from, and a sha256 per file

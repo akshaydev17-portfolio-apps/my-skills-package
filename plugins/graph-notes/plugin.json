@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "graph-notes",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Read and edit your graph-notes graphs (knowledge graphs kept as Obsidian canvases) as notes and links, through a bundled local MCP server that signs in with cloudflared.",
   "author": {
     "name": "Akshay Prabhakant"
