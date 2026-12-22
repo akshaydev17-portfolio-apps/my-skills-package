@@ -30,7 +30,7 @@ const McpClient = {
   apply: mcpApply,
 };
 
-export function apply(ctx) {
+export async function apply(ctx) {
   const root = dirname(fileURLToPath(import.meta.url));
   const skillsDir = join(root, "..", "skills");
   const serverDir = join(root, "..", "server");
@@ -41,7 +41,8 @@ export function apply(ctx) {
     customSkillDirs: [skillsDir],
   });
 
-  ctx.plugin(McpClient, {
+  // Wait for the server's tools: a one-shot (headless) session starts as soon as this returns.
+  await ctx.plugin(McpClient, {
     transport: "stdio",
     serverName: "graph-notes",
     command: "uv",
