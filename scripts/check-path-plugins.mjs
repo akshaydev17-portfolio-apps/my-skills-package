@@ -1,14 +1,19 @@
 #!/usr/bin/env node
-// Checks the Claude-only plugins under plugins/, which the Claude catalogue delivers from
-// a path inside this repo instead of from npm.
+// Checks the plugins under plugins/, which the Claude catalogue delivers from a path inside
+// this repo instead of from npm, and which DeepSeek Harness (DSH) installs from this repo's
+// git address when they carry a package.json.
 //
 // packages/ holds the npm packages every host installs; their checks are
 // check-manifests.mjs and check-marketplace-pins.mjs. A plugin under plugins/ ships no
 // npm package, so nothing else reads it. This fails when one of them:
 // - is missing from .claude-plugin/marketplace.json, or listed at another path, or listed
-//   in the Codex/Antigravity catalogue (which cannot install a Claude plugin from a path);
+//   in the Codex/Antigravity catalogue (which cannot install a plugin from a path);
 // - has a manifest whose name is not its directory, or a skill whose frontmatter does not
 //   name it;
+// - has a package.json or plugin.json whose name or version differs from the Claude
+//   manifest's (each host shows the one it reads), a package.json whose main or
+//   dsh.bundle.patch points at nothing, or a DSH entry point that imports a DSH package
+//   package.json does not declare as a peer (DSH cannot load it from a linked folder);
 // - has an .mcp.json that is not JSON or points outside the plugin (an absolute path works
 //   on one machine only);
 // - bundles a copy of code from elsewhere (SERVER_SOURCE) that differs from the copy that
@@ -71,6 +76,30 @@ function checkCopy(dir, label) {
   }
 }
 
+// The manifests the other hosts read: plugin.json (Agent Plugins) and package.json (DSH,
+// through pnpm). Both are optional; whatever exists must agree with the Claude manifest.
+function checkOtherManifests(dir, label, plugin) {
+  for (const file of ["plugin.json", "package.json"]) {
+    if (!existsSync(join(dir, file))) continue;
+    const other = JSON.parse(readFileSync(join(dir, file), "utf8"));
+    if (other.name !== plugin.name) fail(`${label}/${file} is named "${other.name}", not "${plugin.name}"`);
+    if (other.version !== plugin.version) {
+      fail(`${label}/${file} is at ${other.version}, .claude-plugin/plugin.json at ${plugin.version}`);
+    }
+  }
+  if (!existsSync(join(dir, "package.json"))) return;
+  const pkg = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
+  if (!pkg.dsh?.bundle?.patch) fail(`${label}/package.json has no dsh.bundle.patch — DSH cannot mount it`);
+  for (const [field, rel] of [["main", pkg.main], ["dsh.bundle.patch", pkg.dsh?.bundle?.patch]]) {
+    if (rel && !existsSync(join(dir, rel))) fail(`${label}/package.json: ${field} points at ${rel}, which does not exist`);
+  }
+  if (!pkg.main || !existsSync(join(dir, pkg.main))) return;
+  const imported = [...readFileSync(join(dir, pkg.main), "utf8").matchAll(/from\s+["'](@deepseek-ai\/[^"']+)["']/g)].map((m) => m[1]);
+  for (const name of new Set(imported)) {
+    if (!pkg.peerDependencies?.[name]) fail(`${label}/${pkg.main} imports ${name}, which package.json does not declare as a peer`);
+  }
+}
+
 const dirs = existsSync(join(ROOT, "plugins"))
   ? readdirSync(join(ROOT, "plugins"), { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name).sort()
   : [];
@@ -92,7 +121,9 @@ for (const name of dirs) {
   const entry = claude.find((p) => p.name === name);
   if (!entry) fail(`${CLAUDE} does not list ${name} — Claude Code cannot install it`);
   else if (entry.source !== `./${label}`) fail(`${CLAUDE} delivers ${name} from ${JSON.stringify(entry.source)}, not "./${label}"`);
-  if (agents.some((p) => p.name === name)) fail(`${AGENTS} lists ${name}, a Claude-only plugin`);
+  if (agents.some((p) => p.name === name)) fail(`${AGENTS} lists ${name}, which that catalogue cannot install from a path`);
+
+  checkOtherManifests(dir, label, plugin);
 
   const skills = join(dir, "skills");
   for (const skill of existsSync(skills) ? readdirSync(skills, { withFileTypes: true }).filter((e) => e.isDirectory()) : []) {
