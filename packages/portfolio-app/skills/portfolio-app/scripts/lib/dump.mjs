@@ -23,7 +23,7 @@
 //   3. Rows of different tables do not depend on each other except through foreign keys, and
 //      parents first is the order D1's import guide asks for. It is what lets the copy load
 //      even where the leading PRAGMA does not hold for the whole file. Tables that reference
-//      each other in a cycle keep the dump's order and need the PRAGMA, as does a row that
+//      each other in a cycle have no such order and need the PRAGMA, as does a row that
 //      references a later row of its own table.
 //   4. Triggers stay behind every row, so none fires on a copied row. sqlite_sequence is
 //      rewritten after the rows, as in the dump, so it ends with the source's values and not
