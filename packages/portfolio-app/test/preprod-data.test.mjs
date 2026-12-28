@@ -1,0 +1,235 @@
+// migrate and seed: the order of the wrangler commands, what is printed and what is
+// withheld. wrangler itself is a stub here that keeps a few databases in memory and answers
+// in the shapes wrangler 4.152.0 printed for a local database (fixtures/wrangler-d1-lab.json).
+// So these show the tool's own steps, not that wrangler or D1 do what the stub does. The
+// same flow was run once with the real wrangler on a local database (see the README's
+// research notes); it has never run against a remote one.
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { countSql, parseWranglerJson, seedPair } from "../skills/portfolio-app/scripts/lib/data.mjs";
+import { parseJsonc } from "../skills/portfolio-app/scripts/lib/wrangler-config.mjs";
+import { main } from "../skills/portfolio-app/scripts/portfolio-app.mjs";
+import { ACCOUNT, DEPLOY_TOKEN, DOMAIN } from "./helpers.mjs";
+import { cloneWith, fixtureText, preprodFetch, preprodRun, preprodWorld, recorded } from "./preprod-helpers.mjs";
+
+const lab = JSON.parse(fixtureText("wrangler-d1-lab.json"));
+const T2 = fixtureText("t2.wrangler.jsonc");
+const ROW = "a-row-value-not-for-output";
+
+/** wrangler's `--json` answer for a list of result sets, in the recorded shape. */
+const jsonAnswer = (...sets) => ({ code: 0, stderr: "", stdout: `\n${JSON.stringify(sets.map((results) => ({ ...parseWranglerJson(lab.executeRows.stdout)[0], results })), null, 2)}\n` });
+
+/**
+ * An in-memory wrangler for the d1 commands the tool runs. `dbs` maps a database name to
+ * `{ tables: { name: rows }, views: [], migrations: [files] | null }`.
+ */
+function wranglerStub(dbs, { files, failImport = false, violations = [] } = {}) {
+  const ran = [];
+  const wrangler = (args, opts) => {
+    ran.push({ args, env: opts.env, cwd: opts.cwd });
+    const flag = (name) => args[args.indexOf(name) + 1];
+    const db = dbs[args[2]] ?? dbs[args[3]];
+    if (args[0] === "d1" && args[1] === "migrations" && args[2] === "apply") {
+      const target = dbs[args[3]];
+      target.migrations ??= [];
+      target.tables.d1_migrations = 0;
+      for (const file of files.filter((f) => !target.migrations.includes(f))) {
+        target.migrations.push(file);
+        if (file.includes("notes")) target.tables.notes = 0;
+      }
+      target.tables.d1_migrations = target.migrations.length;
+      return { code: 0, stdout: lab.migrationsApply.stdout, stderr: "" };
+    }
+    if (args[0] === "d1" && args[1] === "export") {
+      writeFileSync(flag("--output"), JSON.stringify(db));
+      return { code: 0, stdout: lab.export.stdout, stderr: "" };
+    }
+    if (args[0] === "d1" && args[1] === "execute" && args.includes("--file")) {
+      const file = flag("--file");
+      if (file.endsWith("after-seed.sql")) {
+        db.afterSeed = readFileSync(file, "utf8");
+        return { code: 0, stdout: lab.executeFile.stdout, stderr: "" };
+      }
+      // An import that fails quotes the statement it failed on: that is a row of real data.
+      if (failImport) return { code: 1, stdout: "", stderr: `✘ [ERROR] UNIQUE constraint failed: INSERT INTO "people" VALUES('${ROW}')` };
+      Object.assign(db, JSON.parse(readFileSync(file, "utf8")), { afterSeed: undefined });
+      return { code: 0, stdout: lab.executeFile.stdout, stderr: "" };
+    }
+    if (args[0] === "d1" && args[1] === "execute") {
+      const sql = flag("--command");
+      if (/^SELECT name FROM "d1_migrations"$/.test(sql)) return db.migrations ? jsonAnswer(db.migrations.map((name) => ({ name }))) : { ...lab.executeNoTable };
+      if (/FROM sqlite_master/.test(sql)) return jsonAnswer([...Object.keys(db.tables).sort().map((name) => ({ type: "table", name })), ...db.views.map((name) => ({ type: "view", name }))]);
+      if (/count\(\*\)/.test(sql)) return jsonAnswer(Object.keys(db.tables).sort().map((name) => ({ name, n: db.tables[name] })));
+      if (/^PRAGMA defer_foreign_keys = on; DROP /.test(sql)) {
+        Object.assign(db, { tables: {}, views: [], migrations: null });
+        return jsonAnswer([], []);
+      }
+      if (sql === "PRAGMA foreign_key_check") return jsonAnswer(violations);
+    }
+    return { code: 1, stdout: "", stderr: `unexpected wrangler call: ${args.join(" ")}` };
+  };
+  return { wrangler, ran };
+}
+
+/** A repo with T2's config, the given migration files, prod at `prodMigrations`, and the twin as given. */
+function scene({ files = ["0001_init.sql", "0002_notes.sql"], prodMigrations = ["0001_init.sql"], twin = { tables: {}, views: [], migrations: null }, extraFiles = {}, stub = {} } = {}) {
+  const world = preprodWorld();
+  const dbs = { demo: { tables: { people: 3, d1_migrations: prodMigrations.length }, views: ["people_names"], migrations: [...prodMigrations] }, "demo-preprod": twin };
+  const s = wranglerStub(dbs, { files, ...stub });
+  world.local.wrangler = s.wrangler;
+  const cloneDir = cloneWith({ "wrangler.jsonc": T2, ...Object.fromEntries(files.map((f) => [`migrations/${f}`, "-- sql\n"])), ...extraFiles });
+  return { world, dbs, ran: s.ran, cloneDir };
+}
+
+async function cli(sc, argv, env = { CLOUDFLARE_API_TOKEN: DEPLOY_TOKEN, CLOUDFLARE_ACCOUNT_ID: ACCOUNT }) {
+  const http = preprodFetch(sc.world.site);
+  const proc = preprodRun(sc.world.local);
+  const out = [];
+  const code = await main([...argv, "--clone", sc.cloneDir, "--wrangler", "wrangler.jsonc"], { fetch: http.fetch, run: proc.run, log: (l) => out.push(l), error: (l) => out.push(l), env });
+  return { code, out: out.join("\n"), http, proc };
+}
+const d1 = (ran) => ran.map(({ args }) => {
+  const env = args.includes("--env") ? " [env preprod]" : "";
+  if (args[1] === "migrations") return `apply ${args[3]}${env}`;
+  if (args[1] === "export") return `export ${args[2]}${env}`;
+  if (args.includes("--file")) return `file ${args[2]}${env}`;
+  return `sql ${args[2]}${env}`;
+});
+
+test("parseWranglerJson reads what wrangler really printed, for rows and for an error", () => {
+  assert.deepEqual(parseWranglerJson(lab.executeRows.stdout)[0].results, [{ name: "0001_init.sql" }]);
+  assert.equal(parseWranglerJson(lab.executeTwoStatements.stdout).length, 2);
+  assert.match(parseWranglerJson(lab.executeNoTable.stdout).error.text, /no such table: d1_migrations/);
+  assert.equal(lab.executeNoTable.code, 1);
+  assert.deepEqual(parseWranglerJson(lab.foreignKeyCheckClean.stdout)[0].results, []);
+  assert.throws(() => parseWranglerJson(lab.migrationsApply.stdout.replace(/[[{]/g, "")), /no JSON/);
+});
+
+test("countSql counts every table in one statement and quotes awkward names", () => {
+  assert.equal(countSql(["a", 'we"ird', "o'k"]), `SELECT 'a' AS name, count(*) AS n FROM "a" UNION ALL SELECT 'we"ird' AS name, count(*) AS n FROM "we""ird" UNION ALL SELECT 'o''k' AS name, count(*) AS n FROM "o'k"`);
+});
+
+test("migrate --env production: bookmark, apply, foreign-key check, counts — on the live database, token in the child's environment", async () => {
+  const sc = scene();
+  const r = await cli(sc, ["migrate", "--env", "production"]);
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(d1(sc.ran), ["sql demo", "sql demo", "sql demo", "apply demo", "sql demo", "sql demo", "sql demo"]);
+  assert.match(r.out, /"demo": applying 0002_notes\.sql/);
+  assert.match(r.out, new RegExp(`Time Travel bookmark before the migration \\(restore point\\): ${recorded.d1Bookmark.result.bookmark}`));
+  assert.match(r.out, /applied 1 migration\(s\); 0 foreign-key violations/);
+  assert.match(r.out, /notes: \(new\) → 0/);
+  assert.match(r.out, /d1_migrations: 1 → 2/);
+  for (const call of sc.ran) {
+    assert.ok(call.args.includes("--remote") && !call.args.includes("--local") && !call.args.includes("--env"));
+    assert.ok(call.args.includes(`wrangler@4.152.0`) === false && !call.args.join(" ").includes(DEPLOY_TOKEN), "the token is never an argument");
+    assert.equal(call.env.CLOUDFLARE_API_TOKEN, DEPLOY_TOKEN);
+  }
+  assert.ok(r.proc.calls.every((c) => c.cmd === "npx" && c.args[1] === "wrangler@4.152.0"), "one pinned wrangler, and no keychain read in a deploy job");
+  assert.ok(r.http.calls.every((c) => c.method === "GET" && c.token === "deploy"));
+  assert.ok(!r.out.includes(DEPLOY_TOKEN));
+});
+
+test("migrate --env preprod with a pending migration seeds from prod first, then applies only what prod lacks", async () => {
+  const sc = scene();
+  const r = await cli(sc, ["migrate", "--env", "preprod"]);
+  assert.equal(r.code, 0, r.out);
+  const steps = d1(sc.ran);
+  assert.deepEqual(steps.slice(0, 5), ["sql demo-preprod [env preprod]", "export demo", "sql demo-preprod [env preprod]", "file demo-preprod [env preprod]", "sql demo-preprod [env preprod]"],
+    "pending check on the twin; export of the LIVE database without --env; then the twin only");
+  assert.equal(steps.filter((s) => s === "export demo").length, 1);
+  assert.ok(steps.every((s) => s === "export demo" || s.endsWith("[env preprod]")), "nothing but the export touches the live database");
+  assert.match(r.out, /2 migration\(s\) pending — refreshing it from prod first/);
+  assert.match(r.out, /"demo-preprod": applying 0002_notes\.sql/, "0001 came with the copy; only 0002 is left");
+  assert.deepEqual(sc.dbs["demo-preprod"].migrations, ["0001_init.sql", "0002_notes.sql"]);
+  assert.deepEqual(sc.dbs.demo.migrations, ["0001_init.sql"], "prod is not migrated by a pre-prod run");
+});
+
+test("migrate --env preprod with nothing pending does not touch prod at all", async () => {
+  const sc = scene({ twin: { tables: { people: 3, d1_migrations: 2 }, views: [], migrations: ["0001_init.sql", "0002_notes.sql"] } });
+  const r = await cli(sc, ["migrate", "--env", "preprod"]);
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(d1(sc.ran), ["sql demo-preprod [env preprod]"]);
+  assert.match(r.out, /all 2 migration\(s\) are applied — nothing to do/);
+});
+
+test("a foreign-key violation after a migration fails the step and says the migration is not rolled back", async () => {
+  const sc = scene({ stub: { violations: [{ table: "child", rowid: 1, parent: "parent", fkid: 0 }] } });
+  const r = await cli(sc, ["migrate", "--env", "production"]);
+  assert.equal(r.code, 1);
+  assert.match(r.out, /1 foreign-key violation\(s\) after the migration \(in child\); it was applied and is NOT rolled back/);
+});
+
+test("seed replaces the twin with a copy of prod, runs after-seed.sql, prints counts only and deletes the dump", async () => {
+  const sc = scene({ twin: { tables: { old: 9 }, views: ["old_view"], migrations: ["0001_init.sql", "0002_notes.sql"] }, extraFiles: { "preprod/after-seed.sql": "DELETE FROM api_keys;\n" } });
+  const before = readdirSync(tmpdir()).filter((f) => f.startsWith("portfolio-app-seed-")).length;
+  const r = await cli(sc, ["seed", "--env", "preprod"]);
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(d1(sc.ran), ["export demo", "sql demo-preprod [env preprod]", "sql demo-preprod [env preprod]", "file demo-preprod [env preprod]", "file demo-preprod [env preprod]", "sql demo-preprod [env preprod]", "sql demo-preprod [env preprod]"]);
+  const drop = sc.ran[2].args[sc.ran[2].args.indexOf("--command") + 1];
+  assert.equal(drop, 'PRAGMA defer_foreign_keys = on; DROP TABLE IF EXISTS "old"; DROP VIEW IF EXISTS "old_view"');
+  assert.deepEqual(sc.dbs["demo-preprod"].tables, { people: 3, d1_migrations: 1 });
+  assert.deepEqual(sc.dbs["demo-preprod"].migrations, ["0001_init.sql"], "the twin is at prod's schema level, not ahead of it");
+  assert.equal(sc.dbs["demo-preprod"].afterSeed, "DELETE FROM api_keys;\n");
+  assert.match(r.out, /seeded "demo-preprod" from a copy of prod: 2 table\(s\), 4 row\(s\); preprod\/after-seed\.sql applied/);
+  const dump = sc.ran[0].args[sc.ran[0].args.indexOf("--output") + 1];
+  assert.ok(!existsSync(dump), "the dump holds real rows and is deleted");
+  assert.equal(readdirSync(tmpdir()).filter((f) => f.startsWith("portfolio-app-seed-")).length, before);
+  assert.ok(!dump.startsWith(sc.cloneDir), "and it was never inside the checkout");
+});
+
+test("when the import fails, wrangler's words (which can quote a row) are withheld and the dump is still deleted", async () => {
+  const sc = scene({ stub: { failImport: true } });
+  const r = await cli(sc, ["seed", "--env", "preprod"]);
+  assert.equal(r.code, 1);
+  assert.match(r.out, /importing the copy into "demo-preprod" failed \(exit 1; wrangler's output is withheld: it can quote rows\)/);
+  assert.ok(!r.out.includes(ROW));
+  assert.ok(!existsSync(sc.ran[0].args[sc.ran[0].args.indexOf("--output") + 1]));
+});
+
+test("seed refuses a target that is not the derived twin with an id of its own", () => {
+  const config = () => parseJsonc(T2);
+  assert.deepEqual(seedPair(config()).map((p) => [p.source.name, p.target.name]), [["demo", "demo-preprod"]]);
+  const liveId = config();
+  liveId.env.preprod.d1_databases[0].database_id = liveId.d1_databases[0].database_id;
+  assert.throws(() => seedPair(liveId), /carries the LIVE database_id; refusing to drop its tables/);
+  const renamed = config();
+  renamed.env.preprod.d1_databases[0].database_name = "demo";
+  assert.throws(() => seedPair(renamed), /env\.preprod has no database "demo-preprod"/);
+  const placeholder = config();
+  placeholder.env.preprod.d1_databases[0].database_id = "REPLACE_AFTER_d1_create";
+  assert.throws(() => seedPair(placeholder), /has no database_id yet/);
+  const none = config();
+  delete none.env;
+  assert.throws(() => seedPair(none), /env\.preprod has no database "demo-preprod"/);
+});
+
+test("migrate --env preprod on a config whose live database has no twin fails, instead of reporting nothing to do", async () => {
+  const sc = scene();
+  sc.cloneDir = cloneWith({ "wrangler.jsonc": fixtureText("election-atlas.wrangler.jsonc"), "migrations/0001_init.sql": "-- sql\n" });
+  const r = await cli(sc, ["migrate", "--env", "preprod"]);
+  assert.equal(r.code, 1);
+  assert.match(r.out, /env\.preprod has no database "election-atlas-preprod"/);
+  assert.deepEqual(sc.ran, []);
+});
+
+test("seed is a pre-prod command only, and migrate needs to be told which environment", async () => {
+  const sc = scene();
+  assert.equal((await cli(sc, ["seed", "--env", "production"])).code, 2);
+  assert.equal((await cli(sc, ["seed"])).code, 2);
+  assert.equal((await cli(sc, ["migrate"])).code, 2);
+  assert.deepEqual(sc.ran, [], "no wrangler command ran");
+});
+
+test("--local runs every wrangler command against a local database and reads no token", async () => {
+  const sc = scene();
+  const r = await cli(sc, ["migrate", "--env", "preprod", "--local"], {});
+  assert.equal(r.code, 0, r.out);
+  assert.ok(sc.ran.every((c) => c.args.includes("--local") && !c.args.includes("--remote")));
+  assert.ok(sc.ran.every((c) => !("CLOUDFLARE_API_TOKEN" in c.env)));
+  assert.deepEqual(r.http.calls, [], "no bookmark is asked for a local database");
+  assert.ok(r.proc.calls.every((c) => c.cmd === "npx"), "no keychain read");
+  assert.doesNotMatch(r.out, new RegExp(DOMAIN));
+});

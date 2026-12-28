@@ -1,0 +1,95 @@
+{
+  "note": "What wrangler 4.152.0 printed for the d1 commands `migrate` and `seed` run, recorded on 2026-12-28 against a LOCAL throwaway database (--local; no remote call), with the lab's path replaced by <lab>. The database is the two-table demo of the design's migration test. The tests' wrangler stub answers in these shapes. Not recorded: the same commands with --remote, which this task did not run. Also not recorded: a PRAGMA foreign_key_check answer with a violation in it. D1 enforces foreign keys, and an attempt to make a violating row in the lab was refused; the row shape the tool reads (table, rowid, parent, fkid) is the one SQLite documents.",
+  "wrangler": "4.152.0",
+  "executeNoTable": {
+    "args": [
+      "d1",
+      "execute",
+      "demo",
+      "--json",
+      "--command",
+      "SELECT name FROM \"d1_migrations\""
+    ],
+    "code": 1,
+    "stdout": "\n{\n  \"error\": {\n    \"text\": \"no such table: d1_migrations: SQLITE_ERROR\"\n  }\n}\n",
+    "stderr": ""
+  },
+  "migrationsApply": {
+    "args": [
+      "d1",
+      "migrations",
+      "apply",
+      "demo"
+    ],
+    "code": 0,
+    "stdout": "\n ⛅️ wrangler 4.152.0\n───────────────────────────────────────────────\nResource location: local \n\nUse --remote if you want to access the remote instance.\n\nMigrations to be applied:\n┌───────────────┐\n│ name          │\n├───────────────┤\n│ 0001_init.sql │\n└───────────────┘\n? About to apply 1 migration(s)\nYour database may not be available to serve requests during the migration, continue?\n🤖 Using fallback value in non-interactive context: yes\n🌀 Executing on local database demo (11111111-1111-1111-1111-111111111111) from .wrangler/state/v3/d1:\n🌀 To execute on your remote database, add a --remote flag to your wrangler command.\n🚣 5 commands executed successfully.\n┌───────────────┬────────┐\n│ name          │ status │\n├───────────────┼────────┤\n│ 0001_init.sql │ ✅     │\n└───────────────┴────────┘\n",
+    "stderr": ""
+  },
+  "executeRows": {
+    "args": [
+      "d1",
+      "execute",
+      "demo",
+      "--json",
+      "--command",
+      "SELECT name FROM \"d1_migrations\""
+    ],
+    "code": 0,
+    "stdout": "[\n  {\n    \"results\": [\n      {\n        \"name\": \"0001_init.sql\"\n      }\n    ],\n    \"success\": true,\n    \"meta\": {\n      \"duration\": 0\n    }\n  }\n]\n",
+    "stderr": ""
+  },
+  "executeTwoStatements": {
+    "args": [
+      "d1",
+      "execute",
+      "demo",
+      "--json",
+      "--command",
+      "PRAGMA defer_foreign_keys = on; SELECT type, name FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%' ORDER BY type, name"
+    ],
+    "code": 0,
+    "stdout": "[\n  {\n    \"results\": [],\n    \"success\": true,\n    \"meta\": {\n      \"duration\": 0\n    }\n  },\n  {\n    \"results\": [\n      {\n        \"type\": \"table\",\n        \"name\": \"child\"\n      },\n      {\n        \"type\": \"table\",\n        \"name\": \"d1_migrations\"\n      },\n      {\n        \"type\": \"table\",\n        \"name\": \"parent\"\n      }\n    ],\n    \"success\": true,\n    \"meta\": {\n      \"duration\": 0\n    }\n  }\n]\n",
+    "stderr": ""
+  },
+  "foreignKeyCheckClean": {
+    "args": [
+      "d1",
+      "execute",
+      "demo",
+      "--json",
+      "--command",
+      "PRAGMA foreign_key_check"
+    ],
+    "code": 0,
+    "stdout": "[\n  {\n    \"results\": [],\n    \"success\": true,\n    \"meta\": {\n      \"duration\": 0\n    }\n  }\n]\n",
+    "stderr": ""
+  },
+  "export": {
+    "args": [
+      "d1",
+      "export",
+      "demo",
+      "--output",
+      "<lab>/dump.sql"
+    ],
+    "code": 0,
+    "stdout": "\n ⛅️ wrangler 4.152.0\n───────────────────────────────────────────────\nResource location: local \n\nUse --remote if you want to access the remote instance.\n\n🌀 Exporting local database demo (11111111-1111-1111-1111-111111111111) from .wrangler/state/v3/d1:\n🌀 To export your remote database, add a --remote flag to your wrangler command.\n🌀 Exporting SQL to <lab>/dump.sql...\nDone!\n",
+    "stderr": ""
+  },
+  "exportedDump": "PRAGMA defer_foreign_keys=TRUE;\nCREATE TABLE IF NOT EXISTS \"d1_migrations\"(\n\t\tid         INTEGER PRIMARY KEY AUTOINCREMENT,\n\t\tname       TEXT UNIQUE,\n\t\tapplied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL\n);\nINSERT INTO \"d1_migrations\" (\"id\",\"name\",\"applied_at\") VALUES(1,'0001_init.sql','2026-12-28 15:14:30');\nCREATE TABLE parent (id INTEGER PRIMARY KEY, name TEXT NOT NULL);\nINSERT INTO \"parent\" (\"id\",\"name\") VALUES(1,'a');\nCREATE TABLE child (id INTEGER PRIMARY KEY, parent_id INTEGER NOT NULL REFERENCES parent(id));\nINSERT INTO \"child\" (\"id\",\"parent_id\") VALUES(1,1);\nDELETE FROM sqlite_sequence;\nINSERT INTO \"sqlite_sequence\" (\"name\",\"seq\") VALUES('d1_migrations',1);",
+  "executeFile": {
+    "args": [
+      "d1",
+      "execute",
+      "demo-preprod",
+      "--env",
+      "preprod",
+      "--yes",
+      "--file",
+      "<lab>/dump.sql"
+    ],
+    "code": 0,
+    "stdout": "\n ⛅️ wrangler 4.152.0\n───────────────────────────────────────────────\nResource location: local \n\nUse --remote if you want to access the remote instance.\n\n🌀 Executing on local database demo-preprod (22222222-2222-2222-2222-222222222222) from .wrangler/state/v3/d1:\n🌀 To execute on your remote database, add a --remote flag to your wrangler command.\n🚣 9 commands executed successfully.\n[\n  {\n    \"results\": [],\n    \"success\": true,\n    \"meta\": {\n      \"duration\": 0\n    }\n  },\n  {\n    \"results\": [],\n    \"success\": true,\n    \"meta\": {\n      \"duration\": 0\n    }\n  },\n  {\n    \"results\": [],\n    \"success\": true,\n    \"meta\": {\n      \"duration\": 0\n    }\n  },\n  {\n    \"results\": [],\n    \"success\": true,\n    \"meta\": {\n      \"duration\": 0\n    }\n  },\n  {\n    \"results\": [],\n    \"success\": true,\n    \"meta\": {\n      \"duration\": 0\n    }\n  },\n  {\n    \"results\": [],\n    \"success\": true,\n    \"meta\": {\n      \"duration\": 0\n    }\n  },\n  {\n    \"results\": [],\n    \"success\": true,\n    \"meta\": {\n      \"duration\": 0\n    }\n  },\n  {\n    \"results\": [],\n    \"success\": true,\n    \"meta\": {\n      \"duration\": 0\n    }\n  },\n  {\n    \"results\": [],\n    \"success\": true,\n    \"meta\": {\n      \"duration\": 0\n    }\n  }\n]\n",
+    "stderr": ""
+  }
+}

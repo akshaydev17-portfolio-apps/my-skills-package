@@ -1,0 +1,38 @@
+# `portfolio-app check-env`, run from this repository's own copy of the tool: no npm install.
+# Inputs reach the tool as environment variables, never as text in the shell line.
+# The job needs Node 20 or newer on its PATH.
+name: portfolio-app check-env
+description: "Refuse a Worker config whose pre-prod environment could touch a live resource. Reads files only; needs no token."
+inputs:
+  domain:
+    description: "The live site's hostname; the pre-prod one is derived from it."
+    required: true
+  clone:
+    description: "The checkout of the app's repo."
+    required: false
+    default: "."
+  wrangler:
+    description: "Worker config paths inside the checkout, one per line. Default: every tracked wrangler.jsonc."
+    required: false
+  path:
+    description: "The live route prefixes of a Worker whose routes are attached outside its config, one per line (for example /elections)."
+    required: false
+  allow-cron:
+    description: "Cron expressions that run in pre-prod too, one per line. Default: none."
+    required: false
+  allowed-destination:
+    description: "The only addresses pre-prod may send email to, one per line."
+    required: false
+runs:
+  using: composite
+  steps:
+    - name: portfolio-app check-env
+      shell: bash
+      env:
+        INPUT_DOMAIN: ${{ inputs.domain }}
+        INPUT_CLONE: ${{ inputs.clone }}
+        INPUT_WRANGLER: ${{ inputs.wrangler }}
+        INPUT_PATH: ${{ inputs.path }}
+        INPUT_ALLOW_CRON: ${{ inputs.allow-cron }}
+        INPUT_ALLOWED_DESTINATION: ${{ inputs.allowed-destination }}
+      run: node "$GITHUB_ACTION_PATH/../../packages/portfolio-app/skills/portfolio-app/scripts/portfolio-app.mjs" action check-env

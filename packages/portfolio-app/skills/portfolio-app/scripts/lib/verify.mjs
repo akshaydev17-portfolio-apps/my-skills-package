@@ -222,3 +222,21 @@ export async function waitForRoutes({ fetch, domain, prefix, attempts = 12, dela
   }
   return last;
 }
+
+// --- A whole hostname behind one sign-in app --------------------------------------------
+//
+// Pre-prod is one hostname with a single Access app over all of it, so there is no prefix
+// to probe: the root and two paths nothing serves must each redirect to the Access login.
+// With a prefix, that app's own two probes are checked on the same host.
+
+/** The URLs probed for `host`, or for one app's prefix on it. */
+export function hostProbeUrls(host, prefix = null) {
+  return prefix ? probeUrls(host, prefix) : [`https://${host}/`, `https://${host}/${PROBE_SUBPATH}`, `https://${host}/api/${PROBE_SUBPATH}`];
+}
+
+/** Every probe of `host` must redirect to the Access login: `{ ok, results }`. */
+export async function verifyHost({ fetch, host, team, prefix = null }) {
+  const results = [];
+  for (const url of hostProbeUrls(host, prefix)) results.push(await checkAccessRedirect({ fetch, url, team }));
+  return { ok: results.every((r) => r.ok), results };
+}

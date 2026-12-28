@@ -1,0 +1,34 @@
+# `portfolio-app status`, run from this repository's own copy of the tool: no npm install.
+# Inputs reach the tool as environment variables, never as text in the shell line.
+# The job needs Node 20 or newer on its PATH.
+name: portfolio-app status
+description: "Print the commit each Worker of the app is running. Reads only."
+inputs:
+  env:
+    description: "preprod or production."
+    required: true
+  clone:
+    description: "The checkout of the app's repo."
+    required: false
+    default: "."
+  wrangler:
+    description: "Worker config paths inside the checkout, one per line. Default: every tracked wrangler.jsonc."
+    required: false
+  cloudflare-api-token:
+    description: "The narrow deploy token (the environment's CLOUDFLARE_API_TOKEN secret). Never the setup token."
+    required: true
+  cloudflare-account-id:
+    description: "The Cloudflare account id (the environment's CLOUDFLARE_ACCOUNT_ID secret)."
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: portfolio-app status
+      shell: bash
+      env:
+        INPUT_ENV: ${{ inputs.env }}
+        INPUT_CLONE: ${{ inputs.clone }}
+        INPUT_WRANGLER: ${{ inputs.wrangler }}
+        CLOUDFLARE_API_TOKEN: ${{ inputs.cloudflare-api-token }}
+        CLOUDFLARE_ACCOUNT_ID: ${{ inputs.cloudflare-account-id }}
+      run: node "$GITHUB_ACTION_PATH/../../packages/portfolio-app/skills/portfolio-app/scripts/portfolio-app.mjs" action status

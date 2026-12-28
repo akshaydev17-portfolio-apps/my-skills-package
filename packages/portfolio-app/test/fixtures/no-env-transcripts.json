@@ -1,0 +1,1462 @@
+{
+  "recordedFrom": "db6e1ce",
+  "note": "What `bootstrap` and `verify` did without --env before the tool knew about pre-prod. Recorded by running test/no-env-scenarios.mjs against that commit's code and that commit's stubs; every value is the stubs' (example.com, made-up ids).",
+  "transcripts": {
+    "private plan": {
+      "code": 0,
+      "out": [
+        "portfolio-app bootstrap owner/graph-notes /graph — plan only; nothing changes without --apply\nCloudflare Access\n  + create reusable policy \"portfolio-app sign-in\" (allow: owner@example.com)\n  + create self-hosted Access app \"graph-notes (/graph)\" — destinations example.com/graph + example.com/graph/*, policy \"portfolio-app sign-in\"\n  · now: https://example.com/graph answered 200 — not behind Access; https://example.com/graph/portfolio-app-verify answered 200 — not behind Access\nD1\n  + create D1 database \"graph-notes\"\n  + write database_id into <clone>/backend/wrangler.jsonc (replaces REPLACE_AFTER_d1_create); commit it through the normal delivery path\nGitHub owner/graph-notes\n  + create environment production\n  + set secret CLOUDFLARE_API_TOKEN from keychain portfolio-app/cloudflare-deploy-token (the narrow deploy token)\n  + set secret CLOUDFLARE_ACCOUNT_ID from config accountId\n7 change(s) planned"
+      ],
+      "err": [],
+      "http": [
+        {
+          "method": "GET",
+          "url": "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/access/policies?per_page=1000&page=1"
+        },
+        {
+          "method": "GET",
+          "url": "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/access/apps?per_page=1000&page=1"
+        },
+        {
+          "method": "GET",
+          "url": "https://example.com/graph"
+        },
+        {
+          "method": "GET",
+          "url": "https://example.com/graph/portfolio-app-verify"
+        },
+        {
+          "method": "GET",
+          "url": "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/d1/database?name=graph-notes&per_page=100&page=1"
+        }
+      ],
+      "processes": [
+        {
+          "cmd": "git",
+          "args": [
+            "-C",
+            "<config dir>",
+            "rev-parse",
+            "--is-inside-work-tree"
+          ]
+        },
+        {
+          "cmd": "security",
+          "args": [
+            "find-generic-password",
+            "-s",
+            "portfolio-app",
+            "-a",
+            "cloudflare-setup-token",
+            "-w"
+          ]
+        },
+        {
+          "cmd": "git",
+          "args": [
+            "-C",
+            "<clone>",
+            "remote",
+            "get-url",
+            "origin"
+          ]
+        },
+        {
+          "cmd": "gh",
+          "args": [
+            "api",
+            "repos/owner/graph-notes/environments/production"
+          ]
+        },
+        {
+          "cmd": "security",
+          "args": [
+            "find-generic-password",
+            "-s",
+            "portfolio-app",
+            "-a",
+            "cloudflare-deploy-token"
+          ]
+        }
+      ],
+      "wrangler": "{\n\t\"name\": \"graph-notes-backend\",\n\t// Under /graph/ on purpose: ai-chat-archive owns the site-wide /api/*.\n\t\"routes\": [{ \"pattern\": \"example.com/graph/api/*\", \"zone_name\": \"example.com\" },],\n\t\"d1_databases\": [\n\t\t{\n\t\t\t\"binding\": \"DB\",\n\t\t\t\"database_name\": \"graph-notes\",\n\t\t\t/* CI refuses to deploy while \"REPLACE_AFTER_d1_create\" is here. */\n\t\t\t\"database_id\": \"REPLACE_AFTER_d1_create\"\n\t\t}\n\t]\n}\n"
+    },
+    "private apply": {
+      "code": 0,
+      "out": [
+        "portfolio-app bootstrap owner/graph-notes /graph — applying\nCloudflare Access\n  + create reusable policy \"portfolio-app sign-in\" (allow: owner@example.com)\n  + create self-hosted Access app \"graph-notes (/graph)\" — destinations example.com/graph + example.com/graph/*, policy \"portfolio-app sign-in\"\n  · now: https://example.com/graph answered 200 — not behind Access; https://example.com/graph/portfolio-app-verify answered 200 — not behind Access\nD1\n  + create D1 database \"graph-notes\"\n  + write database_id into <clone>/backend/wrangler.jsonc (replaces REPLACE_AFTER_d1_create); commit it through the normal delivery path\nGitHub owner/graph-notes\n  + create environment production\n  + set secret CLOUDFLARE_API_TOKEN from keychain portfolio-app/cloudflare-deploy-token (the narrow deploy token)\n  + set secret CLOUDFLARE_ACCOUNT_ID from config accountId\n7 change(s) planned",
+        "applying:",
+        "  + created reusable policy \"portfolio-app sign-in\"",
+        "  + created Access app \"graph-notes (/graph)\"",
+        "  ✓ /graph redirects to test-team.cloudflareaccess.com",
+        "  AUD tag of Access app \"graph-notes (/graph)\" (created): aud-minted-1",
+        "  + created D1 database \"graph-notes\" (00000000-0000-4000-8000-000000000001)",
+        "  + wrote database_id into <clone>/backend/wrangler.jsonc — commit it through the normal delivery path",
+        "  + created environment production on owner/graph-notes",
+        "  + set secret CLOUDFLARE_API_TOKEN on owner/graph-notes/production",
+        "  + set secret CLOUDFLARE_ACCOUNT_ID on owner/graph-notes/production",
+        "done"
+      ],
+      "err": [],
+      "http": [
+        {
+          "method": "GET",
+          "url": "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/access/policies?per_page=1000&page=1"
+        },
+        {
+          "method": "GET",
+          "url": "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/access/apps?per_page=1000&page=1"
+        },
+        {
+          "method": "GET",
+          "url": "https://example.com/graph"
+        },
+        {
+          "method": "GET",
+          "url": "https://example.com/graph/portfolio-app-verify"
+        },
+        {
+          "method": "GET",
+          "url": "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/d1/database?name=graph-notes&per_page=100&page=1"
+        },
+        {
+          "method": "POST",
+          "url": "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/access/policies",
+          "body": {
+            "name": "portfolio-app sign-in",
+            "decision": "allow",
+            "include": [
+              {
+                "email": {
+                  "email": "owner@example.com"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "method": "POST",
+          "url": "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/access/apps",
+          "body": {
+            "name": "graph-notes (/graph)",
+            "type": "self_hosted",
+            "domain": "example.com/graph",
+            "destinations": [
+              {
+                "type": "public",
+                "uri": "example.com/graph"
+              },
+              {
+                "type": "public",
+                "uri": "example.com/graph/*"
+              }
+            ],
+            "policies": [
+              {
+                "id": "pol-1",
+                "precedence": 1
+              }
+            ],
+            "session_duration": "24h"
+          }
+        },
+        {
+          "method": "GET",
+          "url": "https://example.com/graph"
+        },
+        {
+          "method": "GET",
+          "url": "https://example.com/graph/portfolio-app-verify"
+        },
+        {
+          "method": "POST",
+          "url": "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/d1/database",
+          "body": {
+            "name": "graph-notes"
+          }
+        }
+      ],
+      "processes": [
+        {
+          "cmd": "git",
+          "args": [
+            "-C",
+            "<config dir>",
+            "rev-parse",
+            "--is-inside-work-tree"
+          ]
+        },
+        {
+          "cmd": "security",
+          "args": [
+            "find-generic-password",
+            "-s",
+            "portfolio-app",
+            "-a",
+            "cloudflare-setup-token",
+            "-w"
+          ]
+        },
+        {
+          "cmd": "git",
+          "args": [
+            "-C",
+            "<clone>",
+            "remote",
+            "get-url",
+            "origin"
+          ]
+        },
+        {
+          "cmd": "gh",
+          "args": [
+            "api",
+            "repos/owner/graph-notes/environments/production"
+          ]
+        },
+        {
+          "cmd": "security",
+          "args": [
+            "find-generic-password",
+            "-s",
+            "portfolio-app",
+            "-a",
+            "cloudflare-deploy-token"
+          ]
+        },
+        {
+          "cmd": "gh",
+          "args": [
+            "api",
+            "-X",
+            "PUT",
+            "repos/owner/graph-notes/environments/production"
+          ]
+        },
+        {
+          "cmd": "security",
+          "args": [
+            "find-generic-password",
+            "-s",
+            "portfolio-app",
+            "-a",
+            "cloudflare-deploy-token",
+            "-w"
+          ]
+        },
+        {
+          "cmd": "gh",
+          "args": [
+            "secret",
+            "set",
+            "CLOUDFLARE_API_TOKEN",
+            "--repo",
+            "owner/graph-notes",
+            "--env",
+            "production"
+          ],
+          "input": true
+        },
+        {
+          "cmd": "gh",
+          "args": [
+            "secret",
+            "set",
+            "CLOUDFLARE_ACCOUNT_ID",
+            "--repo",
+            "owner/graph-notes",
+            "--env",
+            "production"
+          ],
+          "input": true
+        }
+      ],
+      "wrangler": "{\n\t\"name\": \"graph-notes-backend\",\n\t// Under /graph/ on purpose: ai-chat-archive owns the site-wide /api/*.\n\t\"routes\": [{ \"pattern\": \"example.com/graph/api/*\", \"zone_name\": \"example.com\" },],\n\t\"d1_databases\": [\n\t\t{\n\t\t\t\"binding\": \"DB\",\n\t\t\t\"database_name\": \"graph-notes\",\n\t\t\t/* CI refuses to deploy while \"REPLACE_AFTER_d1_create\" is here. */\n\t\t\t\"database_id\": \"00000000-0000-4000-8000-000000000001\"\n\t\t}\n\t]\n}\n"
+    },
+    "private apply with access vars": {
+      "code": 0,
+      "out": [
+        "portfolio-app bootstrap owner/graph-notes /graph — applying\nCloudflare Access\n  + create reusable policy \"portfolio-app sign-in\" (allow: owner@example.com)\n  + create self-hosted Access app \"graph-notes (/graph)\" — destinations example.com/graph + example.com/graph/*, policy \"portfolio-app sign-in\"\n  · now: https://example.com/graph answered 200 — not behind Access; https://example.com/graph/portfolio-app-verify answered 200 — not behind Access\nD1\n  + create D1 database \"graph-notes\"\n  + write database_id into <clone>/backend/wrangler.jsonc (replaces REPLACE_AFTER_d1_create); commit it through the normal delivery path\nGitHub owner/graph-notes\n  + create environment production\n  + set secret CLOUDFLARE_API_TOKEN from keychain portfolio-app/cloudflare-deploy-token (the narrow deploy token)\n  + set secret CLOUDFLARE_ACCOUNT_ID from config accountId\n  + set variable ACCESS_AUD to the AUD tag of the sign-in Access app \"graph-notes (/graph)\" (known once the app is created)\n  + set variable ACCESS_TEAM_DOMAIN to test-team.cloudflareaccess.com\n9 change(s) planned",
+        "applying:",
+        "  + created reusable policy \"portfolio-app sign-in\"",
+        "  + created Access app \"graph-notes (/graph)\"",
+        "  ✓ /graph redirects to test-team.cloudflareaccess.com",
+        "  AUD tag of Access app \"graph-notes (/graph)\" (created): aud-minted-1",
+        "  + created D1 database \"graph-notes\" (00000000-0000-4000-8000-000000000001)",
+        "  + wrote database_id into <clone>/backend/wrangler.jsonc — commit it through the normal delivery path",
+        "  + created environment production on owner/graph-notes",
+        "  + set secret CLOUDFLARE_API_TOKEN on owner/graph-notes/production",
+        "  + set secret CLOUDFLARE_ACCOUNT_ID on owner/graph-notes/production",
+        "  + set variable ACCESS_AUD on owner/graph-notes/production to aud-minted-1",
+        "  + set variable ACCESS_TEAM_DOMAIN on owner/graph-notes/production to test-team.cloudflareaccess.com",
+        "done"
+      ],
+      "err": [],
+      "http": [
+        {
+          "method": "GET",
+          "url": "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/access/policies?per_page=1000&page=1"
+        },
+        {
+          "method": "GET",
+          "url": "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/access/apps?per_page=1000&page=1"
+        },
+        {
+          "method": "GET",
+          "url": "https://example.com/graph"
+        },
+        {
+          "method": "GET",
+          "url": "https://example.com/graph/portfolio-app-verify"
+        },
+        {
+          "method": "GET",
+          "url": "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/d1/database?name=graph-notes&per_page=100&page=1"
+        },
+        {
+          "method": "POST",
+          "url": "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/access/policies",
+          "body": {
+            "name": "portfolio-app sign-in",
+            "decision": "allow",
+            "include": [
+              {
+                "email": {
+                  "email": "owner@example.com"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "method": "POST",
+          "url": "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/access/apps",
+          "body": {
+            "name": "graph-notes (/graph)",
+            "type": "self_hosted",
+            "domain": "example.com/graph",
+            "destinations": [
+              {
+                "type": "public",
+                "uri": "example.com/graph"
+              },
+              {
+                "type": "public",
+                "uri": "example.com/graph/*"
+              }
+            ],
+            "policies": [
+              {
+                "id": "pol-1",
+                "precedence": 1
+              }
+            ],
+            "session_duration": "24h"
+          }
+        },
+        {
+          "method": "GET",
+          "url": "https://example.com/graph"
+        },
+        {
+          "method": "GET",
+          "url": "https://example.com/graph/portfolio-app-verify"
+        },
+        {
+          "method": "POST",
+          "url": "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/d1/database",
+          "body": {
+            "name": "graph-notes"
+          }
+        }
+      ],
+      "processes": [
+        {
+          "cmd": "git",
+          "args": [
+            "-C",
+            "<config dir>",
+            "rev-parse",
+            "--is-inside-work-tree"
+          ]
+        },
+        {
+          "cmd": "security",
+          "args": [
+            "find-generic-password",
+            "-s",
+            "portfolio-app",
+            "-a",
+            "cloudflare-setup-token",
+            "-w"
+          ]
+        },
+        {
+          "cmd": "git",
+          "args": [
+            "-C",
+            "<clone>",
+            "remote",
+            "get-url",
+            "origin"
+          ]
+        },
+        {
+          "cmd": "gh",
+          "args": [
+            "api",
+            "repos/owner/graph-notes/environments/production"
+          ]
+        },
+        {
+          "cmd": "security",
+          "args": [
+            "find-generic-password",
+            "-s",
+            "portfolio-app",
+            "-a",
+            "cloudflare-deploy-token"
+          ]
+        },
+        {
+          "cmd": "gh",
+          "args": [
+            "api",
+            "-X",
+            "PUT",
+            "repos/owner/graph-notes/environments/production"
+          ]
+        },
+        {
+          "cmd": "security",
+          "args": [
+            "find-generic-password",
+            "-s",
+            "portfolio-app",
+            "-a",
+            "cloudflare-deploy-token",
+            "-w"
+          ]
+        },
+        {
+          "cmd": "gh",
+          "args": [
+            "secret",
+            "set",
+            "CLOUDFLARE_API_TOKEN",
+            "--repo",
+            "owner/graph-notes",
+            "--env",
+            "production"
+          ],
+          "input": true
+        },
+        {
+          "cmd": "gh",
+          "args": [
+            "secret",
+            "set",
+            "CLOUDFLARE_ACCOUNT_ID",
+            "--repo",
+            "owner/graph-notes",
+            "--env",
+            "production"
+          ],
+          "input": true
+        },
+        {
+          "cmd": "gh",
+          "args": [
+            "variable",
+            "set",
+            "ACCESS_AUD",
+            "--repo",
+            "owner/graph-notes",
+            "--env",
+            "production"
+          ],
+          "input": true
+        },
+        {
+          "cmd": "gh",
+          "args": [
+            "variable",
+            "set",
+            "ACCESS_TEAM_DOMAIN",
+            "--repo",
+            "owner/graph-notes",
+            "--env",
+            "production"
+          ],
+          "input": true
+        }
+      ],
+      "wrangler": "{\n\t\"name\": \"graph-notes-backend\",\n\t// Under /graph/ on purpose: ai-chat-archive owns the site-wide /api/*.\n\t\"routes\": [{ \"pattern\": \"example.com/graph/api/*\", \"zone_name\": \"example.com\" },],\n\t\"d1_databases\": [\n\t\t{\n\t\t\t\"binding\": \"DB\",\n\t\t\t\"database_name\": \"graph-notes\",\n\t\t\t/* CI refuses to deploy while \"REPLACE_AFTER_d1_create\" is here. */\n\t\t\t\"database_id\": \"00000000-0000-4000-8000-000000000001\"\n\t\t}\n\t]\n}\n"
+    },
+    "mixed plan": {
+      "code": 0,
+      "out": [
+        "portfolio-app bootstrap owner/graph-notes /graph (mixed: sign-in except /graph, /graph/_next/*, /graph/view) — plan only; nothing changes without --apply\nCloudflare Access\n  + create reusable policy \"portfolio-app sign-in\" (allow: owner@example.com)\n  + create self-hosted Access app \"graph-notes (/graph)\" — destinations example.com/graph/* + example.com/graph/view/*, policy \"portfolio-app sign-in\"\n  + create reusable policy \"portfolio-app public\" (bypass: everyone)\n  + create self-hosted Access app \"graph-notes (public)\" — destinations example.com/graph + example.com/graph/_next/* + example.com/graph/view, policy \"portfolio-app public\" (anyone, no sign-in)\n  · who answers (the app with the most specific matching destination wins; Bypass lets anyone in, Allow asks for sign-in):\n  ·   example.com/graph → \"graph-notes (public)\" — Bypass, anyone\n  ·   example.com/graph/_next/* → \"graph-notes (public)\" — Bypass, anyone\n  ·   example.com/graph/view → \"graph-notes (public)\" — Bypass, anyone\n  ·   example.com/graph/view/* (narrowing) → \"graph-notes (/graph)\" — Allow, sign-in\n  ·   example.com/graph/* (the rest) → \"graph-notes (/graph)\" — Allow, sign-in\n  · now: https://example.com/graph/portfolio-app-verify answered 200 — not behind Access; https://example.com/graph/api/portfolio-app-verify answered 200 — not behind Access; https://example.com/graph/view/portfolio-app-verify answered 200 — not behind Access; https://example.com/graph answered 200 signed out — no Access redirect; https://example.com/graph/_next/portfolio-app-verify answered 200 signed out — no Access redirect; https://example.com/graph/view answered 200 signed out — no Access redirect\nD1\n  + create D1 database \"graph-notes\"\n  + write database_id into <clone>/backend/wrangler.jsonc (replaces REPLACE_AFTER_d1_create); commit it through the normal delivery path\nGitHub owner/graph-notes\n  + create environment production\n  + set secret CLOUDFLARE_API_TOKEN from keychain portfolio-app/cloudflare-deploy-token (the narrow deploy token)\n  + set secret CLOUDFLARE_ACCOUNT_ID from config accountId\n9 change(s) planned"
+      ],
+      "err": [],
+      "http": [
+        {
+          "method": "GET",
+          "url": "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/access/policies?per_page=1000&page=1"
+        },
+        {
+          "method": "GET",
+          "url": "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/access/apps?per_page=1000&page=1"
+        },
+        {
+          "method": "GET",
+          "url": "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/access/policies?per_page=1000&page=1"
+        },
+        {
+          "method": "GET",
+          "url": "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/access/apps?per_page=1000&page=1"
+        },
+        {
+          "method": "GET",
+          "url": "https://example.com/graph/portfolio-app-verify"
+        },
+        {
+          "method": "GET",
+          "url": "https://example.com/graph/api/portfolio-app-verify"
+        },
+        {
+          "method": "GET",
+          "url": "https://example.com/graph/view/portfolio-app-verify"
+        },
+        {
+          "method": "GET",
+          "url": "https://example.com/graph"
+        },
+        {
+          "method": "GET",
+          "url": "https://example.com/graph/_next/portfolio-app-verify"
+        },
+        {
+          "method": "GET",
+          "url": "https://example.com/graph/view"
+        },
+        {
+          "method": "GET",
+          "url": "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/d1/database?name=graph-notes&per_page=100&page=1"
+        }
+      ],
+      "processes": [
+        {
+          "cmd": "git",
+          "args": [
+            "-C",
+            "<config dir>",
+            "rev-parse",
+            "--is-inside-work-tree"
+          ]
+        },
+        {
+          "cmd": "security",
+          "args": [
+            "find-generic-password",
+            "-s",
+            "portfolio-app",
+            "-a",
+            "cloudflare-setup-token",
+            "-w"
+          ]
+        },
+        {
+          "cmd": "git",
+          "args": [
+            "-C",
+            "<clone>",
+            "remote",
+            "get-url",
+            "origin"
+          ]
+        },
+        {
+          "cmd": "gh",
+          "args": [
+            "api",
+            "repos/owner/graph-notes/environments/production"
+          ]
+        },
+        {
+          "cmd": "security",
+          "args": [
+            "find-generic-password",
+            "-s",
+            "portfolio-app",
+            "-a",
+            "cloudflare-deploy-token"
+          ]
+        }
+      ],
+      "wrangler": "{\n\t\"name\": \"graph-notes-backend\",\n\t// Under /graph/ on purpose: ai-chat-archive owns the site-wide /api/*.\n\t\"routes\": [{ \"pattern\": \"example.com/graph/api/*\", \"zone_name\": \"example.com\" },],\n\t\"d1_databases\": [\n\t\t{\n\t\t\t\"binding\": \"DB\",\n\t\t\t\"database_name\": \"graph-notes\",\n\t\t\t/* CI refuses to deploy while \"REPLACE_AFTER_d1_create\" is here. */\n\t\t\t\"database_id\": \"REPLACE_AFTER_d1_create\"\n\t\t}\n\t]\n}\n"
+    },
+    "mixed apply": {
+      "code": 0,
+      "out": [
+        "portfolio-app bootstrap owner/graph-notes /graph (mixed: sign-in except /graph, /graph/_next/*, /graph/view) — applying\nCloudflare Access\n  + create reusable policy \"portfolio-app sign-in\" (allow: owner@example.com)\n  + create self-hosted Access app \"graph-notes (/graph)\" — destinations example.com/graph/* + example.com/graph/view/*, policy \"portfolio-app sign-in\"\n  + create reusable policy \"portfolio-app public\" (bypass: everyone)\n  + create self-hosted Access app \"graph-notes (public)\" — destinations example.com/graph + example.com/graph/_next/* + example.com/graph/view, policy \"portfolio-app public\" (anyone, no sign-in)\n  · who answers (the app with the most specific matching destination wins; Bypass lets anyone in, Allow asks for sign-in):\n  ·   example.com/graph → \"graph-notes (public)\" — Bypass, anyone\n  ·   example.com/graph/_next/* → \"graph-notes (public)\" — Bypass, anyone\n  ·   example.com/graph/view → \"graph-notes (public)\" — Bypass, anyone\n  ·   example.com/graph/view/* (narrowing) → \"graph-notes (/graph)\" — Allow, sign-in\n  ·   example.com/graph/* (the rest) → \"graph-notes (/graph)\" — Allow, sign-in\n  · now: https://example.com/graph/portfolio-app-verify answered 200 — not behind Access; https://example.com/graph/api/portfolio-app-verify answered 200 — not behind Access; https://example.com/graph/view/portfolio-app-verify answered 200 — not behind Access; https://example.com/graph answered 200 signed out — no Access redirect; https://example.com/graph/_next/portfolio-app-verify answered 200 signed out — no Access redirect; https://example.com/graph/view answered 200 signed out — no Access redirect\nD1\n  + create D1 database \"graph-notes\"\n  + write database_id into <clone>/backend/wrangler.jsonc (replaces REPLACE_AFTER_d1_create); commit it through the normal delivery path\nGitHub owner/graph-notes\n  + create environment production\n  + set secret CLOUDFLARE_API_TOKEN from keychain portfolio-app/cloudflare-deploy-token (the narrow deploy token)\n  + set secret CLOUDFLARE_ACCOUNT_ID from config accountId\n9 change(s) planned",
+        "applying:",
+        "  + created reusable policy \"portfolio-app sign-in\"",
+        "  + created Access app \"graph-notes (/graph)\"",
+        "  + created reusable policy \"portfolio-app public\" (bypass: everyone)",
+        "  + created Bypass app \"graph-notes (public)\"",
+        "  ✓ /graph redirects to test-team.cloudflareaccess.com, and its 3 public path(s) answer signed out",
+        "  AUD tag of Access app \"graph-notes (/graph)\" (created): aud-minted-1",
+        "  AUD tag of Access app \"graph-notes (public)\" (created): aud-minted-2",
+        "  + created D1 database \"graph-notes\" (00000000-0000-4000-8000-000000000001)",
+        "  + wrote database_id into <clone>/backend/wrangler.jsonc — commit it through the normal delivery path",
+        "  + created environment production on owner/graph-notes",
+        "  + set secret CLOUDFLARE_API_TOKEN on owner/graph-notes/production",
+        "  + set secret CLOUDFLARE_ACCOUNT_ID on owner/graph-notes/production",
+        "done"
+      ],
+      "err": [],
+      "http": [
+        {
+          "method": "GET",
+          "url": "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/access/policies?per_page=1000&page=1"
+        },
+        {
+          "method": "GET",
+          "url": "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/access/apps?per_page=1000&page=1"
+        },
+        {
+          "method": "GET",
+          "url": "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/access/policies?per_page=1000&page=1"
+        },
+        {
+          "method": "GET",
+          "url": "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/access/apps?per_page=1000&page=1"
+        },
+        {
+          "method": "GET",
+          "url": "https://example.com/graph/portfolio-app-verify"
+        },
+        {
+          "method": "GET",
+          "url": "https://example.com/graph/api/portfolio-app-verify"
+        },
+        {
+          "method": "GET",
+          "url": "https://example.com/graph/view/portfolio-app-verify"
+        },
+        {
+          "method": "GET",
+          "url": "https://example.com/graph"
+        },
+        {
+          "method": "GET",
+          "url": "https://example.com/graph/_next/portfolio-app-verify"
+        },
+        {
+          "method": "GET",
+          "url": "https://example.com/graph/view"
+        },
+        {
+          "method": "GET",
+          "url": "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/d1/database?name=graph-notes&per_page=100&page=1"
+        },
+        {
+          "method": "POST",
+          "url": "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/access/policies",
+          "body": {
+            "name": "portfolio-app sign-in",
+            "decision": "allow",
+            "include": [
+              {
+                "email": {
+                  "email": "owner@example.com"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "method": "POST",
+          "url": "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/access/apps",
+          "body": {
+            "name": "graph-notes (/graph)",
+            "type": "self_hosted",
+            "domain": "example.com/graph/*",
+            "destinations": [
+              {
+                "type": "public",
+                "uri": "example.com/graph/*"
+              },
+              {
+                "type": "public",
+                "uri": "example.com/graph/view/*"
+              }
+            ],
+            "policies": [
+              {
+                "id": "pol-1",
+                "precedence": 1
+              }
+            ],
+            "session_duration": "24h"
+          }
+        },
+        {
+          "method": "POST",
+          "url": "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/access/policies",
+          "body": {
+            "name": "portfolio-app public",
+            "decision": "bypass",
+            "include": [
+              {
+                "everyone": {}
+              }
+            ]
+          }
+        },
+        {
+          "method": "POST",
+          "url": "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/access/apps",
+          "body": {
+            "name": "graph-notes (public)",
+            "type": "self_hosted",
+            "domain": "example.com/graph",
+            "destinations": [
+              {
+                "type": "public",
+                "uri": "example.com/graph"
+              },
+              {
+                "type": "public",
+                "uri": "example.com/graph/_next/*"
+              },
+              {
+                "type": "public",
+                "uri": "example.com/graph/view"
+              }
+            ],
+            "policies": [
+              {
+                "id": "pol-2",
+                "precedence": 1
+              }
+            ],
+            "session_duration": "24h"
+          }
+        },
+        {
+          "method": "GET",
+          "url": "https://example.com/graph/portfolio-app-verify"
+        },
+        {
+          "method": "GET",
+          "url": "https://example.com/graph/api/portfolio-app-verify"
+        },
+        {
+          "method": "GET",
+          "url": "https://example.com/graph/view/portfolio-app-verify"
+        },
+        {
+          "method": "GET",
+          "url": "https://example.com/graph"
+        },
+        {
+          "method": "GET",
+          "url": "https://example.com/graph/_next/portfolio-app-verify"
+        },
+        {
+          "method": "GET",
+          "url": "https://example.com/graph/view"
+        },
+        {
+          "method": "GET",
+          "url": "https://example.com/graph/portfolio-app-verify"
+        },
+        {
+          "method": "GET",
+          "url": "https://example.com/graph/api/portfolio-app-verify"
+        },
+        {
+          "method": "GET",
+          "url": "https://example.com/graph/view/portfolio-app-verify"
+        },
+        {
+          "method": "GET",
+          "url": "https://example.com/graph"
+        },
+        {
+          "method": "GET",
+          "url": "https://example.com/graph/_next/portfolio-app-verify"
+        },
+        {
+          "method": "GET",
+          "url": "https://example.com/graph/view"
+        },
+        {
+          "method": "POST",
+          "url": "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/d1/database",
+          "body": {
+            "name": "graph-notes"
+          }
+        }
+      ],
+      "processes": [
+        {
+          "cmd": "git",
+          "args": [
+            "-C",
+            "<config dir>",
+            "rev-parse",
+            "--is-inside-work-tree"
+          ]
+        },
+        {
+          "cmd": "security",
+          "args": [
+            "find-generic-password",
+            "-s",
+            "portfolio-app",
+            "-a",
+            "cloudflare-setup-token",
+            "-w"
+          ]
+        },
+        {
+          "cmd": "git",
+          "args": [
+            "-C",
+            "<clone>",
+            "remote",
+            "get-url",
+            "origin"
+          ]
+        },
+        {
+          "cmd": "gh",
+          "args": [
+            "api",
+            "repos/owner/graph-notes/environments/production"
+          ]
+        },
+        {
+          "cmd": "security",
+          "args": [
+            "find-generic-password",
+            "-s",
+            "portfolio-app",
+            "-a",
+            "cloudflare-deploy-token"
+          ]
+        },
+        {
+          "cmd": "gh",
+          "args": [
+            "api",
+            "-X",
+            "PUT",
+            "repos/owner/graph-notes/environments/production"
+          ]
+        },
+        {
+          "cmd": "security",
+          "args": [
+            "find-generic-password",
+            "-s",
+            "portfolio-app",
+            "-a",
+            "cloudflare-deploy-token",
+            "-w"
+          ]
+        },
+        {
+          "cmd": "gh",
+          "args": [
+            "secret",
+            "set",
+            "CLOUDFLARE_API_TOKEN",
+            "--repo",
+            "owner/graph-notes",
+            "--env",
+            "production"
+          ],
+          "input": true
+        },
+        {
+          "cmd": "gh",
+          "args": [
+            "secret",
+            "set",
+            "CLOUDFLARE_ACCOUNT_ID",
+            "--repo",
+            "owner/graph-notes",
+            "--env",
+            "production"
+          ],
+          "input": true
+        }
+      ],
+      "wrangler": "{\n\t\"name\": \"graph-notes-backend\",\n\t// Under /graph/ on purpose: ai-chat-archive owns the site-wide /api/*.\n\t\"routes\": [{ \"pattern\": \"example.com/graph/api/*\", \"zone_name\": \"example.com\" },],\n\t\"d1_databases\": [\n\t\t{\n\t\t\t\"binding\": \"DB\",\n\t\t\t\"database_name\": \"graph-notes\",\n\t\t\t/* CI refuses to deploy while \"REPLACE_AFTER_d1_create\" is here. */\n\t\t\t\"database_id\": \"00000000-0000-4000-8000-000000000001\"\n\t\t}\n\t]\n}\n"
+    },
+    "public plan": {
+      "code": 0,
+      "out": [
+        "portfolio-app bootstrap owner/election-atlas /elections (public: no Access sign-in) — plan only; nothing changes without --apply\nCloudflare Access\n  ! public app: example.com/elections + example.com/elections/* will be reachable by anyone — the Access sign-in step is skipped\n  ✓ no Access app guards example.com/elections + example.com/elections/*\nD1\n  + create D1 database \"election-atlas\"\n  + write database_id into <clone>/backend/wrangler.jsonc (replaces REPLACE_AFTER_d1_create); commit it through the normal delivery path\nR2\n  + create R2 bucket \"election-atlas-bills\"\nWorker routes\n  · route example.com/* → Worker \"home-site\" is broader; the app's route is more specific and wins under /elections — left alone\n  · Worker \"election-atlas\" is not deployed yet, and a route can only name a deployed Worker — re-run with --public after its first deploy to add example.com/elections*\nGitHub owner/election-atlas\n  + create environment production\n  + set secret CLOUDFLARE_API_TOKEN from keychain portfolio-app/cloudflare-deploy-token (the narrow deploy token)\n  + set secret CLOUDFLARE_ACCOUNT_ID from config accountId\n6 change(s) planned"
+      ],
+      "err": [],
+      "http": [
+        {
+          "method": "GET",
+          "url": "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/access/apps?per_page=1000&page=1"
+        },
+        {
+          "method": "GET",
+          "url": "https://example.com/elections"
+        },
+        {
+          "method": "GET",
+          "url": "https://example.com/elections/portfolio-app-verify"
+        },
+        {
+          "method": "GET",
+          "url": "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/d1/database?name=election-atlas&per_page=100&page=1"
+        },
+        {
+          "method": "GET",
+          "url": "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/r2/buckets/election-atlas-bills"
+        },
+        {
+          "method": "GET",
+          "url": "https://api.cloudflare.com/client/v4/zones?name=example.com&per_page=50&page=1"
+        },
+        {
+          "method": "GET",
+          "url": "https://api.cloudflare.com/client/v4/zones/zone-1/workers/routes"
+        },
+        {
+          "method": "GET",
+          "url": "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/workers/scripts"
+        }
+      ],
+      "processes": [
+        {
+          "cmd": "git",
+          "args": [
+            "-C",
+            "<config dir>",
+            "rev-parse",
+            "--is-inside-work-tree"
+          ]
+        },
+        {
+          "cmd": "security",
+          "args": [
+            "find-generic-password",
+            "-s",
+            "portfolio-app",
+            "-a",
+            "cloudflare-setup-token",
+            "-w"
+          ]
+        },
+        {
+          "cmd": "git",
+          "args": [
+            "-C",
+            "<clone>",
+            "remote",
+            "get-url",
+            "origin"
+          ]
+        },
+        {
+          "cmd": "gh",
+          "args": [
+            "api",
+            "repos/owner/election-atlas/environments/production"
+          ]
+        },
+        {
+          "cmd": "security",
+          "args": [
+            "find-generic-password",
+            "-s",
+            "portfolio-app",
+            "-a",
+            "cloudflare-deploy-token"
+          ]
+        }
+      ],
+      "wrangler": "{\n\t\"name\": \"election-atlas\",\n\t\"d1_databases\": [\n\t\t{ \"binding\": \"DB\", \"database_name\": \"election-atlas\", \"database_id\": \"REPLACE_AFTER_d1_create\" }\n\t],\n\t// Bill PDFs.\n\t\"r2_buckets\": [{ \"binding\": \"BILLS\", \"bucket_name\": \"election-atlas-bills\" }]\n}\n"
+    },
+    "public apply": {
+      "code": 0,
+      "out": [
+        "portfolio-app bootstrap owner/election-atlas /elections (public: no Access sign-in) — applying\nCloudflare Access\n  ! public app: example.com/elections + example.com/elections/* will be reachable by anyone — the Access sign-in step is skipped\n  ✓ no Access app guards example.com/elections + example.com/elections/*\nD1\n  + create D1 database \"election-atlas\"\n  + write database_id into <clone>/backend/wrangler.jsonc (replaces REPLACE_AFTER_d1_create); commit it through the normal delivery path\nR2\n  + create R2 bucket \"election-atlas-bills\"\nWorker routes\n  · route example.com/* → Worker \"home-site\" is broader; the app's route is more specific and wins under /elections — left alone\n  + create route example.com/elections* → Worker \"election-atlas\" (publicly reachable; the Worker must pass paths outside /elections to the origin)\nGitHub owner/election-atlas\n  + create environment production\n  + set secret CLOUDFLARE_API_TOKEN from keychain portfolio-app/cloudflare-deploy-token (the narrow deploy token)\n  + set secret CLOUDFLARE_ACCOUNT_ID from config accountId\n7 change(s) planned",
+        "applying:",
+        "  + created D1 database \"election-atlas\" (00000000-0000-4000-8000-000000000001)",
+        "  + wrote database_id into <clone>/backend/wrangler.jsonc — commit it through the normal delivery path",
+        "  + created R2 bucket \"election-atlas-bills\"",
+        "  + created route example.com/elections* → Worker \"election-atlas\"",
+        "  ✓ /elections?<query> reaches the app, and /electionsportfolio-app-verify the origin",
+        "  + created environment production on owner/election-atlas",
+        "  + set secret CLOUDFLARE_API_TOKEN on owner/election-atlas/production",
+        "  + set secret CLOUDFLARE_ACCOUNT_ID on owner/election-atlas/production",
+        "done"
+      ],
+      "err": [],
+      "http": [
+        {
+          "method": "GET",
+          "url": "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/access/apps?per_page=1000&page=1"
+        },
+        {
+          "method": "GET",
+          "url": "https://example.com/elections"
+        },
+        {
+          "method": "GET",
+          "url": "https://example.com/elections/portfolio-app-verify"
+        },
+        {
+          "method": "GET",
+          "url": "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/d1/database?name=election-atlas&per_page=100&page=1"
+        },
+        {
+          "method": "GET",
+          "url": "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/r2/buckets/election-atlas-bills"
+        },
+        {
+          "method": "GET",
+          "url": "https://api.cloudflare.com/client/v4/zones?name=example.com&per_page=50&page=1"
+        },
+        {
+          "method": "GET",
+          "url": "https://api.cloudflare.com/client/v4/zones/zone-1/workers/routes"
+        },
+        {
+          "method": "GET",
+          "url": "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/workers/scripts"
+        },
+        {
+          "method": "POST",
+          "url": "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/d1/database",
+          "body": {
+            "name": "election-atlas"
+          }
+        },
+        {
+          "method": "POST",
+          "url": "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/r2/buckets",
+          "body": {
+            "name": "election-atlas-bills"
+          }
+        },
+        {
+          "method": "POST",
+          "url": "https://api.cloudflare.com/client/v4/zones/zone-1/workers/routes",
+          "body": {
+            "pattern": "example.com/elections*",
+            "script": "election-atlas"
+          }
+        },
+        {
+          "method": "GET",
+          "url": "https://example.com/elections"
+        },
+        {
+          "method": "GET",
+          "url": "https://example.com/elections?portfolio-app-verify=1"
+        },
+        {
+          "method": "GET",
+          "url": "https://example.com/electionsportfolio-app-verify"
+        }
+      ],
+      "processes": [
+        {
+          "cmd": "git",
+          "args": [
+            "-C",
+            "<config dir>",
+            "rev-parse",
+            "--is-inside-work-tree"
+          ]
+        },
+        {
+          "cmd": "security",
+          "args": [
+            "find-generic-password",
+            "-s",
+            "portfolio-app",
+            "-a",
+            "cloudflare-setup-token",
+            "-w"
+          ]
+        },
+        {
+          "cmd": "git",
+          "args": [
+            "-C",
+            "<clone>",
+            "remote",
+            "get-url",
+            "origin"
+          ]
+        },
+        {
+          "cmd": "gh",
+          "args": [
+            "api",
+            "repos/owner/election-atlas/environments/production"
+          ]
+        },
+        {
+          "cmd": "security",
+          "args": [
+            "find-generic-password",
+            "-s",
+            "portfolio-app",
+            "-a",
+            "cloudflare-deploy-token"
+          ]
+        },
+        {
+          "cmd": "gh",
+          "args": [
+            "api",
+            "-X",
+            "PUT",
+            "repos/owner/election-atlas/environments/production"
+          ]
+        },
+        {
+          "cmd": "security",
+          "args": [
+            "find-generic-password",
+            "-s",
+            "portfolio-app",
+            "-a",
+            "cloudflare-deploy-token",
+            "-w"
+          ]
+        },
+        {
+          "cmd": "gh",
+          "args": [
+            "secret",
+            "set",
+            "CLOUDFLARE_API_TOKEN",
+            "--repo",
+            "owner/election-atlas",
+            "--env",
+            "production"
+          ],
+          "input": true
+        },
+        {
+          "cmd": "gh",
+          "args": [
+            "secret",
+            "set",
+            "CLOUDFLARE_ACCOUNT_ID",
+            "--repo",
+            "owner/election-atlas",
+            "--env",
+            "production"
+          ],
+          "input": true
+        }
+      ],
+      "wrangler": "{\n\t\"name\": \"election-atlas\",\n\t\"d1_databases\": [\n\t\t{ \"binding\": \"DB\", \"database_name\": \"election-atlas\", \"database_id\": \"00000000-0000-4000-8000-000000000001\" }\n\t],\n\t// Bill PDFs.\n\t\"r2_buckets\": [{ \"binding\": \"BILLS\", \"bucket_name\": \"election-atlas-bills\" }]\n}\n"
+    },
+    "the last --wrangler and --path win": {
+      "code": 0,
+      "out": [
+        "portfolio-app bootstrap owner/graph-notes /graph — applying\nCloudflare Access\n  + create reusable policy \"portfolio-app sign-in\" (allow: owner@example.com)\n  + create self-hosted Access app \"graph-notes (/graph)\" — destinations example.com/graph + example.com/graph/*, policy \"portfolio-app sign-in\"\n  · now: https://example.com/graph answered 200 — not behind Access; https://example.com/graph/portfolio-app-verify answered 200 — not behind Access\nD1\n  + create D1 database \"graph-notes\"\n  + write database_id into <clone>/shell/wrangler.jsonc (replaces REPLACE_AFTER_d1_create); commit it through the normal delivery path\nGitHub owner/graph-notes\n  + create environment production\n  + set secret CLOUDFLARE_API_TOKEN from keychain portfolio-app/cloudflare-deploy-token (the narrow deploy token)\n  + set secret CLOUDFLARE_ACCOUNT_ID from config accountId\n7 change(s) planned",
+        "applying:",
+        "  + created reusable policy \"portfolio-app sign-in\"",
+        "  + created Access app \"graph-notes (/graph)\"",
+        "  ✓ /graph redirects to test-team.cloudflareaccess.com",
+        "  AUD tag of Access app \"graph-notes (/graph)\" (created): aud-minted-1",
+        "  + created D1 database \"graph-notes\" (00000000-0000-4000-8000-000000000001)",
+        "  + wrote database_id into <clone>/shell/wrangler.jsonc — commit it through the normal delivery path",
+        "  + created environment production on owner/graph-notes",
+        "  + set secret CLOUDFLARE_API_TOKEN on owner/graph-notes/production",
+        "  + set secret CLOUDFLARE_ACCOUNT_ID on owner/graph-notes/production",
+        "done"
+      ],
+      "err": [],
+      "http": [
+        {
+          "method": "GET",
+          "url": "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/access/policies?per_page=1000&page=1"
+        },
+        {
+          "method": "GET",
+          "url": "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/access/apps?per_page=1000&page=1"
+        },
+        {
+          "method": "GET",
+          "url": "https://example.com/graph"
+        },
+        {
+          "method": "GET",
+          "url": "https://example.com/graph/portfolio-app-verify"
+        },
+        {
+          "method": "GET",
+          "url": "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/d1/database?name=graph-notes&per_page=100&page=1"
+        },
+        {
+          "method": "POST",
+          "url": "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/access/policies",
+          "body": {
+            "name": "portfolio-app sign-in",
+            "decision": "allow",
+            "include": [
+              {
+                "email": {
+                  "email": "owner@example.com"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "method": "POST",
+          "url": "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/access/apps",
+          "body": {
+            "name": "graph-notes (/graph)",
+            "type": "self_hosted",
+            "domain": "example.com/graph",
+            "destinations": [
+              {
+                "type": "public",
+                "uri": "example.com/graph"
+              },
+              {
+                "type": "public",
+                "uri": "example.com/graph/*"
+              }
+            ],
+            "policies": [
+              {
+                "id": "pol-1",
+                "precedence": 1
+              }
+            ],
+            "session_duration": "24h"
+          }
+        },
+        {
+          "method": "GET",
+          "url": "https://example.com/graph"
+        },
+        {
+          "method": "GET",
+          "url": "https://example.com/graph/portfolio-app-verify"
+        },
+        {
+          "method": "POST",
+          "url": "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/d1/database",
+          "body": {
+            "name": "graph-notes"
+          }
+        }
+      ],
+      "processes": [
+        {
+          "cmd": "git",
+          "args": [
+            "-C",
+            "<config dir>",
+            "rev-parse",
+            "--is-inside-work-tree"
+          ]
+        },
+        {
+          "cmd": "security",
+          "args": [
+            "find-generic-password",
+            "-s",
+            "portfolio-app",
+            "-a",
+            "cloudflare-setup-token",
+            "-w"
+          ]
+        },
+        {
+          "cmd": "git",
+          "args": [
+            "-C",
+            "<clone>",
+            "remote",
+            "get-url",
+            "origin"
+          ]
+        },
+        {
+          "cmd": "gh",
+          "args": [
+            "api",
+            "repos/owner/graph-notes/environments/production"
+          ]
+        },
+        {
+          "cmd": "security",
+          "args": [
+            "find-generic-password",
+            "-s",
+            "portfolio-app",
+            "-a",
+            "cloudflare-deploy-token"
+          ]
+        },
+        {
+          "cmd": "gh",
+          "args": [
+            "api",
+            "-X",
+            "PUT",
+            "repos/owner/graph-notes/environments/production"
+          ]
+        },
+        {
+          "cmd": "security",
+          "args": [
+            "find-generic-password",
+            "-s",
+            "portfolio-app",
+            "-a",
+            "cloudflare-deploy-token",
+            "-w"
+          ]
+        },
+        {
+          "cmd": "gh",
+          "args": [
+            "secret",
+            "set",
+            "CLOUDFLARE_API_TOKEN",
+            "--repo",
+            "owner/graph-notes",
+            "--env",
+            "production"
+          ],
+          "input": true
+        },
+        {
+          "cmd": "gh",
+          "args": [
+            "secret",
+            "set",
+            "CLOUDFLARE_ACCOUNT_ID",
+            "--repo",
+            "owner/graph-notes",
+            "--env",
+            "production"
+          ],
+          "input": true
+        }
+      ],
+      "wrangler": "{\n\t\"name\": \"graph-notes-backend\",\n\t// Under /graph/ on purpose: ai-chat-archive owns the site-wide /api/*.\n\t\"routes\": [{ \"pattern\": \"example.com/graph/api/*\", \"zone_name\": \"example.com\" },],\n\t\"d1_databases\": [\n\t\t{\n\t\t\t\"binding\": \"DB\",\n\t\t\t\"database_name\": \"graph-notes\",\n\t\t\t/* CI refuses to deploy while \"REPLACE_AFTER_d1_create\" is here. */\n\t\t\t\"database_id\": \"00000000-0000-4000-8000-000000000001\"\n\t\t}\n\t]\n}\n"
+    },
+    "bootstrap without a repo is a usage error": {
+      "code": 2,
+      "out": [],
+      "err": [
+        "portfolio-app: bootstrap needs --repo <owner/name>",
+        "<usage>"
+      ],
+      "http": [],
+      "processes": [],
+      "wrangler": "{\n\t\"name\": \"graph-notes-backend\",\n\t// Under /graph/ on purpose: ai-chat-archive owns the site-wide /api/*.\n\t\"routes\": [{ \"pattern\": \"example.com/graph/api/*\", \"zone_name\": \"example.com\" },],\n\t\"d1_databases\": [\n\t\t{\n\t\t\t\"binding\": \"DB\",\n\t\t\t\"database_name\": \"graph-notes\",\n\t\t\t/* CI refuses to deploy while \"REPLACE_AFTER_d1_create\" is here. */\n\t\t\t\"database_id\": \"REPLACE_AFTER_d1_create\"\n\t\t}\n\t]\n}\n"
+    },
+    "bootstrap refuses the site root": {
+      "code": 2,
+      "out": [],
+      "err": [
+        "portfolio-app: refusing path \"/\": a sub-app needs its own prefix, not the site root",
+        "<usage>"
+      ],
+      "http": [],
+      "processes": [],
+      "wrangler": "{\n\t\"name\": \"graph-notes-backend\",\n\t// Under /graph/ on purpose: ai-chat-archive owns the site-wide /api/*.\n\t\"routes\": [{ \"pattern\": \"example.com/graph/api/*\", \"zone_name\": \"example.com\" },],\n\t\"d1_databases\": [\n\t\t{\n\t\t\t\"binding\": \"DB\",\n\t\t\t\"database_name\": \"graph-notes\",\n\t\t\t/* CI refuses to deploy while \"REPLACE_AFTER_d1_create\" is here. */\n\t\t\t\"database_id\": \"REPLACE_AFTER_d1_create\"\n\t\t}\n\t]\n}\n"
+    },
+    "verify an unprotected path": {
+      "code": 1,
+      "out": [
+        "✗ https://example.com/graph answered 200 — not behind Access",
+        "✗ https://example.com/graph/portfolio-app-verify answered 200 — not behind Access",
+        "example.com/graph is NOT behind Cloudflare Access — refusing"
+      ],
+      "err": [],
+      "http": [
+        {
+          "method": "GET",
+          "url": "https://example.com/graph"
+        },
+        {
+          "method": "GET",
+          "url": "https://example.com/graph/portfolio-app-verify"
+        }
+      ],
+      "processes": [],
+      "wrangler": "{\n\t\"name\": \"graph-notes-backend\",\n\t// Under /graph/ on purpose: ai-chat-archive owns the site-wide /api/*.\n\t\"routes\": [{ \"pattern\": \"example.com/graph/api/*\", \"zone_name\": \"example.com\" },],\n\t\"d1_databases\": [\n\t\t{\n\t\t\t\"binding\": \"DB\",\n\t\t\t\"database_name\": \"graph-notes\",\n\t\t\t/* CI refuses to deploy while \"REPLACE_AFTER_d1_create\" is here. */\n\t\t\t\"database_id\": \"REPLACE_AFTER_d1_create\"\n\t\t}\n\t]\n}\n"
+    },
+    "verify a protected path, from the config": {
+      "code": 0,
+      "out": [
+        "✓ https://example.com/graph 302 → test-team.cloudflareaccess.com",
+        "✓ https://example.com/graph/portfolio-app-verify 302 → test-team.cloudflareaccess.com",
+        "example.com/graph is behind Cloudflare Access"
+      ],
+      "err": [],
+      "http": [
+        {
+          "method": "GET",
+          "url": "https://example.com/graph"
+        },
+        {
+          "method": "GET",
+          "url": "https://example.com/graph/portfolio-app-verify"
+        }
+      ],
+      "processes": [
+        {
+          "cmd": "git",
+          "args": [
+            "-C",
+            "<config dir>",
+            "rev-parse",
+            "--is-inside-work-tree"
+          ]
+        }
+      ],
+      "wrangler": "{\n\t\"name\": \"graph-notes-backend\",\n\t// Under /graph/ on purpose: ai-chat-archive owns the site-wide /api/*.\n\t\"routes\": [{ \"pattern\": \"example.com/graph/api/*\", \"zone_name\": \"example.com\" },],\n\t\"d1_databases\": [\n\t\t{\n\t\t\t\"binding\": \"DB\",\n\t\t\t\"database_name\": \"graph-notes\",\n\t\t\t/* CI refuses to deploy while \"REPLACE_AFTER_d1_create\" is here. */\n\t\t\t\"database_id\": \"REPLACE_AFTER_d1_create\"\n\t\t}\n\t]\n}\n"
+    },
+    "verify without a path is a usage error": {
+      "code": 2,
+      "out": [],
+      "err": [
+        "portfolio-app: verify needs --path /<prefix>",
+        "<usage>"
+      ],
+      "http": [],
+      "processes": [],
+      "wrangler": "{\n\t\"name\": \"graph-notes-backend\",\n\t// Under /graph/ on purpose: ai-chat-archive owns the site-wide /api/*.\n\t\"routes\": [{ \"pattern\": \"example.com/graph/api/*\", \"zone_name\": \"example.com\" },],\n\t\"d1_databases\": [\n\t\t{\n\t\t\t\"binding\": \"DB\",\n\t\t\t\"database_name\": \"graph-notes\",\n\t\t\t/* CI refuses to deploy while \"REPLACE_AFTER_d1_create\" is here. */\n\t\t\t\"database_id\": \"REPLACE_AFTER_d1_create\"\n\t\t}\n\t]\n}\n"
+    },
+    "an unknown command is a usage error": {
+      "code": 2,
+      "out": [],
+      "err": [
+        "portfolio-app: unknown command \"deploy\"",
+        "<usage>"
+      ],
+      "http": [],
+      "processes": [],
+      "wrangler": "{\n\t\"name\": \"graph-notes-backend\",\n\t// Under /graph/ on purpose: ai-chat-archive owns the site-wide /api/*.\n\t\"routes\": [{ \"pattern\": \"example.com/graph/api/*\", \"zone_name\": \"example.com\" },],\n\t\"d1_databases\": [\n\t\t{\n\t\t\t\"binding\": \"DB\",\n\t\t\t\"database_name\": \"graph-notes\",\n\t\t\t/* CI refuses to deploy while \"REPLACE_AFTER_d1_create\" is here. */\n\t\t\t\"database_id\": \"REPLACE_AFTER_d1_create\"\n\t\t}\n\t]\n}\n"
+    }
+  }
+}
