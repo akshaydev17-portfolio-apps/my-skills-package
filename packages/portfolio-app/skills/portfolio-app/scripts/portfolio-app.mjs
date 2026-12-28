@@ -239,6 +239,8 @@ async function checkAccessCommand(values, deps) {
   if (values.env === undefined) throw new UsageError(`check-access needs --env ${PREPROD} or --env ${PRODUCTION}`);
   const environment = environmentArg(values);
   const { domain } = siteSettings(values, run);
+  // Everything about the arguments is settled before a credential is read or a request made.
+  const production = environment === PREPROD ? null : productionAccessArgs(values);
   const cf = deployCf(values, deps);
   const apps = await listAccessApps(cf);
   const policies = await listAccessPolicies(cf);
@@ -264,6 +266,15 @@ async function checkAccessCommand(values, deps) {
     return found.problems.length === 0 ? 0 : 1;
   }
 
+  const result = checkProductionAccess(apps, policies, { domain, ...production });
+  for (const line of result.lines) log(`✓ ${line}`);
+  for (const problem of result.problems) log(`✗ ${problem}`);
+  log(result.ok ? `${domain}${production.scope} has the sign-in layout it should` : `${domain}${production.scope} does NOT have the sign-in layout it should — refusing`);
+  return result.ok ? 0 : 1;
+}
+
+/** What `check-access --env production` was told about the app: `{ scope, protectedPaths, publicDestinations, isPublic }`. */
+function productionAccessArgs(values) {
   const [scope] = values.path ?? [];
   if (!scope || !/^\/[A-Za-z0-9._~/-]+$/.test(scope) || scope.endsWith("/")) throw new UsageError("check-access --env production needs --path /<path>, the app's own path");
   const destinations = (list, flag) => {
@@ -276,11 +287,7 @@ async function checkAccessCommand(values, deps) {
   }
   const given = destinations(values["protected-path"] ?? [], "--protected-path");
   const protectedPaths = given.length > 0 || values.public ? given : [scope, `${scope}/portfolio-app-verify`];
-  const result = checkProductionAccess(apps, policies, { domain, scope, protectedPaths, publicDestinations, isPublic: values.public });
-  for (const line of result.lines) log(`✓ ${line}`);
-  for (const problem of result.problems) log(`✗ ${problem}`);
-  log(result.ok ? `${domain}${scope} has the sign-in layout it should` : `${domain}${scope} does NOT have the sign-in layout it should — refusing`);
-  return result.ok ? 0 : 1;
+  return { scope, protectedPaths, publicDestinations, isPublic: values.public };
 }
 
 /** What migrate and seed hand to wrangler: the deploy token in the child's environment, unless `--local`. */
@@ -538,7 +545,13 @@ export async function main(argv, deps) {
       // A GitHub action's inputs arrive as INPUT_* variables; they become this command's flags.
       const [wrapped] = rest;
       if (!ACTION_COMMANDS.includes(wrapped)) throw new UsageError(`action needs one of: ${ACTION_COMMANDS.join(", ")}`);
-      return await main([wrapped, ...argvFromInputs(deps.env ?? {}, OPTIONS)], deps);
+      let flags;
+      try {
+        flags = argvFromInputs(deps.env ?? {}, OPTIONS);
+      } catch (err) {
+        throw new UsageError(err.message);
+      }
+      return await main([wrapped, ...flags], deps);
     }
     // bootstrap and verify without --env are the live site's commands, as they always were.
     const environment = values.env === undefined ? null : environmentArg(values);

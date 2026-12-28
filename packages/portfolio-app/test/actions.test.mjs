@@ -1,53 +1,112 @@
-// The actions under <repo>/actions/ are thin: each maps its inputs to environment variables
-// and runs one command of the tool. This holds each file against the tool's own option
-// list, as text (the repo has no YAML parser, and adds none for this). Whether GitHub runs
-// them is shown by the repo's CI, which uses one; `uses: owner/repo/actions/<x>@v1` from
-// another repo is shown by nothing here.
+// The actions under <repo>/actions/: each is run here the way a job step would run it, with
+// a small stand-in for GitHub's runner (action-runner.mjs) that fills in the inputs and
+// executes the step's real shell line. So these show that an input given in `with:` reaches
+// the tool as the right flag, and what the tool then answers.
+//
+// Every run here ends before any network call: in check-env, which makes none, or in a usage
+// error. That the commands behind them work is the other test files' subject. That GitHub
+// itself runs an action is shown by this repo's CI, which uses actions/check-env by local
+// path; `uses: owner/repo/actions/<x>@v1` from another repo is shown by nothing yet.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, readdirSync } from "node:fs";
-import { inputVariable } from "../skills/portfolio-app/scripts/lib/action-inputs.mjs";
-import { ACTION_COMMANDS, OPTIONS } from "../skills/portfolio-app/scripts/portfolio-app.mjs";
+import { readdirSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { ACTION_COMMANDS } from "../skills/portfolio-app/scripts/portfolio-app.mjs";
+import { evaluate, loadAction, parseActionYaml, runAction } from "./action-runner.mjs";
+import { SHA_A, cloneWith, fixtureText } from "./preprod-helpers.mjs";
 
 const ACTIONS = new URL("../../../actions/", import.meta.url);
-const TOOL = "packages/portfolio-app/skills/portfolio-app/scripts/portfolio-app.mjs";
-/** Inputs that are credentials: they reach the tool under the names it reads from a job's environment. */
-const CREDENTIALS = { "cloudflare-api-token": "CLOUDFLARE_API_TOKEN", "cloudflare-account-id": "CLOUDFLARE_ACCOUNT_ID", "github-token": "GH_TOKEN" };
+const FIXTURES = fileURLToPath(new URL("./fixtures/", import.meta.url));
+const action = (name) => loadAction(new URL(`${name}/action.yml`, ACTIONS));
+const CREDENTIALS = { "cloudflare-api-token": "token-not-used", "cloudflare-account-id": "account-not-used" };
+const run = (name, given, extra = {}) => runAction(action(name), { with: given, cwd: FIXTURES, github: { repository: "owner/demo", token: "gh-token-not-used" }, ...extra });
 
-function read(name) {
-  const text = readFileSync(new URL(`${name}/action.yml`, ACTIONS), "utf8");
-  const [head, runs] = text.split(/^runs:$/m);
-  const inputs = [...head.split(/^inputs:$/m)[1].matchAll(/^ {2}([a-z-]+):$/gm)].map((m) => m[1]);
-  const env = Object.fromEntries([...runs.matchAll(/^ {8}([A-Z_]+): (.+)$/gm)].map((m) => [m[1], m[2]]));
-  const run = runs.split("\n").filter((l) => /^ {6}run: /.test(l));
-  return { text, inputs, env, run };
-}
-
-test("there is one action for each command a deploy job runs, and for nothing else", () => {
-  assert.deepEqual(readdirSync(ACTIONS).sort(), [...ACTION_COMMANDS].sort());
+test("the stand-in runner reads the YAML these actions use, and refuses what it does not know", () => {
+  const doc = parseActionYaml('name: x\n# c\ninputs:\n  a:\n    description: "one: two"\n    required: true\nruns:\n  using: composite\n  steps:\n    - name: s\n      shell: bash\n      env:\n        A: ${{ inputs.a }}\n      run: echo "$A"\n');
+  assert.deepEqual(doc, { name: "x", inputs: { a: { description: "one: two", required: true } }, runs: { using: "composite", steps: [{ name: "s", shell: "bash", env: { A: "${{ inputs.a }}" }, run: 'echo "$A"' }] } });
+  assert.throws(() => parseActionYaml("run: |\n  echo\n"), /unsupported YAML scalar/);
+  assert.equal(evaluate("${{ inputs.a }}/${{ github.repository }}", { inputs: { a: "x" }, github: { repository: "o/r" } }), "x/o/r");
+  assert.throws(() => evaluate("${{ secrets.X }}", { inputs: {} }), /no secrets context/);
 });
 
-for (const name of ACTION_COMMANDS) {
-  test(`actions/${name}: every input reaches the tool as the option of the same name, and the shell line holds no input`, () => {
-    const action = read(name);
-    assert.ok(action.inputs.length > 0);
-    for (const input of action.inputs) {
-      const variable = CREDENTIALS[input] ?? inputVariable(input);
-      assert.equal(action.env[variable], `\${{ inputs.${input} }}`, `${input} → ${variable}`);
-      if (!CREDENTIALS[input]) assert.ok(input in OPTIONS, `--${input} is an option of the tool`);
-    }
-    // A variable that is no input is a fixed flag (seed is pre-prod only); it must be an option too.
-    for (const [variable, value] of Object.entries(action.env)) {
-      if (value.includes("inputs.")) continue;
-      assert.ok(Object.keys(OPTIONS).some((o) => inputVariable(o) === variable), `${variable} is an option of the tool`);
-      assert.doesNotMatch(value, /\$\{\{/);
-    }
-    assert.deepEqual(action.run, [`      run: node "$GITHUB_ACTION_PATH/../../${TOOL}" action ${name}`]);
-    assert.match(action.text, /^ {2}using: composite$/m);
-  });
-}
+test("there is one composite action for each command a deploy job runs, and for nothing else", () => {
+  assert.deepEqual(readdirSync(ACTIONS).sort(), [...ACTION_COMMANDS].sort());
+  for (const name of ACTION_COMMANDS) {
+    const loaded = action(name);
+    assert.equal(loaded.runs.using, "composite", name);
+    assert.equal(loaded.runs.steps.length, 1, name);
+    assert.ok(!loaded.runs.steps[0].run.includes("${{"), `${name}: no input is pasted into the shell line`);
+  }
+});
 
-test("the path the actions run is the tool's entry script", () => {
-  assert.ok(existsSync(new URL(`../../../${TOOL}`, import.meta.url)));
+test("actions/check-env passes the config that states everything and refuses the one that states nothing", () => {
+  const passed = run("check-env", { domain: "example.com", clone: ".", wrangler: "t2.wrangler.jsonc" });
+  assert.equal(passed.code, 0, passed.stdout + passed.stderr);
+  assert.match(passed.stdout, /demo-frontend-preprod shares nothing with demo-frontend/);
+  const refused = run("check-env", { domain: "example.com", wrangler: "t1.wrangler.jsonc" });
+  assert.equal(refused.code, 1);
+  assert.match(refused.stdout, /\[C2\].*inherits the LIVE ones/);
+  assert.equal(refused.inputs.clone, ".", "the default checkout is the job's working directory");
+});
+
+test("actions/check-env: a repeatable input takes one value per line, and a value cannot become a flag", () => {
+  const twoCrons = fixtureText("t2.wrangler.jsonc").replace('"crons": ["* * * * *"]', '"crons": ["* * * * *", "0 3 * * *"]').replace('"crons": []', '"crons": ["* * * * *", "0 3 * * *"]');
+  const clone = cloneWith({ "wrangler.jsonc": twoCrons });
+  const given = { domain: "example.com", clone, wrangler: "wrangler.jsonc" };
+  assert.equal(run("check-env", given).code, 1, "two crons on in pre-prod, none allowed");
+  assert.equal(run("check-env", { ...given, "allow-cron": "* * * * *" }).code, 1, "one allowed is not both");
+  const both = run("check-env", { ...given, "allow-cron": "* * * * *\n0 3 * * *\n" });
+  assert.equal(both.code, 0, both.stdout + both.stderr);
+  const injected = run("check-env", { ...given, "allow-cron": "* * * * *\n0 3 * * *", path: "--help" });
+  assert.equal(injected.code, 2, "a value that looks like a flag is refused as a path, not obeyed");
+  assert.match(injected.stderr, /--help/);
+});
+
+test("each action hands its inputs to the command of its name: a bad value is refused by that command, by name", () => {
+  const cases = [
+    ["check-access", { env: "staging", domain: "example.com", ...CREDENTIALS }, /--env must be production or preprod, not "staging"/],
+    ["check-access", { env: "production", domain: "example.com", path: "quiz", ...CREDENTIALS }, /check-access --env production needs --path/],
+    ["migrate", { env: "staging", ...CREDENTIALS }, /--env must be production or preprod, not "staging"/],
+    ["seed", { wrangler: "missing/wrangler.jsonc", ...CREDENTIALS }, /missing\/wrangler\.jsonc does not exist/],
+    ["verify-deploy", { env: "preprod", sha: "abc1234", ...CREDENTIALS }, /--sha: "abc1234" is not a full 40-character commit sha/],
+    ["status", { env: "staging", ...CREDENTIALS }, /--env must be production or preprod, not "staging"/],
+    ["release-gate", { sha: "abc1234", ...CREDENTIALS }, /--sha: "abc1234" is not a full 40-character commit sha/],
+    ["release-gate", { sha: SHA_A, repo: "not a repo", ...CREDENTIALS }, /release-gate needs --repo <owner\/name>/],
+    ["rollback", { env: "preprod", to: "abc1234", apply: "true", ...CREDENTIALS }, /--to: "abc1234" is not a full 40-character commit sha/],
+    ["rollback", { env: "preprod", to: SHA_A, apply: "yes", ...CREDENTIALS }, /input apply must be true or false, not "yes"/],
+  ];
+  for (const [name, given, message] of cases) {
+    const r = run(name, given);
+    assert.equal(r.code, 2, `${name}: ${r.stdout}${r.stderr}`);
+    assert.match(r.stderr, message, name);
+  }
+});
+
+test("a command that gets as far as a request is stopped by the stand-in, so no test here can reach the network", () => {
+  const r = run("check-access", { env: "preprod", domain: "example.com", ...CREDENTIALS });
+  assert.equal(r.code, 1);
+  assert.match(r.stderr, /network is off in tests: https:\/\/api\.cloudflare\.com\//);
+});
+
+test("actions/seed is pre-prod only without being told, and release-gate takes the repo from the job by default", () => {
+  // seed has no `env` input: with the fixed environment it gets as far as reading the config.
+  assert.ok(!("env" in action("seed").inputs));
+  assert.doesNotMatch(run("seed", { wrangler: "missing/wrangler.jsonc", ...CREDENTIALS }).stderr, /needs --env/);
+  // With the default repo evaluated, the refusal is about the sha, not about a missing repo.
+  const gate = run("release-gate", { sha: "abc1234", ...CREDENTIALS });
+  assert.equal(gate.inputs.repo, "owner/demo");
+  assert.doesNotMatch(gate.stderr, /needs --repo/);
+});
+
+test("credentials are required inputs and reach the tool under the names a job's environment uses", () => {
+  for (const name of ACTION_COMMANDS.filter((n) => n !== "check-env")) {
+    const loaded = action(name);
+    assert.throws(() => runAction(loaded, { with: {}, cwd: FIXTURES }), /is required/, `${name} does not run without its required inputs`);
+    assert.equal(loaded.runs.steps[0].env.CLOUDFLARE_API_TOKEN, "${{ inputs.cloudflare-api-token }}", name);
+    assert.equal(loaded.runs.steps[0].env.CLOUDFLARE_ACCOUNT_ID, "${{ inputs.cloudflare-account-id }}", name);
+    assert.equal(loaded.inputs["cloudflare-api-token"].required, true, name);
+  }
+  assert.ok(!("cloudflare-api-token" in action("check-env").inputs), "check-env needs no token");
+  assert.equal(action("release-gate").runs.steps[0].env.GH_TOKEN, "${{ inputs.github-token }}");
 });
