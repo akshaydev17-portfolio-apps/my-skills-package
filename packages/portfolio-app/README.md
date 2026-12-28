@@ -633,7 +633,10 @@ portfolio-app check-access --env production --path /elections --public
 `preprod` passes when exactly one app holds the bare pre-prod hostname and nothing else, it is
 attached to the reusable sign-in policy, it has no Bypass policy and no second Allow policy,
 any Service Auth policy on it admits only the token `preprod-checks`, and no other app holds a
-path on that host. It also reports whether that token expires.
+path on that host. It also reports whether that token expires. The deploy token cannot see the
+account's service tokens (Cloudflare answers it with an empty list), so in a deploy job the
+check passes a Service Auth policy that admits one single token and nothing else, and prints
+that which token it is was not checked; `bootstrap-site --env preprod` checks that.
 
 `production` keeps each app's layout as it is and applies three rules to it: every
 `--protected-path` resolves (the way Access resolves: an exact destination first, then the
@@ -803,7 +806,7 @@ and its value is never written to a file, a log line or the plan output.
 
 The setup token's permissions, as the Cloudflare dashboard names them. Some reads name a missing
 permission: when the token may not read an R2 bucket (`--public` or `--env preprod`), the zone,
-its Worker routes or the Worker scripts (`--public`), or the service tokens (`bootstrap-site`),
+its Worker routes or the Worker scripts (`--public`), or is refused the service tokens (`bootstrap-site`),
 the plan shows a `✗` line naming the permission to add. A token missing Access or D1 permission fails the run (exit 1) with Cloudflare's error
 instead. Planning only reads, so a token that can read but not edit R2 Storage or Workers Routes
 passes the plan and is caught at `--apply`, possibly after D1 or R2 already exist; re-running
@@ -817,7 +820,7 @@ after fixing the token resumes safely, since every step only fills in what is mi
 | Zone · Zone · Read, on the site's zone | `--public`: finding the zone id for the routes |
 | Zone · Workers Routes · Edit, on the site's zone | `--public`: listing, creating and replacing (deleting the old pair of) the route |
 | Account · Workers Scripts · Read | `--public`: checking the Worker is deployed before routing to it |
-| Account · Access: Service Tokens · Edit | `bootstrap-site --env preprod`: listing and creating the service token. Whether the setup token already has it is not known; a plan made with a token that lacks it shows a `✗` line naming it |
+| Account · Access: Service Tokens · Edit | `bootstrap-site --env preprod`: listing and creating the service token. A token that lacks it can pass the plan and be refused at `--apply`: see "Run for real, reported by the operator" under the pre-prod research notes |
 
 Create each once (the `-w` with no value makes `security` prompt for it, so it stays out of
 shell history):
@@ -1032,7 +1035,8 @@ A rollback reaches the 100 most recent versions. The first deployment in the dep
 is the active one. Setting a Worker secret through the API "creates a new version".
 
 **Read from the account, with the narrow deploy token, GET only.** Access apps and policies,
-service tokens (there were none), Worker deployments, versions (`?per_page=100` was accepted)
+service tokens (the list reads empty with this token, also once a token exists: seen
+2026-12-28), Worker deployments, versions (`?per_page=100` was accepted)
 and single versions, secret names, a Worker that does not exist (404, error 10007), D1 by name,
 by id and its Time Travel bookmark, an R2 bucket that does not exist (404, error 10006). The
 shapes are saved, with every identifying value replaced, in
@@ -1065,31 +1069,55 @@ election-atlas's main branch printed only `election-atlas-preprod` and
 `check-access` (both environments), `status`, `verify-deploy`, `release-gate`, the `rollback`
 plan and `verify --env preprod` each ran against the real account and repo and attempted none.
 Where a command reads the setup token, the harness handed it the deploy token: the setup token
-was not read at any point.
+was not read at any point in these runs.
 
-**Never run for real.** Every write the pre-prod commands make. The tests show which calls
-would be sent and in what order, against stubs; they do not show that the services accept them.
+**Run for real, reported by the operator.** The operator ran these on 2026-12-28 with the tool at
+tag `v1` (8d6fc54) and reported the results; whoever wrote these notes did not observe them.
+
+- `bootstrap-site --env preprod --apply`, first run: `POST /access/apps` with the bare-hostname
+  destination created `preprod (all apps)`. The setup token did not have "Access: Service
+  Tokens · Edit" yet. Listing service tokens with it answered 200 with 0 tokens, so the plan
+  showed no `✗`; `POST /access/service_tokens` then answered 403 with
+  `errors: [{ code: 1010, error: "auth.forbidden" }]` and no `message`, which the tool printed
+  as `1010: undefined`. The sign-in app stayed in place.
+- The same command after the permission was added picked up from there:
+  `POST /access/service_tokens` with `duration: "forever"`, the keychain write of the token's id
+  and secret, `POST /access/policies` with `decision: "non_identity"` and a `service_token` rule,
+  and `PUT /access/apps/{id}` adding that policy all succeeded. A re-plan printed every item as
+  existing, the token with "it never expires", and "nothing to change".
+- `bootstrap --env preprod --apply` for site-themes: `gh` created the `preprod` environment and
+  set the two deploy secrets, read back by name.
+- The `check-env` and `check-access` actions were used from another repo, site-themes. In its CI
+  `check-access` refused a sound gate, because the deploy token's list of service tokens is
+  empty; the check now allows for that (`test/check-access.test.mjs`).
+
+**Never run for real, as far as is recorded.** The other writes the pre-prod commands make. The
+tests show which calls would be sent and in what order, against stubs; they do not show that the
+services accept them.
 
 | call | made by |
 |---|---|
-| `POST /access/apps` with a bare-hostname destination | `bootstrap-site --apply` |
-| `POST /access/service_tokens` with `duration: "forever"`; `DELETE` of one | `bootstrap-site --apply` |
-| `POST /access/policies` with `decision: "non_identity"` | `bootstrap-site --apply` |
-| `PUT /access/apps/{id}` adding a second policy | `bootstrap-site --apply` |
-| `security -i` writing the real keychain (run only on a throwaway keychain file) | `bootstrap-site --apply` |
+| `DELETE /access/service_tokens/{id}`, when the keychain write fails | `bootstrap-site --apply` |
 | `POST /d1/database`, `POST /r2/buckets` for a `-preprod` name | `bootstrap --env preprod --apply` |
-| `gh` creating the `preprod` environment and setting its secrets and variables | `bootstrap --env preprod --apply` |
+| `gh` setting the `preprod` environment's variables, and its secrets other than the two deploy secrets | `bootstrap --env preprod --apply` |
 | `PUT /workers/scripts/{name}/secrets` | `bootstrap --env preprod --apply` |
 | `POST /workers/scripts/{name}/deployments` | `rollback --apply` |
 | every `wrangler d1` command with `--remote` (export, execute, migrations apply) | `migrate`, `seed` |
-| `uses: akshaydev17-portfolio-apps/my-skills-package/actions/<x>@<ref>` from another repo | an app's workflow (this repo's CI runs one by local path) |
+| `uses: akshaydev17-portfolio-apps/my-skills-package/actions/<x>@<ref>` from another repo for any action but `check-env` and `check-access` | an app's workflow (this repo's CI runs one by local path) |
 
 **Not verified.**
 
-- Whether the setup token has "Access: Service Tokens" permission. It was never read here. If
-  it lacks it, the `bootstrap-site` plan shows a `✗` naming the permission.
-- What a `forever` token looks like when listed (whether it has an `expires_at`).
-  `check-access` treats `duration: "forever"`, or no `expires_at`, as never expiring.
+- Whether a bare-hostname destination covers every path on the live host. The host does not
+  exist yet.
+- What a setup token without "Access: Service Tokens" permission is answered when the account
+  does have a service token; the empty list reported above was read before one existed. If it is
+  empty then too, as it is for the deploy token, the plan takes the list at its word: it plans to
+  create `preprod-checks` even if it exists, and shows a `✗` on an existing
+  `portfolio-app preprod-checks` policy. If Cloudflare refuses the read, the plan shows a `✗`
+  naming the permission.
+- The raw listed shape of a `forever` token (whether it has an `expires_at`): the re-plan's "it
+  never expires" fits either. `check-access` treats `duration: "forever"`, or no `expires_at`,
+  as never expiring.
 - Whether a version made by setting a secret is also deployed at once. If it is, a Worker
   reads as untagged after a secret is set, until its next tagged deploy.
 - `wrangler d1` with `--remote` against a Python Worker's config.

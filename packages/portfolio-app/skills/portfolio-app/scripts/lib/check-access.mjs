@@ -12,7 +12,10 @@
 // the app with the most specific destination decide, so any second app on that host,
 // whatever its policy, would decide who gets in on its own paths. The whole-host app may
 // carry exactly two things: the reusable sign-in policy, and a Service Auth policy that
-// admits the one named service token.
+// admits the one named service token. The deploy token cannot see the account's service
+// tokens (Cloudflare answers it with an empty list, not a refusal), so a deploy job checks
+// that such a policy names one single token and nothing else; which token it is,
+// `bootstrap-site --env preprod` checks with the setup token.
 //
 // Production: an app keeps the layout it has. Three rules, the ones each app's own
 // access_check.py applied by hand: every protected path resolves to an app that asks for
@@ -20,7 +23,7 @@
 // nothing under the app's path but the public destinations the app names.
 
 import { appPolicies, appUris } from "./cloudflare.mjs";
-import { SERVICE_TOKEN_NAME } from "./env.mjs";
+import { PREPROD, SERVICE_TOKEN_NAME } from "./env.mjs";
 
 const hostOf = (uri) => uri.replace(/^https?:\/\//, "").split("/")[0];
 const pathOf = (uri) => {
@@ -51,13 +54,26 @@ export function admitsOnlyTokens(policy, tokenIds) {
 }
 
 /**
+ * Whether `policy` is a Service Auth policy whose whole include is one rule naming one
+ * service token by id: no second rule, nothing for everyone or for any valid token, no
+ * require or exclude. It says nothing about which token that is.
+ */
+export function admitsOneNamedToken(policy) {
+  const id = (policy.include ?? [])[0]?.service_token?.token_id;
+  return (policy.include ?? []).length === 1 && typeof id === "string" && id !== "" && admitsOnlyTokens(policy, [id]);
+}
+
+/**
  * Judges the Access layout of one hostname that is meant to sit behind a single sign-in app.
  * `serviceTokens` is the account's service-token list, or null when it could not be read.
+ * `tokensComplete` says the list came from a credential that sees every service token (the
+ * setup token), so a token missing from it does not exist. Without it, a list that lacks the
+ * named token leaves the token's identity unknown, and only the policy's shape is judged.
  * Returns `{ app, serviceAuth, problems, notes }`: `app` is the whole-host app (or null),
  * `serviceAuth` the Service Auth policy on it (or null). The host is behind its gate when
  * `problems` is empty.
  */
-export function inspectHostAccess(apps, policies, { host, policyName, serviceTokens = null }) {
+export function inspectHostAccess(apps, policies, { host, policyName, serviceTokens = null, tokensComplete = false }) {
   const problems = [];
   const notes = [];
   const whole = apps.filter((app) => appUris(app).includes(host));
@@ -98,8 +114,11 @@ export function inspectHostAccess(apps, policies, { host, policyName, serviceTok
     } else if (policy.decision === "allow") {
       problems.push(`Access app "${app.name}" has a second Allow policy, "${policy.name}": only "${policyName}" decides who may sign in to ${host}`);
     } else if (policy.decision === "non_identity") {
-      if (serviceTokens === null) notes.push(`Access app "${app.name}" has the Service Auth policy "${policy.name}"; the service tokens could not be read, so which token it admits was not checked`);
-      else if (!admitsOnlyTokens(policy, tokenIds)) problems.push(`Service Auth policy "${policy.name}" on "${app.name}" admits something other than the service token "${SERVICE_TOKEN_NAME}"`);
+      const unseen = serviceTokens === null ? "the service tokens could not be read" : `this credential's list of service tokens does not show "${SERVICE_TOKEN_NAME}"`;
+      if (serviceTokens === null || (tokenIds.length === 0 && !tokensComplete)) {
+        if (admitsOneNamedToken(policy)) notes.push(`Access app "${app.name}" has the Service Auth policy "${policy.name}", which admits one single service token and nothing else; ${unseen}, so which token it admits was not checked with this credential: bootstrap-site --env ${PREPROD} checks it`);
+        else problems.push(`Service Auth policy "${policy.name}" on "${app.name}" does not admit one single service token and nothing else (its include must be one rule naming one token, with no require or exclude); ${unseen}, so only its shape was checked`);
+      } else if (!admitsOnlyTokens(policy, tokenIds)) problems.push(`Service Auth policy "${policy.name}" on "${app.name}" admits something other than the service token "${SERVICE_TOKEN_NAME}"`);
       if (serviceAuth) problems.push(`Access app "${app.name}" has more than one Service Auth policy`);
       serviceAuth = policy;
     } else if (policy.decision !== "deny") {

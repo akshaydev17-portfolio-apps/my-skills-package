@@ -6,7 +6,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  admitsOnlyTokens, checkProductionAccess, destinationCovers, inspectHostAccess, resolveApp, tokenExpiry,
+  admitsOneNamedToken, admitsOnlyTokens, checkProductionAccess, destinationCovers, inspectHostAccess, resolveApp, tokenExpiry,
 } from "../skills/portfolio-app/scripts/lib/check-access.mjs";
 import { main } from "../skills/portfolio-app/scripts/portfolio-app.mjs";
 import { ACCOUNT, DEPLOY_TOKEN, DOMAIN } from "./helpers.mjs";
@@ -69,10 +69,54 @@ test("a Service Auth policy passes only when it admits the one named token and n
   assert.equal(everyone.problems.length, 1);
 });
 
+test("when the list read does not show the named token, a Service Auth policy is judged by its shape alone, and the note says so", () => {
+  // The deploy token: Cloudflare answers its read of the service tokens with 200 and an empty list.
+  const withService = (policy) => [wholeHostApp([{ ...policy, precedence: 2 }])];
+  for (const tokens of [[], [serviceToken({ id: "tok-9", name: "someone-else" })]]) {
+    const shaped = inspect(withService(serviceAuthPolicy("tok-1")), { tokens });
+    assert.deepEqual(shaped.problems, []);
+    assert.equal(shaped.serviceAuth.name, "portfolio-app preprod-checks");
+    assert.equal(shaped.notes.length, 1);
+    assert.match(shaped.notes[0], /does not show "preprod-checks", so which token it admits was not checked with this credential: bootstrap-site --env preprod checks it/);
+
+    const refused = {
+      "a second token": { include: [{ service_token: { token_id: "tok-1" } }, { service_token: { token_id: "tok-2" } }] },
+      "everyone beside the token": { include: [{ service_token: { token_id: "tok-1" } }, { everyone: {} }] },
+      "everyone alone": { include: [{ everyone: {} }] },
+      "any valid token": { include: [{ any_valid_service_token: {} }] },
+      "a rule with a second key": { include: [{ service_token: { token_id: "tok-1" }, everyone: {} }] },
+      "no token id": { include: [{ service_token: {} }] },
+      "no include": { include: [] },
+      "a require": { require: [{ everyone: {} }] },
+      "an exclude": { exclude: [{ everyone: {} }] },
+    };
+    for (const [what, over] of Object.entries(refused)) {
+      const found = inspect(withService(serviceAuthPolicy("tok-1", over)), { tokens });
+      assert.equal(found.problems.length, 1, what);
+      assert.match(found.problems[0], /does not admit one single service token and nothing else .*only its shape was checked/, what);
+      assert.deepEqual(found.notes, [], what);
+    }
+  }
+});
+
+test("a list that shows the named token under another id than the policy's is refused, as before", () => {
+  const found = inspect([wholeHostApp([{ ...serviceAuthPolicy("tok-9"), precedence: 2 }])], { tokens: [serviceToken()] });
+  assert.equal(found.problems.length, 1);
+  assert.match(found.problems[0], /admits something other than the service token "preprod-checks"/);
+  assert.deepEqual(found.notes, []);
+});
+
+test("a list from a credential that sees every token is taken at its word: a token missing from it is a problem", () => {
+  const found = inspectHostAccess([wholeHostApp([{ ...serviceAuthPolicy(), precedence: 2 }])], [signInPolicy()], { host: PREPROD_HOST, policyName: POLICY, serviceTokens: [], tokensComplete: true });
+  assert.match(found.problems[0], /admits something other than the service token "preprod-checks"/);
+});
+
 test("when the service tokens cannot be read, a Service Auth policy is noted as unchecked, not passed as checked", () => {
   const found = inspectHostAccess([wholeHostApp([{ ...serviceAuthPolicy(), precedence: 2 }])], [signInPolicy()], { host: PREPROD_HOST, policyName: POLICY, serviceTokens: null });
   assert.deepEqual(found.problems, []);
   assert.match(found.notes[0], /which token it admits was not checked/);
+  const open = inspectHostAccess([wholeHostApp([{ ...serviceAuthPolicy("tok-1", { include: [{ any_valid_service_token: {} }] }), precedence: 2 }])], [signInPolicy()], { host: PREPROD_HOST, policyName: POLICY, serviceTokens: null, tokensComplete: true });
+  assert.equal(open.problems.length, 1);
 });
 
 test("a wildcard app that lets anyone in over the host is refused; one that asks for sign-in is noted", () => {
@@ -88,6 +132,8 @@ test("admitsOnlyTokens and tokenExpiry", () => {
   assert.equal(admitsOnlyTokens(serviceAuthPolicy("t", { decision: "allow" }), ["t"]), false);
   assert.equal(admitsOnlyTokens(serviceAuthPolicy("t", { include: [] }), ["t"]), false);
   assert.equal(admitsOnlyTokens(serviceAuthPolicy("t", { require: [{ everyone: {} }] }), ["t"]), false);
+  assert.equal(admitsOneNamedToken(serviceAuthPolicy("t")), true);
+  assert.equal(admitsOneNamedToken(serviceAuthPolicy("t", { decision: "allow" })), false);
   assert.equal(tokenExpiry(serviceToken()), null);
   assert.equal(tokenExpiry({ name: "preprod-checks" }), null);
   assert.match(tokenExpiry(serviceToken({ duration: "8760h", expires_at: "2027-12-28T00:00:00Z" })), /EXPIRES at 2027-12-28T00:00:00Z \(duration 8760h\)/);
@@ -177,6 +223,21 @@ test("cli check-access --env preprod reports the token that never expires, and w
   const expiring = await cli(world, ["check-access", "--env", "preprod", "--domain", DOMAIN]);
   assert.equal(expiring.code, 0);
   assert.match(expiring.out, /! service token "preprod-checks".*EXPIRES at 2027-12-28/);
+});
+
+test("cli check-access --env preprod passes, with the note, when the deploy token's list of service tokens is empty", async () => {
+  const world = preprodWorld();
+  world.site.apps = [wholeHostApp([{ ...serviceAuthPolicy(), precedence: 2 }])];
+  const shaped = await cli(world, ["check-access", "--env", "preprod", "--domain", DOMAIN]);
+  assert.equal(shaped.code, 0, shaped.out);
+  assert.match(shaped.out, /· Access app "preprod \(all apps\)" has the Service Auth policy "portfolio-app preprod-checks".*was not checked with this credential: bootstrap-site --env preprod checks it/);
+  assert.match(shaped.out, /· a Service Auth policy is attached; the deploy token cannot see which service token it admits/);
+  assert.doesNotMatch(shaped.out, /no service token is attached/);
+
+  world.site.apps = [wholeHostApp([{ ...serviceAuthPolicy("tok-1", { include: [{ any_valid_service_token: {} }] }), precedence: 2 }])];
+  const open = await cli(world, ["check-access", "--env", "preprod", "--domain", DOMAIN]);
+  assert.equal(open.code, 1);
+  assert.match(open.out, /✗ Service Auth policy "portfolio-app preprod-checks" on "preprod \(all apps\)" does not admit one single service token and nothing else/);
 });
 
 test("cli check-access --env production applies the three rules to one app's path", async () => {
