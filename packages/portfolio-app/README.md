@@ -806,7 +806,7 @@ and its value is never written to a file, a log line or the plan output.
 
 The setup token's permissions, as the Cloudflare dashboard names them. Some reads name a missing
 permission: when the token may not read an R2 bucket (`--public` or `--env preprod`), the zone,
-its Worker routes or the Worker scripts (`--public`), or the service tokens (`bootstrap-site`),
+its Worker routes or the Worker scripts (`--public`), or is refused the service tokens (`bootstrap-site`),
 the plan shows a `✗` line naming the permission to add. A token missing Access or D1 permission fails the run (exit 1) with Cloudflare's error
 instead. Planning only reads, so a token that can read but not edit R2 Storage or Workers Routes
 passes the plan and is caught at `--apply`, possibly after D1 or R2 already exist; re-running
@@ -820,7 +820,7 @@ after fixing the token resumes safely, since every step only fills in what is mi
 | Zone · Zone · Read, on the site's zone | `--public`: finding the zone id for the routes |
 | Zone · Workers Routes · Edit, on the site's zone | `--public`: listing, creating and replacing (deleting the old pair of) the route |
 | Account · Workers Scripts · Read | `--public`: checking the Worker is deployed before routing to it |
-| Account · Access: Service Tokens · Edit | `bootstrap-site --env preprod`: listing and creating the service token. Whether the setup token already has it is not known; a plan made with a token that lacks it shows a `✗` line naming it |
+| Account · Access: Service Tokens · Edit | `bootstrap-site --env preprod`: listing and creating the service token. A token that lacks it may be answered with an empty list instead of a refusal: see "Not verified" under the pre-prod research notes |
 
 Create each once (the `-w` with no value makes `security` prompt for it, so it stays out of
 shell history):
@@ -1091,7 +1091,10 @@ would be sent and in what order, against stubs; they do not show that the servic
 **Not verified.**
 
 - Whether the setup token has "Access: Service Tokens" permission. It was never read here. If
-  it lacks it, the `bootstrap-site` plan shows a `✗` naming the permission.
+  it lacks it and Cloudflare refuses the read, the `bootstrap-site` plan shows a `✗` naming the
+  permission. If Cloudflare answers with an empty list, as it does the deploy token, the plan
+  takes the list at its word: it plans to create `preprod-checks` even if it exists, and shows
+  a `✗` on an existing `portfolio-app preprod-checks` policy.
 - What a `forever` token looks like when listed (whether it has an `expires_at`).
   `check-access` treats `duration: "forever"`, or no `expires_at`, as never expiring.
 - Whether a version made by setting a secret is also deployed at once. If it is, a Worker
