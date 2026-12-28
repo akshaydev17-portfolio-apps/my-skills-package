@@ -73,7 +73,7 @@ export async function planSite({ cf, run, fetch }, { config }) {
   if (signIn) access("policy", "ok", `reusable policy "${signIn.name}" exists`, { policyId: signIn.id });
   else access("policy", "conflict", `no reusable policy "${POLICY_NAME}": the pre-prod sign-in app reuses the one the live apps use, and it does not exist`);
 
-  const found = inspectHostAccess(apps, policies, { host, policyName: POLICY_NAME, serviceTokens: tokens.value ?? null });
+  const found = inspectHostAccess(apps, policies, { host, policyName: POLICY_NAME, serviceTokens: tokens.value ?? null, tokensComplete: true });
   const missing = !found.app && found.problems.length === 1 && apps.every((a) => !a.destinations?.some((d) => d.uri === host));
   if (missing) {
     access("app", signIn ? "create" : "info",

@@ -268,6 +268,7 @@ async function checkAccessCommand(values, deps) {
       log(`✓ Access app "${found.app.name}" guards the whole of ${host}: sign-in by "${POLICY_NAME}", no Bypass, no other app on the host`);
       const token = (tokens ?? []).find((t) => t.name === SERVICE_TOKEN_NAME);
       if (found.serviceAuth && token) log(`${tokenExpiry(token) ? "!" : "✓"} service token "${SERVICE_TOKEN_NAME}" may pass it for machine checks; ${tokenExpiry(token) ?? "it never expires"}`);
+      else if (found.serviceAuth) log(`· a Service Auth policy is attached; the deploy token cannot see which service token it admits, nor whether that token expires`);
       else log(`· no service token is attached: hosted checks of pre-prod need a signed-in browser`);
     }
     log(found.problems.length === 0 ? `${host} is behind its sign-in app` : `${host} is NOT safely behind sign-in — refusing`);

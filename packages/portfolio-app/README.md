@@ -633,7 +633,10 @@ portfolio-app check-access --env production --path /elections --public
 `preprod` passes when exactly one app holds the bare pre-prod hostname and nothing else, it is
 attached to the reusable sign-in policy, it has no Bypass policy and no second Allow policy,
 any Service Auth policy on it admits only the token `preprod-checks`, and no other app holds a
-path on that host. It also reports whether that token expires.
+path on that host. It also reports whether that token expires. The deploy token cannot see the
+account's service tokens (Cloudflare answers it with an empty list), so in a deploy job the
+check passes a Service Auth policy that admits one single token and nothing else, and prints
+that which token it is was not checked; `bootstrap-site --env preprod` checks that.
 
 `production` keeps each app's layout as it is and applies three rules to it: every
 `--protected-path` resolves (the way Access resolves: an exact destination first, then the
@@ -1032,7 +1035,8 @@ A rollback reaches the 100 most recent versions. The first deployment in the dep
 is the active one. Setting a Worker secret through the API "creates a new version".
 
 **Read from the account, with the narrow deploy token, GET only.** Access apps and policies,
-service tokens (there were none), Worker deployments, versions (`?per_page=100` was accepted)
+service tokens (the list reads empty with this token, also once a token exists: seen
+2026-12-28), Worker deployments, versions (`?per_page=100` was accepted)
 and single versions, secret names, a Worker that does not exist (404, error 10007), D1 by name,
 by id and its Time Travel bookmark, an R2 bucket that does not exist (404, error 10006). The
 shapes are saved, with every identifying value replaced, in

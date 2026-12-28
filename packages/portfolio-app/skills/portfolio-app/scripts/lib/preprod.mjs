@@ -76,7 +76,7 @@ async function planAccess({ cf }, { config }) {
   } catch (err) {
     if (err.status !== 401 && err.status !== 403) throw err;
   }
-  const found = inspectHostAccess(apps, policies, { host, policyName: POLICY_NAME, serviceTokens: tokens });
+  const found = inspectHostAccess(apps, policies, { host, policyName: POLICY_NAME, serviceTokens: tokens, tokensComplete: true });
   const line = (kind, state, summary, extra = {}) => ({ step: "access", kind, state, summary, ...extra });
   const actions = found.problems.map((problem) => line("app-problem", "conflict", problem));
   if (found.app && found.problems.length === 0) {
