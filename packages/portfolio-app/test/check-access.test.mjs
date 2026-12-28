@@ -191,3 +191,12 @@ test("cli check-access --env production applies the three rules to one app's pat
   const usage = await cli(world, ["check-access", "--domain", DOMAIN]);
   assert.equal(usage.code, 2);
 });
+
+test("cli check-access --env production refuses a second --path instead of leaving it unchecked", async () => {
+  const world = preprodWorld();
+  world.site.apps = layout;
+  const r = await cli(world, ["check-access", "--env", "production", "--domain", DOMAIN, "--path", "/elections", "--path", "/quiz", "--public"]);
+  assert.equal(r.code, 2);
+  assert.match(r.out, /check-access --env production takes one --path, not 2 \(\/elections, \/quiz\)/);
+  assert.deepEqual(r.http.calls, []);
+});

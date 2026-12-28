@@ -71,8 +71,8 @@ export function preprodWorld({ siteReady = true } = {}) {
 }
 
 /**
- * helpers.mjs's fake account, plus service tokens, policy updates, Workers (deployments,
- * versions, secrets) and D1 bookmarks. It takes the setup token and the deploy token alike
+ * helpers.mjs's fake account, plus service tokens, Workers (deployments, versions,
+ * secrets), D1 databases by id and D1 bookmarks. It takes the setup token and the deploy token alike
  * and records which one each call carried (`call.token`), so a test can say who did what.
  */
 export function preprodFetch(state) {
@@ -105,12 +105,6 @@ export function preprodFetch(state) {
         return json(200, okBody({ id: one }));
       }
     }
-    const onePolicy = path.match(new RegExp(`^${base}/access/policies/([^/]+)$`));
-    if (onePolicy && method === "PUT") {
-      const index = state.policies.findIndex((p) => p.id === onePolicy[1]);
-      state.policies[index] = { ...state.policies[index], ...body };
-      return json(200, okBody(state.policies[index]));
-    }
     const script = path.match(new RegExp(`^${base}/workers/scripts/([^/]+)/(deployments|versions|secrets)(?:/([^/]+))?$`));
     if (script) {
       const [, name, area, id] = script;
@@ -133,6 +127,11 @@ export function preprodFetch(state) {
         found.secretValues = { ...found.secretValues, [body.name]: body.text };
         return json(200, okBody({ name: body.name, type: "secret_text" }));
       }
+    }
+    const oneD1 = path.match(new RegExp(`^${base}/d1/database/([^/]+)$`));
+    if (oneD1 && method === "GET") {
+      const db = state.d1.find((d) => d.uuid === oneD1[1]);
+      return db ? json(200, { ...clone(recorded.d1), result: { ...clone(recorded.d1.result), ...db } }) : json(404, { success: false, errors: [{ code: 7404, message: "not found" }] });
     }
     const bookmark = path.match(new RegExp(`^${base}/d1/database/([^/]+)/time_travel/bookmark$`));
     if (bookmark && method === "GET") return json(200, clone(recorded.d1Bookmark));

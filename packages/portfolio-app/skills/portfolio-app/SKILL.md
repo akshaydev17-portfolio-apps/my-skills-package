@@ -73,13 +73,13 @@ The site has a second copy at `preprod.<domain>` (for this site, `preprod.akshay
 - states `routes`, all on `preprod.<domain>`, one for each live path and no other (C2); only `site-shell` holds the bare hostname, as a Custom Domain;
 - states `"workers_dev": false` and `"preview_urls": false` (C3);
 - states `triggers`: `{ "crons": [] }`, or live crons the user has named for pre-prod with `--allow-cron` (C4);
-- restates every binding and every var the top level has, under the same binding names, pointing at the twins: `<db>-preprod` with an id of its own and the same `migrations_dir`, `<bucket>-preprod`, `<service>-preprod` (C5);
+- restates every binding and every var the top level has, under the same binding names, pointing at the twins: `<db>-preprod` with an id of its own (no live id of any config in the repo) and the same `migrations_dir`, `<bucket>-preprod`, `<service>-preprod` (C5);
 - has no var that names the live hostname (C6);
 - limits any `send_email` binding to named destination addresses (C7);
 
 and the top level names no `-preprod` resource (C8). A config key the check has no rule for is refused, not waved through.
 
-**Three workflows per repo, the same shape everywhere.** `ci.yml` (tests and `check-env`; on a push to `main` it calls `deploy.yml` for `preprod`), `deploy.yml` (inputs `environment` and `sha`; one job per Worker group with `environment: <environment>`, jobs chained with `needs:`), `release.yml` (runs the release gate, then calls `deploy.yml` for `production`). The steps of a deploy job, in this order, for both environments:
+**Three workflows per repo, the same shape everywhere.** `ci.yml` (tests and `check-env`; on a push to `main` it calls `deploy.yml` for `preprod`), `deploy.yml` (inputs `environment` and `sha`; one job per Worker group with `environment: <environment>`, jobs chained with `needs:`), `release.yml` (runs the release gate in a job with `environment: production`, then calls `deploy.yml` for `production`). The steps of a deploy job, in this order, for both environments:
 
 1. its own guard: `production` only for a commit on `main` that passed the release gate; `preprod` only from `main`
 2. `check-env`
@@ -90,6 +90,8 @@ and the top level names no `-preprod` resource (C8). A config key the check has 
 7. the app's smoke check, given a base URL; in `preprod` it sends the service token, and without one it is reported as skipped, never as passed
 
 Steps 2, 3, 4 and 6, the release gate, `seed`, `status` and `rollback` are actions in this repo, so a deploy job runs the tool with no install: `uses: akshaydev17-portfolio-apps/my-skills-package/actions/<command>@v1`. They take the deploy token as an input (`cloudflare-api-token: ${{ secrets.CLOUDFLARE_API_TOKEN }}`), never from this machine.
+
+**No job but `deploy.yml`'s declares `environment: preprod`.** GitHub records a deployment for every job that names an environment, and the release gate reads the newest `preprod` record of the commit. The gate job under `preprod` would read its own unfinished record and never pass; a `seed`, `status` or `rollback` job there would add a `success` that hides a failed deploy. The gate job uses `environment: production`; run the others from this machine, or in a job with `environment: production`.
 
 **What an app supplies**, and nothing else:
 
@@ -109,9 +111,9 @@ All take `--env preprod` or `--env production` where both make sense. Only the f
 | `bootstrap-site --env preprod [--apply]` | Once for the site: the whole-host sign-in app, then the service token and its Service Auth policy on that app only. The token's secret goes to the keychain. |
 | `bootstrap --env preprod --repo <owner/name> --clone <dir> [--access-vars] [--apply]` | An app's twins: D1 and R2 found or created, the D1 id written into `env.preprod`, the GitHub `preprod` environment with the deploy credentials and the service token, the secrets of `preprod/secrets.json`. Creates no Access app. |
 | `check-env [--path /<prefix>…] [--allow-cron "<expr>"…]` | The config rules above. Reads files only. `--path` gives the live prefixes of a Worker whose routes are attached outside its config (a `--public` app). |
-| `check-access --env <env>` | The sign-in layout, asked of the API. `preprod`: one app over the whole host, no Bypass, nothing else on the host. `production`: `--path /<path>` with `--protected-path`, `--public-path` or `--public` describing the app. |
-| `migrate --env <env>` | Pending D1 migrations: restore point, apply, foreign-key check, row counts per table. In `preprod` a pending migration first refreshes the database from prod, so it runs on today's data. |
-| `seed --env preprod` | Replaces each pre-prod database with a copy of prod, then runs `preprod/after-seed.sql`. Prints counts only. |
+| `check-access --env <env>` | The sign-in layout, asked of the API. `preprod`: one app over the whole host, no Bypass, nothing else on the host. `production`: one `--path /<path>` with `--protected-path`, `--public-path` or `--public` describing the app. |
+| `migrate --env <env>` | Pending D1 migrations: restore point, apply, foreign-key check (also when nothing is pending), row counts per table. In `preprod` a pending migration first refreshes the database from prod, so it runs on today's data. |
+| `seed --env preprod` | Replaces each pre-prod database with a copy of prod, then runs `preprod/after-seed.sql`; if that fails, the copy is emptied again. Prints counts only. |
 | `verify-deploy --env <env> --sha <commit>` | Exit 0 only when Cloudflare says every Worker of the app runs that commit. |
 | `status --env <env>` | The commit each Worker runs. |
 | `release-gate --repo <owner/name> --sha <commit>` | Exit 0 only when the commit is on the default branch, GitHub's newest `preprod` deployment of it succeeded, and every pre-prod Worker runs it now. |

@@ -222,6 +222,16 @@ test("--path with configs that all state their routes is refused, not ignored", 
   assert.match(results.at(-1).refusals[0].message, /every config states its live routes itself/);
 });
 
+test("C5: a pre-prod database id that is live in another config of the run is refused", () => {
+  const other = { name: "demo-backend", d1_databases: [{ binding: "DB", database_name: "other", database_id: "33333333-3333-3333-3333-333333333333" }] };
+  const config = t2With((env) => { env.d1_databases[0].database_id = other.d1_databases[0].database_id; });
+  const alone = checkEnv([{ file: "a.jsonc", config }], { domain: DOMAIN });
+  assert.equal(alone.ok, true, "nothing in this config alone says whose id it is");
+  const { results } = checkEnv([{ file: "a.jsonc", config }, { file: "b.jsonc", config: other }], { domain: DOMAIN });
+  assert.deepEqual(rules(results[0]), ["C5"]);
+  assert.match(results[0].refusals[0].message, /has the LIVE database_id 33333333-/);
+});
+
 // --- CLI ---------------------------------------------------------------------------
 
 function clone(files) {

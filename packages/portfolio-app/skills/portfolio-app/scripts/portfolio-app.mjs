@@ -97,10 +97,10 @@ pre-prod (preprod.<domain>, every app behind one sign-in app; the README has the
       deploy. preprod: one app over the whole host, nothing else on it, no Bypass.
       production: each --protected-path asks for sign-in, and an app that lets anyone in
       holds nothing under --path but the --public-path destinations.
-  portfolio-app migrate --env <preprod|production> [--clone <dir>] [--wrangler <path>…] [--local]
+  portfolio-app migrate --env <preprod|production> [--clone <dir>] [--wrangler <path>…]
       Applies pending D1 migrations: bookmark, apply, foreign-key check, row counts. In
       preprod a pending migration first refreshes the database from prod.
-  portfolio-app seed --env preprod [--clone <dir>] [--wrangler <path>…] [--local]
+  portfolio-app seed --env preprod [--clone <dir>] [--wrangler <path>…]
       Replaces each pre-prod database with a copy of prod, then runs preprod/after-seed.sql.
   portfolio-app verify-deploy --env <env> --sha <commit> [--clone <dir>] [--wrangler <path>…]
       Exits 0 only when Cloudflare says every Worker of the app is running that commit.
@@ -150,6 +150,13 @@ function prefixArg(raw) {
   } catch (err) {
     throw new UsageError(err.message);
   }
+}
+
+/** The one `--path` of a command that looks at a single path; a second is refused, never dropped. */
+function onePath(values, command) {
+  const paths = values.path ?? [];
+  if (paths.length > 1) throw new UsageError(`${command} takes one --path, not ${paths.length} (${paths.join(", ")}); run it once for each`);
+  return paths[0];
 }
 
 function loadConfig(path, run) {
@@ -207,7 +214,8 @@ async function verifyHostCommand(values, { fetch, run, log }) {
   if ((values["public-path"] ?? []).length > 0) throw new UsageError("verify --env preprod takes no --public-path: every pre-prod path is behind sign-in");
   const { domain, team } = siteSettings(values, run);
   const host = preprodHost(domain);
-  const prefix = values.path ? prefixArg(values.path) : null;
+  const path = onePath(values, `verify --env ${PREPROD}`);
+  const prefix = path ? prefixArg(path) : null;
   const { ok, results } = await verifyHost({ fetch, host, team, prefix });
   for (const r of results) log(`${r.ok ? "✓" : "✗"} ${r.url} ${r.reason}`);
   log(ok ? `${host}${prefix ?? ""} is behind Cloudflare Access` : `${host}${prefix ?? ""} is NOT behind Cloudflare Access — refusing`);
@@ -275,7 +283,7 @@ async function checkAccessCommand(values, deps) {
 
 /** What `check-access --env production` was told about the app: `{ scope, protectedPaths, publicDestinations, isPublic }`. */
 function productionAccessArgs(values) {
-  const [scope] = values.path ?? [];
+  const scope = onePath(values, `check-access --env ${PRODUCTION}`);
   if (!scope || !/^\/[A-Za-z0-9._~/-]+$/.test(scope) || scope.endsWith("/")) throw new UsageError("check-access --env production needs --path /<path>, the app's own path");
   const destinations = (list, flag) => {
     for (const d of list) if (!/^\/[A-Za-z0-9._~/*-]*$/.test(d)) throw new UsageError(`${flag} ${d} must be a path starting with /`);
@@ -290,11 +298,10 @@ function productionAccessArgs(values) {
   return { scope, protectedPaths, publicDestinations, isPublic: values.public };
 }
 
-/** What migrate and seed hand to wrangler: the deploy token in the child's environment, unless `--local`. */
+/** What migrate and seed hand to wrangler: the deploy token in the child's environment. */
 function dataContext(values, deps) {
-  if (values.local) return { run: deps.run, env: {}, local: true, log: deps.log, cf: null };
   const cf = deployCf(values, deps);
-  return { run: deps.run, env: { CLOUDFLARE_API_TOKEN: cf.token, CLOUDFLARE_ACCOUNT_ID: cf.accountId }, local: false, log: deps.log, cf };
+  return { run: deps.run, env: { CLOUDFLARE_API_TOKEN: cf.token, CLOUDFLARE_ACCOUNT_ID: cf.accountId }, log: deps.log, cf };
 }
 
 async function migrateCommand(values, deps) {
@@ -314,7 +321,7 @@ async function seedCommand(values, deps) {
   const { cloneDir, configs } = workerConfigs(values, deps.run);
   const ctx = dataContext(values, deps);
   const done = new Set();
-  for (const loaded of configs) seedConfig(ctx, loaded, { cloneDir, done });
+  for (const loaded of configs) await seedConfig(ctx, loaded, { cloneDir, done });
   if (done.size === 0) deps.log("no D1 database is bound in this repo's Worker configs — nothing to seed");
   return 0;
 }
@@ -498,7 +505,6 @@ export const OPTIONS = {
   "protected-path": { type: "string", multiple: true },
   sha: { type: "string" },
   to: { type: "string" },
-  local: { type: "boolean", default: false },
 };
 
 /**

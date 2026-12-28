@@ -86,8 +86,10 @@ function strings(value) {
  * `opts.allowCrons`           the cron expressions the app has said run in pre-prod too
  * `opts.allowedDestinations`  the only addresses pre-prod may email, or null when the caller
  *                             has no list (then only "is it limited at all" is checked)
+ * `opts.liveDatabaseIds`      the live D1 ids of the repo's other configs, which are as
+ *                             forbidden in pre-prod as this config's own
  */
-export function checkWorkerConfig(config, { domain, livePaths = [], allowCrons = [], allowedDestinations = null } = {}) {
+export function checkWorkerConfig(config, { domain, livePaths = [], allowCrons = [], allowedDestinations = null, liveDatabaseIds = [] } = {}) {
   const refusals = [];
   const notes = [];
   const refuse = (rule, message) => refusals.push({ rule, message });
@@ -211,7 +213,7 @@ export function checkWorkerConfig(config, { domain, livePaths = [], allowCrons =
         if (entry.database_name !== twinName(twinOf.database_name)) refuse("C5", `${where} names database "${entry.database_name}"; it must be "${twinName(twinOf.database_name)}"`);
         if (D1_PLACEHOLDERS.includes(entry.database_id)) refuse("C5", `${where} still holds a placeholder database_id; bootstrap --env ${PREPROD} writes the real one`);
         else if (typeof entry.database_id !== "string" || entry.database_id === "") refuse("C5", `${where} has no database_id`);
-        else if (liveEntries.some((e) => e?.database_id === entry.database_id)) refuse("C5", `${where} has the LIVE database_id ${entry.database_id}`);
+        else if ([...liveEntries.map((e) => e?.database_id), ...liveDatabaseIds].includes(entry.database_id)) refuse("C5", `${where} has the LIVE database_id ${entry.database_id}`);
         if ((entry.migrations_dir ?? null) !== (twinOf.migrations_dir ?? null) || (entry.migrations_table ?? null) !== (twinOf.migrations_table ?? null)) {
           refuse("C5", `${where} does not use the live binding's migrations_dir and migrations_table, so pre-prod would not rehearse the same migrations`);
         }
@@ -261,9 +263,10 @@ export function checkWorkerConfig(config, { domain, livePaths = [], allowCrons =
  * where no config is such a Worker refuses them rather than ignore them.
  */
 export function checkEnv(configs, opts) {
+  const liveDatabaseIds = configs.flatMap(({ config }) => list(config?.d1_databases).map((e) => e?.database_id));
   const results = configs.map(({ file, config, problem }) => (problem
     ? { file, worker: null, twin: null, refusals: [{ rule: "keys", message: problem }], notes: [] }
-    : { file, ...checkWorkerConfig(config, opts) }));
+    : { file, ...checkWorkerConfig(config, { ...opts, liveDatabaseIds }) }));
   const livePaths = opts.livePaths ?? [];
   if (livePaths.length > 0 && configs.every(({ config }) => list(config?.routes).length > 0)) {
     results.push({ file: "--path", worker: null, twin: null, notes: [],

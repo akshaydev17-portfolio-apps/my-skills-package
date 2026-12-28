@@ -14,8 +14,8 @@
 // environment.
 
 import {
-  createAccessApp,
   createReusablePolicy,
+  createSelfHostedApp,
   createServiceToken,
   deleteServiceToken,
   getAccessApp,
@@ -24,7 +24,6 @@ import {
   listServiceTokens,
   pickReusablePolicy,
   updateAccessApp,
-  updateReusablePolicy,
   withAddedPolicy,
 } from "./cloudflare.mjs";
 import { admitsOnlyTokens, inspectHostAccess, tokenExpiry } from "./check-access.mjs";
@@ -105,7 +104,7 @@ export async function planSite({ cf, run, fetch }, { config }) {
   if (service && existing && admitsOnlyTokens(service, [existing.id])) {
     token("service-policy", "ok", `reusable policy "${service.name}" exists (Service Auth: the token "${SERVICE_TOKEN_NAME}" only)`, { policyId: service.id });
   } else if (service) {
-    token("service-policy", "create", `point reusable policy "${service.name}" at the token "${SERVICE_TOKEN_NAME}" and nothing else (Service Auth)`, { policyId: service.id, name: service.name });
+    token("service-policy", "conflict", `reusable policy "${service.name}" exists and does not admit exactly the service token "${SERVICE_TOKEN_NAME}": delete the policy "${service.name}" in the Zero Trust dashboard (taking it off any app that carries it), then re-run; the tool creates it afresh`);
   } else {
     token("service-policy", "create", `create reusable policy "${SERVICE_POLICY_NAME}" (Service Auth: the token "${SERVICE_TOKEN_NAME}" only)`, { name: SERVICE_POLICY_NAME });
   }
@@ -161,7 +160,7 @@ export async function applySite({ cf, run, log }, actions) {
 
   for (const action of actions.filter((a) => a.state === "create")) {
     if (action.kind === "app") {
-      const created = await createAccessApp(cf, { name: action.name, uris: action.uris, policyIds: [signInId] });
+      const created = await createSelfHostedApp(cf, { name: action.name, uris: action.uris, policyId: signInId });
       appId = created.id;
       log(`  + created Access app "${action.name}"${audOf(created) ? ` (AUD ${audOf(created)})` : ""}`);
     } else if (action.kind === "token") {
@@ -178,10 +177,8 @@ export async function applySite({ cf, run, log }, actions) {
       }
       log(`  + created service token "${action.name}" and stored its client id and secret in the keychain`);
     } else if (action.kind === "service-policy") {
-      const body = { name: action.name, decision: "non_identity", include: tokenInclude(tokenId) };
-      if (action.policyId) await updateReusablePolicy(cf, action.policyId, body);
-      else servicePolicyId = (await createReusablePolicy(cf, body)).id;
-      log(`  + ${action.policyId ? "pointed" : "created"} reusable policy "${action.name}" ${action.policyId ? "at" : "for"} the token "${SERVICE_TOKEN_NAME}"`);
+      servicePolicyId = (await createReusablePolicy(cf, { name: action.name, decision: "non_identity", include: tokenInclude(tokenId) })).id;
+      log(`  + created reusable policy "${action.name}" for the token "${SERVICE_TOKEN_NAME}"`);
     } else if (action.kind === "app-policy") {
       const current = await getAccessApp(cf, appId);
       if (!(current.policies ?? []).some((p) => p.id === servicePolicyId)) await updateAccessApp(cf, appId, withAddedPolicy(current, servicePolicyId));

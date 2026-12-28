@@ -5,7 +5,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { argvFromInputs, inputVariable } from "../skills/portfolio-app/scripts/lib/action-inputs.mjs";
 import { databasesOf, loadWorkerConfigs, workersOf } from "../skills/portfolio-app/scripts/lib/configs.mjs";
-import { hostFor, nameFor, parseEnvironment, preprodHost, twinName } from "../skills/portfolio-app/scripts/lib/env.mjs";
+import { nameFor, parseEnvironment, preprodHost, twinName } from "../skills/portfolio-app/scripts/lib/env.mjs";
 import { deployCredentials, keychainWrite } from "../skills/portfolio-app/scripts/lib/local.mjs";
 import { hostProbeUrls } from "../skills/portfolio-app/scripts/lib/verify.mjs";
 import { discoverWranglerFiles, parseJsonc, replacePlaceholder } from "../skills/portfolio-app/scripts/lib/wrangler-config.mjs";
@@ -15,8 +15,6 @@ import { PREPROD_HOST, cloneWith, fixtureText, preprodFetch, preprodRun, preprod
 
 test("every pre-prod name is the live name with one fixed change", () => {
   assert.equal(preprodHost("example.com"), "preprod.example.com");
-  assert.equal(hostFor("example.com", "production"), "example.com");
-  assert.equal(hostFor("example.com", "preprod"), "preprod.example.com");
   assert.equal(twinName("quiz-app"), "quiz-app-preprod");
   assert.equal(nameFor("quiz-app", "production"), "quiz-app");
   assert.equal(nameFor("quiz-app", "preprod"), "quiz-app-preprod");
@@ -85,7 +83,7 @@ test("keychainWrite sends the value on stdin and refuses one it could not pass a
 
 test("action inputs become flags: empty is absent, a repeatable option takes one value per line, a boolean must be true or false", () => {
   assert.equal(inputVariable("allow-cron"), "INPUT_ALLOW_CRON");
-  const env = { INPUT_ENV: "preprod", INPUT_SHA: " abc ", INPUT_WRANGLER: "backend/wrangler.jsonc\n\n  frontend/wrangler.jsonc\n", INPUT_APPLY: "true", INPUT_LOCAL: "false", INPUT_DOMAIN: "", INPUT_UNKNOWN: "x" };
+  const env = { INPUT_ENV: "preprod", INPUT_SHA: " abc ", INPUT_WRANGLER: "backend/wrangler.jsonc\n\n  frontend/wrangler.jsonc\n", INPUT_APPLY: "true", INPUT_PUBLIC: "false", INPUT_DOMAIN: "", INPUT_UNKNOWN: "x" };
   assert.deepEqual(argvFromInputs(env, OPTIONS), ["--wrangler=backend/wrangler.jsonc", "--wrangler=frontend/wrangler.jsonc", "--apply", "--env=preprod", "--sha=abc"]);
   assert.throws(() => argvFromInputs({ INPUT_APPLY: "yes" }, OPTIONS), /input apply must be true or false, not "yes"/);
   assert.deepEqual(argvFromInputs({ INPUT_PATH: "--apply" }, OPTIONS), ["--path=--apply"], "a value is always a value, never a flag of its own");
@@ -123,5 +121,9 @@ test("verify --env preprod probes the whole hostname signed out, and an app's pr
   const prefixed = await verify(preprodWorld(), "--path", "/quiz");
   assert.equal(prefixed.code, 0, prefixed.out);
   assert.ok(prefixed.http.calls.every((c) => new URL(c.url).pathname.startsWith("/quiz")));
+  const two = await verify(preprodWorld(), "--path", "/quiz", "--path", "/graph");
+  assert.equal(two.code, 2);
+  assert.match(two.out, /verify --env preprod takes one --path, not 2 \(\/quiz, \/graph\)/);
+  assert.deepEqual(two.http.calls, []);
   assert.equal((await verify(preprodWorld(), "--public-path", "/quiz/view")).code, 2, "nothing on pre-prod is public");
 });

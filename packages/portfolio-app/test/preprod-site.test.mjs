@@ -12,7 +12,7 @@ import { inspectHostAccess } from "../skills/portfolio-app/scripts/lib/check-acc
 import { applySite, formatSitePlan, planSite } from "../skills/portfolio-app/scripts/lib/site.mjs";
 import { main } from "../skills/portfolio-app/scripts/portfolio-app.mjs";
 import { ACCOUNT, DEPLOY_TOKEN, SETUP_TOKEN, config } from "./helpers.mjs";
-import { PREPROD_HOST, isWrite, preprodFetch, preprodRun, preprodWorld, serviceToken } from "./preprod-helpers.mjs";
+import { PREPROD_HOST, isWrite, preprodFetch, preprodRun, preprodWorld, serviceAuthPolicy, serviceToken } from "./preprod-helpers.mjs";
 
 const CLIENT_SECRET = "client-secret-value-not-for-output";
 
@@ -109,6 +109,26 @@ test("an existing token whose secret the keychain does not hold is a warning, an
   const actions = await planSite(h.deps, { config });
   assert.ok(!creates(actions).includes("token"));
   assert.match(actions.find((a) => a.kind === "keychain").summary, /Cloudflare shows a secret only once/);
+});
+
+test("an existing policy by the service policy's name that does not admit exactly the token is a conflict naming what to delete", async () => {
+  const cases = { "another token": [serviceToken()], "a token that is gone": [] };
+  for (const [what, tokens] of Object.entries(cases)) {
+    const world = preprodWorld();
+    world.site.serviceTokens = tokens;
+    world.site.policies.push(serviceAuthPolicy("tok-9"));
+    const h = harness(world);
+    const actions = await planSite(h.deps, { config });
+    const conflicts = actions.filter((a) => a.state === "conflict");
+    assert.equal(conflicts.length, 1, what);
+    assert.match(conflicts[0].summary, /does not admit exactly the service token "preprod-checks": delete the policy "portfolio-app preprod-checks" .*then re-run/, what);
+    await assert.rejects(applySite(h.deps, actions), /refusing to apply: 1 conflict/);
+    assert.deepEqual(h.http.calls.filter(isWrite.http), [], what);
+
+    world.site.policies.pop();
+    await applySite(h.deps, await planSite(h.deps, { config }));
+    assert.deepEqual(creates(await planSite(h.deps, { config })), [], "with the policy deleted, a re-run finishes the setup");
+  }
 });
 
 // --- CLI ---------------------------------------------------------------------------

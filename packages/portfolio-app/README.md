@@ -532,8 +532,9 @@ It goes straight to the keychain (`portfolio-app` / `preprod-checks-client-id` a
 `preprod-checks-client-secret`) over `security -i`'s stdin, never as an argument, and is never
 printed. If the keychain write fails, the token just created is deleted again, so a re-run
 starts clean. The plan is a conflict, and nothing is applied, if the reusable sign-in policy
-does not exist, if another app already holds a path on the pre-prod host, or if the setup token
-may not read service tokens.
+does not exist, if another app already holds a path on the pre-prod host, if a reusable policy
+named `portfolio-app preprod-checks` exists and does not admit exactly that token (the plan says
+to delete it), or if the setup token may not read service tokens.
 
 A machine passes the gate by sending the two values as the headers `CF-Access-Client-Id` and
 `CF-Access-Client-Secret`.
@@ -602,7 +603,7 @@ reads the config file itself, needs no token, and refuses unless:
 | C2 | state `routes`; each on `preprod.<domain>`, in the same zone, with a path the Worker has live; one for every live path. Only `site-shell` may hold the bare hostname, as a Custom Domain. The singular `route` is refused. |
 | C3 | state `"workers_dev": false` and `"preview_urls": false` |
 | C4 | state `triggers`; a cron listed there must be one of the live crons and be named with `--allow-cron` |
-| C5 | restate every binding and var of the top level under the same names: D1 `<db>-preprod` with an id that is neither a placeholder nor a live id and the same `migrations_dir`; R2 `<bucket>-preprod`; service `<service>-preprod`; and bind nothing the top level does not |
+| C5 | restate every binding and var of the top level under the same names: D1 `<db>-preprod` with an id that is neither a placeholder nor a live id of any config in the repo and the same `migrations_dir`; R2 `<bucket>-preprod`; service `<service>-preprod`; and bind nothing the top level does not |
 | C6 | hold no var or `define` value naming the live hostname (`HOME_ORIGIN` excepted: the shell's link home) |
 | C7 | give any `send_email` binding `destination_address` or `allowed_destination_addresses`, within `--allowed-destination` (default: the config's `allowedEmails`) |
 | C8 | (the top level) name no `-preprod` resource |
@@ -639,28 +640,31 @@ path on that host. It also reports whether that token expires.
 longest) to an app that asks for sign-in; every `--public-path` destination resolves to some
 app; and an app with a Bypass policy that reaches the app's path holds nothing but the
 `--public-path` destinations. With `--public`, no Access app may reach the path at all.
-Without `--protected-path`, the app's path and a probe under it are the protected paths.
+Without `--protected-path`, the app's path and a probe under it are the protected paths. It takes
+one `--path`; an app with two live prefixes runs it once for each.
 
 ### `migrate` and `seed`: the D1 step
 
 ```sh
-portfolio-app migrate --env <preprod|production> [--clone <dir>] [--wrangler <path>…] [--local]
-portfolio-app seed --env preprod [--clone <dir>] [--wrangler <path>…] [--local]
+portfolio-app migrate --env <preprod|production> [--clone <dir>] [--wrangler <path>…]
+portfolio-app seed --env preprod [--clone <dir>] [--wrangler <path>…]
 ```
 
 Both run `npx wrangler@4.152.0`, the same version for every app, with the deploy token in the
-child's environment. `--local` runs every command against wrangler's local database instead,
-which is how the flow is rehearsed.
+child's environment. In pre-prod, before anything else, they read each target database by its
+id through the Cloudflare API and refuse unless its name is the derived `<db>-preprod`: a
+wrong id pasted into `env.preprod` stops there, not at a dropped table.
 
 `migrate`, for each database a config binds:
 
 1. compares the migration files with the database's migrations table;
-2. in `preprod`, if one is pending, runs `seed` first, so the migration is rehearsed on a copy
+2. in `preprod`, if one is pending, seeds that database first, so the migration is rehearsed on a copy
    of today's prod at prod's schema level;
 3. prints the D1 Time Travel bookmark (the point to restore to) and runs
    `wrangler d1 migrations apply`;
 4. runs `PRAGMA foreign_key_check` and fails if it returns a row, saying that the migration
-   was applied and is not rolled back;
+   was applied and is not rolled back. The check runs when nothing was pending too, so
+   re-running a failed job does not pass over the violation;
 5. prints each table's row count before and after.
 
 `wrangler d1 migrations apply` reports the commands it ran and no rows read or written, so the
@@ -669,7 +673,9 @@ per-table counts are what a pre-prod run gives as a forecast of the same migrati
 `seed` replaces each pre-prod database with a copy of prod: export prod, drop every table and
 view of the twin, import the dump, run `preprod/after-seed.sql` from the app's repo if there is
 one, delete the dump. The dump carries prod's migrations table, so afterwards the twin is at
-exactly prod's schema level. It refuses any target that is not the derived twin of its source
+exactly prod's schema level. If the import or `after-seed.sql` fails, the twin is emptied again,
+so pre-prod never keeps a copy whose stored keys and addresses were not cleared; the next
+`migrate` or `seed` fills it. It refuses any target that is not the derived twin of its source
 with a database id of its own. The dump holds real rows and a deploy log may be public, so
 `seed` prints table names and counts only, keeps the dump outside the checkout, and withholds
 wrangler's own output, which can quote a row in an error.
@@ -698,6 +704,16 @@ repo's default branch; GitHub's newest `preprod` deployment record for the commi
 newest record only, so a deploy workflow's jobs must run one after another (`needs:`): then a
 failed job is the newest record, or stops the later ones.
 
+GitHub makes such a record for any job that declares an environment, whatever the job does. So:
+
+- the job that runs `release-gate` declares `environment: production` (it needs an environment
+  for the deploy token). Under `environment: preprod` its own unfinished record would be the
+  newest one for the commit, and the gate could never pass;
+- no job but the deploy workflow's declares `environment: preprod`. A `seed`, `status` or
+  `rollback` job there would add a newer `success` that hides a failed deploy or smoke check.
+  Run those from the owner's machine, or in a job that declares `environment: production`, which
+  holds the same narrow deploy token.
+
 `rollback` finds, for each Worker, the version tagged with the commit among the 100 newest (as
 far back as Cloudflare lets a rollback reach) and makes it the one serving, in the order of
 `--wrangler` (by path when the configs are discovered). If any Worker has no such version it
@@ -708,7 +724,8 @@ secrets; the bookmark `migrate` printed is the restore point for data.
 
 `portfolio-app verify --env preprod [--path /<prefix>]` requests the root of the pre-prod
 hostname and two paths nothing serves (or an app's two probes, with `--path`), signed out, and
-exits 0 only when each redirects to `<team>.cloudflareaccess.com`. It takes no `--public-path`.
+exits 0 only when each redirects to `<team>.cloudflareaccess.com`. It takes at most one `--path`
+and no `--public-path`.
 Run it from the owner's machine; in CI, `check-access` asks the same question of the API.
 
 ### The actions: how a deploy job runs the tool
@@ -1024,10 +1041,14 @@ shapes are saved, with every identifying value replaced, in
 fixture configs (`test/fixtures/wrangler-resolved.json`): an environment that states nothing
 keeps the live routes and cron and loses every binding. The config keys of 4.152.0 and 4.177.0
 sorted into inherited and not (`test/fixtures/wrangler-config-keys.json`). And the whole
-`migrate` and `seed` flow of this tool on a local two-table database: a fresh twin with two
+`migrate` and `seed` flow on a local two-table database, once, during development, with a local
+switch that is not part of the tool: a fresh twin with two
 migrations pending was seeded from prod at migration 1 and then given only migration 2; a
 second `seed` put it back at migration 1, with `preprod/after-seed.sql` applied and the dump
-gone. What wrangler printed is in `test/fixtures/wrangler-d1-lab.json`.
+gone. What wrangler printed is in `test/fixtures/wrangler-d1-lab.json`. A compound `SELECT` of 5
+terms ran and one of 6 failed with "too many terms in compound SELECT", so tables are counted at
+most 5 to a statement. The tests show the order and content of the wrangler commands against a
+stub; they do not show that wrangler or D1 behave as the stub does.
 
 **Run for real, with every write refused by a harness.** `bootstrap --env preprod` against
 election-atlas's main branch printed only `election-atlas-preprod` and
@@ -1044,7 +1065,7 @@ would be sent and in what order, against stubs; they do not show that the servic
 |---|---|
 | `POST /access/apps` with a bare-hostname destination | `bootstrap-site --apply` |
 | `POST /access/service_tokens` with `duration: "forever"`; `DELETE` of one | `bootstrap-site --apply` |
-| `POST` and `PUT /access/policies` with `decision: "non_identity"` | `bootstrap-site --apply` |
+| `POST /access/policies` with `decision: "non_identity"` | `bootstrap-site --apply` |
 | `PUT /access/apps/{id}` adding a second policy | `bootstrap-site --apply` |
 | `security -i` writing the real keychain (run only on a throwaway keychain file) | `bootstrap-site --apply` |
 | `POST /d1/database`, `POST /r2/buckets` for a `-preprod` name | `bootstrap --env preprod --apply` |

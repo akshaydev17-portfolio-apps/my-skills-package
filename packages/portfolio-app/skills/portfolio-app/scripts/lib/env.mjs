@@ -38,7 +38,6 @@ export function parseEnvironment(raw) {
 }
 
 export const preprodHost = (domain) => `${PREPROD}.${domain}`;
-export const hostFor = (domain, environment) => (environment === PREPROD ? preprodHost(domain) : domain);
 export const twinName = (name) => `${name}${PREPROD_SUFFIX}`;
 /** A Worker's (or database's, or bucket's) name in `environment`. */
 export const nameFor = (name, environment) => (environment === PREPROD ? twinName(name) : name);

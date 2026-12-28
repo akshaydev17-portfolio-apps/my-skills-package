@@ -11,7 +11,7 @@ inputs:
     description: "The live site's hostname; the pre-prod one is derived from it."
     required: true
   path:
-    description: "production only: the app's own path (for example /quiz)."
+    description: "production only: the app's own path (for example /quiz). One only; use the action once for each."
     required: false
   protected-path:
     description: "production only: paths that must ask for sign-in, one per line. Default: the app's path and a probe under it."

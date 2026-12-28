@@ -231,27 +231,10 @@ export async function deleteServiceToken(cf, tokenId) {
   await cfRequest(cf, "DELETE", `/accounts/${cf.accountId}/access/service_tokens/${encodeURIComponent(tokenId)}`);
 }
 
-/** A self-hosted app with several reusable policies, in the order given. */
-export async function createAccessApp(cf, { name, uris, policyIds }) {
-  const json = await cfRequest(cf, "POST", `/accounts/${cf.accountId}/access/apps`, {
-    name,
-    type: "self_hosted",
-    domain: uris[0],
-    destinations: uris.map((uri) => ({ type: "public", uri })),
-    policies: policyIds.map((id, i) => ({ id, precedence: i + 1 })),
-    session_duration: "24h",
-  });
-  return json.result;
-}
-
 /** A PUT body: `app`'s full settings with one more reusable policy linked after the ones it has. */
 export function withAddedPolicy(app, policyId) {
   const links = (app.policies ?? []).map((p, i) => ({ id: p.id, precedence: p.precedence ?? i + 1 }));
   return { ...app, policies: [...links, { id: policyId, precedence: Math.max(0, ...links.map((l) => l.precedence)) + 1 }] };
-}
-
-export async function updateReusablePolicy(cf, policyId, { name, decision, include }) {
-  return (await cfRequest(cf, "PUT", `/accounts/${cf.accountId}/access/policies/${encodeURIComponent(policyId)}`, { name, decision, include })).result;
 }
 
 /** Runs a read that names a Worker; null when Cloudflare says the Worker does not exist. */
