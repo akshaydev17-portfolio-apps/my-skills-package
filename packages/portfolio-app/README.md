@@ -675,7 +675,16 @@ view of the twin, import the dump, run `preprod/after-seed.sql` from the app's r
 one, delete the dump. The dump carries prod's migrations table, so afterwards the twin is at
 exactly prod's schema level. If the import or `after-seed.sql` fails, the twin is emptied again,
 so pre-prod never keeps a copy whose stored keys and addresses were not cleared; the next
-`migrate` or `seed` fills it. It refuses any target that is not the derived twin of its source
+`migrate` or `seed` fills it.
+
+`after-seed.sql` runs at prod's schema level, before any pending migration, so it may name only
+tables and columns prod already has. Statements for a new table or column go in once the
+migration that adds it has been released to prod, and before the next seed; statements for a
+dropped one come out at the same point. Otherwise the file fails, and with it every pre-prod
+deploy that has a migration pending. An app whose prod database is still empty has no
+`after-seed.sql` until its first release.
+
+`seed` refuses any target that is not the derived twin of its source
 with a database id of its own. The dump holds real rows and a deploy log may be public, so
 `seed` prints table names and counts only, keeps the dump outside the checkout, and withholds
 wrangler's own output, which can quote a row in an error.
@@ -1084,6 +1093,10 @@ would be sent and in what order, against stubs; they do not show that the servic
 - Whether a version made by setting a secret is also deployed at once. If it is, a Worker
   reads as untagged after a secret is set, until its next tagged deploy.
 - `wrangler d1` with `--remote` against a Python Worker's config.
+- What `wrangler d1 execute --remote --json` prints when D1 refuses a query. The shape the tool
+  reads (a generic `error.text`, D1's reason in `error.notes[].text`) is taken from wrangler
+  4.152.0's source and was never produced for real. Only the wording of an error message
+  depends on it.
 - A `PRAGMA foreign_key_check` answer with a violation in it: D1 enforces foreign keys, and
   the lab would not produce one. The row shape read is the one SQLite documents.
 - That each app's own `access_check.py` and `check-access --env production` agree: the three

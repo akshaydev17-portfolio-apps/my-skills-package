@@ -98,7 +98,7 @@ Steps 2, 3, 4 and 6, the release gate, `seed`, `status` and `rollback` are actio
 1. an `env.preprod` in each `wrangler.jsonc` that passes `check-env`;
 2. its build and deploy steps in `deploy.yml`, honouring `environment`, with `--tag`;
 3. a smoke check that takes a base URL;
-4. optionally `preprod/after-seed.sql`: statements run on the pre-prod copy after each seed, for rows that must not survive the copy (stored keys, tokens);
+4. optionally `preprod/after-seed.sql`: statements run on the pre-prod copy after each seed, for rows that must not survive the copy (stored keys, tokens). It runs at prod's schema level, before any pending migration, so it may name only tables and columns prod already has: statements for a new table go in after its migration is released to prod and before the next seed, and statements for a dropped table come out at the same point;
 5. for everything that reaches outside (email, another service, a cron): off in pre-prod, or pinned to the owner;
 6. optionally `preprod/secrets.json`: its pre-prod Worker secrets by config path, each marked `"generate"` (32 random bytes), `"allowed-emails"` (the config's sign-in list) or `"owner"` (only the owner has the value; the tool reports it and never sets it). No secret is ever copied from prod.
 
@@ -129,7 +129,7 @@ All take `--env preprod` or `--env production` where both make sense. Only the f
 3. **Apply with the user's approval of that plan.** Re-run with `--apply`. It prints each new D1 id. *Done when it ends with `done`.*
 4. **Write `env.preprod`** in each `wrangler.jsonc`, with the ids from step 3, and the app's `preprod/` files if it needs them. *Done when `check-env` exits 0 in the clone.*
 5. **Add the three workflows**, in the step order above. *Done when a pull request holds steps 4 and 5 together and CI runs `check-env` on it.*
-6. **After the first pre-prod deploy:** re-run step 2 with `--apply` if the plan lists secrets waiting for the Worker; then `verify --env preprod --path /<prefix>` from this machine and `status --env preprod`. *Done when both pass and every Worker shows the merged commit.*
+6. **After the first pre-prod deploy:** re-run step 2 with `--apply` if the plan lists secrets waiting for the Worker, and have the user set each `owner` secret with the `wrangler secret put` line the plan prints. If any secret was set, either way, re-run the pre-prod deploy of the same commit: setting a secret makes a new Worker version with no commit tag, and if Cloudflare serves it at once (not verified), `status`, `verify-deploy` and the release gate no longer see the commit. Then `verify --env preprod --path /<prefix>` from this machine and `status --env preprod`. *Done when both pass and every Worker shows the merged commit.*
 
 A release is `release.yml` with a commit; the gate decides. To undo one: `rollback --env production --to <the previous commit>`, plan first.
 

@@ -44,6 +44,7 @@ export const AFTER_SEED_FILE = "preprod/after-seed.sql";
 export const MAX_COMPOUND_TERMS = 5;
 
 const ident = (name) => `"${String(name).replace(/"/g, '""')}"`;
+const literal = (text) => `'${String(text).replace(/'/g, "''")}'`;
 
 /** Runs wrangler against one config. `ctx = { run, env }`; returns `{ code, stdout, stderr }`. */
 function wrangler({ run, env }, configPath, environment, args) {
@@ -71,8 +72,9 @@ function query(ctx, configPath, environment, database, sql, { quiet = false } = 
     // Reported below by exit code.
   }
   if (res.code !== 0 || !Array.isArray(parsed)) {
-    const said = parsed?.error?.text ?? (res.stderr.trim() || `exit ${res.code}`);
-    throw Object.assign(new Error(`wrangler d1 execute on "${database}" failed${quiet ? " (its output is withheld: it can quote rows)" : `: ${said}`}`), { said });
+    const error = parsed?.error;
+    const said = [error?.text, ...(error?.notes ?? []).map((note) => note.text)].filter(Boolean).join(" ") || res.stderr.trim() || `exit ${res.code}`;
+    throw new Error(`wrangler d1 execute on "${database}" failed${quiet ? " (its output is withheld: it can quote rows)" : `: ${said}`}`);
   }
   return parsed.flatMap((set) => set.results ?? []);
 }
@@ -93,7 +95,7 @@ export function tableCounts(ctx, configPath, environment, database, opts) {
 
 /** Counts every table, `SELECT 'a' AS name, count(*) AS n FROM "a" UNION ALL …`, in as many statements as D1's limit needs. */
 export function countSql(tables) {
-  const terms = tables.map((t) => `SELECT '${String(t).replace(/'/g, "''")}' AS name, count(*) AS n FROM ${ident(t)}`);
+  const terms = tables.map((t) => `SELECT ${literal(t)} AS name, count(*) AS n FROM ${ident(t)}`);
   const statements = [];
   for (let i = 0; i < terms.length; i += MAX_COMPOUND_TERMS) statements.push(terms.slice(i, i + MAX_COMPOUND_TERMS).join(" UNION ALL "));
   return statements.join("; ");
@@ -104,12 +106,9 @@ export function pendingMigrations(ctx, { path }, environment, database) {
   const dir = resolve(dirname(path), database.migrationsDir);
   if (!existsSync(dir)) return { dir, files: [], pending: [] };
   const files = readdirSync(dir).filter((f) => f.endsWith(".sql")).sort();
-  let applied = [];
-  try {
-    applied = query(ctx, path, environment, database.name, `SELECT name FROM ${ident(database.migrationsTable)}`).map((r) => r.name);
-  } catch (err) {
-    if (!/no such table/i.test(err.said ?? "")) throw err;
-  }
+  const read = (sql) => query(ctx, path, environment, database.name, sql).map((r) => r.name);
+  const hasTable = read(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ${literal(database.migrationsTable)}`).length > 0;
+  const applied = hasTable ? read(`SELECT name FROM ${ident(database.migrationsTable)}`) : [];
   return { dir, files, pending: files.filter((f) => !applied.includes(f)) };
 }
 

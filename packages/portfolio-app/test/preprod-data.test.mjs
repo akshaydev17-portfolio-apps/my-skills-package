@@ -1,6 +1,7 @@
 // migrate and seed: the order of the wrangler commands, what is printed and what is
 // withheld. wrangler itself is a stub here that keeps a few databases in memory and answers
-// in the shapes wrangler 4.152.0 printed for a local database (fixtures/wrangler-d1-lab.json).
+// in the shapes wrangler 4.152.0 printed for a local database (fixtures/wrangler-d1-lab.json),
+// except a refused query, whose remote shape is read from wrangler's source (remoteD1Error).
 // So these show the order and content of the commands, not that wrangler or D1 behave as the
 // stub does. The same flow was run once, during development, with the real wrangler on a
 // local database (see the README's research notes); it has never run against a remote one.
@@ -14,7 +15,7 @@ import { countSql, parseWranglerJson, seedPair } from "../skills/portfolio-app/s
 import { parseJsonc } from "../skills/portfolio-app/scripts/lib/wrangler-config.mjs";
 import { main } from "../skills/portfolio-app/scripts/portfolio-app.mjs";
 import { ACCOUNT, DEPLOY_TOKEN } from "./helpers.mjs";
-import { cloneWith, fixtureText, preprodFetch, preprodRun, preprodWorld, recorded } from "./preprod-helpers.mjs";
+import { cloneWith, fixtureText, preprodFetch, preprodRun, preprodWorld, recorded, remoteD1Error } from "./preprod-helpers.mjs";
 
 const lab = JSON.parse(fixtureText("wrangler-d1-lab.json"));
 const T2 = fixtureText("t2.wrangler.jsonc");
@@ -29,7 +30,7 @@ const jsonAnswer = (...sets) => ({ code: 0, stderr: "", stdout: `\n${JSON.string
  * An in-memory wrangler for the d1 commands the tool runs. `dbs` maps a database name to
  * `{ tables: { name: rows }, views: [], migrations: [files] | null }`.
  */
-function wranglerStub(dbs, { files, failImport = false, failAfterSeed = false, failDropOf = null, violations = [] } = {}) {
+function wranglerStub(dbs, { files, failImport = false, failAfterSeed = false, failDropOf = null, failQuery = null, violations = [] } = {}) {
   const ran = [];
   const wrangler = (args, opts) => {
     ran.push({ args, env: opts.env, cwd: opts.cwd });
@@ -64,12 +65,15 @@ function wranglerStub(dbs, { files, failImport = false, failAfterSeed = false, f
     }
     if (args[0] === "d1" && args[1] === "execute") {
       const sql = flag("--command");
-      if (/^SELECT name FROM "d1_migrations"$/.test(sql)) return db.migrations ? jsonAnswer(db.migrations.map((name) => ({ name }))) : { ...lab.executeNoTable };
+      if (failQuery?.test(sql)) return remoteD1Error(`D1 says ${ROW}: SQLITE_ERROR`);
+      if (/^SELECT name FROM "d1_migrations"$/.test(sql)) return db.migrations ? jsonAnswer(db.migrations.map((name) => ({ name }))) : remoteD1Error("no such table: d1_migrations: SQLITE_ERROR");
+      const oneTable = /^SELECT name FROM sqlite_master WHERE type = 'table' AND name = '([^']+)'$/.exec(sql);
+      if (oneTable) return jsonAnswer(oneTable[1] in db.tables ? [{ name: oneTable[1] }] : []);
       if (/FROM sqlite_master/.test(sql)) return jsonAnswer([...Object.keys(db.tables).sort().map((name) => ({ type: "table", name })), ...db.views.map((name) => ({ type: "view", name }))]);
       if (/count\(\*\)/.test(sql)) {
         const statements = sql.split("; ").map((s) => s.split(" UNION ALL "));
         // Seen with wrangler 4.152.0 on a local database: 5 terms run, 6 do not.
-        if (statements.some((terms) => terms.length > 5)) return { code: 1, stderr: "", stdout: JSON.stringify({ error: { text: "too many terms in compound SELECT: SQLITE_ERROR" } }) };
+        if (statements.some((terms) => terms.length > 5)) return remoteD1Error("too many terms in compound SELECT: SQLITE_ERROR");
         return jsonAnswer(...statements.map((terms) => terms.map((term) => {
           const name = /^SELECT '([^']+)' AS name, count\(\*\) AS n FROM "\1"$/.exec(term)[1];
           return { name, n: db.tables[name] };
@@ -143,7 +147,7 @@ test("migrate --env production: bookmark, apply, foreign-key check, counts — o
   const sc = scene();
   const r = await cli(sc, ["migrate", "--env", "production"]);
   assert.equal(r.code, 0, r.out);
-  assert.deepEqual(d1(sc.ran), ["sql demo", "sql demo", "sql demo", "apply demo", "sql demo", "sql demo", "sql demo"]);
+  assert.deepEqual(d1(sc.ran), ["sql demo", "sql demo", "sql demo", "sql demo", "apply demo", "sql demo", "sql demo", "sql demo"]);
   assert.match(r.out, /"demo": applying 0002_notes\.sql/);
   assert.match(r.out, new RegExp(`Time Travel bookmark before the migration \\(restore point\\): ${recorded.d1Bookmark.result.bookmark}`));
   assert.match(r.out, /applied 1 migration\(s\); 0 foreign-key violations/);
@@ -174,11 +178,35 @@ test("migrate --env preprod with a pending migration seeds from prod first, then
   assert.deepEqual(sc.dbs.demo.migrations, ["0001_init.sql"], "prod is not migrated by a pre-prod run");
 });
 
+test("migrate on an empty database, one with no migrations table, seeds the twin and applies every migration", async () => {
+  const sc = scene({ prodMigrations: [] });
+  Object.assign(sc.dbs.demo, { tables: {}, views: [], migrations: null });
+  const preprod = await cli(sc, ["migrate", "--env", "preprod"]);
+  assert.equal(preprod.code, 0, preprod.out);
+  assert.match(preprod.out, /seeded "demo-preprod" from a copy of prod: 0 table\(s\)/);
+  assert.match(preprod.out, /"demo-preprod": applying 0001_init\.sql, 0002_notes\.sql/);
+  assert.deepEqual(sc.dbs["demo-preprod"].migrations, ["0001_init.sql", "0002_notes.sql"]);
+  const production = await cli(sc, ["migrate", "--env", "production"]);
+  assert.equal(production.code, 0, production.out);
+  assert.deepEqual(sc.dbs.demo.migrations, ["0001_init.sql", "0002_notes.sql"]);
+});
+
+test("a refused query reports D1's own reason, except where rows are handled", async () => {
+  const sc = scene({ stub: { failQuery: /^PRAGMA foreign_key_check$/ } });
+  const shown = await cli(sc, ["migrate", "--env", "production"]);
+  assert.equal(shown.code, 1);
+  assert.match(shown.out, new RegExp(`A request to the Cloudflare API .* failed\\. D1 says ${ROW}: SQLITE_ERROR`));
+  const quiet = await cli(scene({ stub: { failQuery: /count\(\*\)/ } }), ["seed", "--env", "preprod"]);
+  assert.equal(quiet.code, 1);
+  assert.match(quiet.out, /its output is withheld/);
+  assert.ok(!quiet.out.includes(ROW));
+});
+
 test("migrate --env preprod with nothing pending does not touch prod at all", async () => {
   const sc = scene({ twin: { tables: { people: 3, d1_migrations: 2 }, views: [], migrations: ["0001_init.sql", "0002_notes.sql"] } });
   const r = await cli(sc, ["migrate", "--env", "preprod"]);
   assert.equal(r.code, 0, r.out);
-  assert.deepEqual(d1(sc.ran), ["sql demo-preprod [env preprod]", "sql demo-preprod [env preprod]"]);
+  assert.deepEqual(d1(sc.ran), Array(3).fill("sql demo-preprod [env preprod]"));
   assert.match(r.out, /all 2 migration\(s\) are applied, 0 foreign-key violations — nothing to do/);
 });
 

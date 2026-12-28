@@ -208,6 +208,16 @@ export function preprodRun(state) {
   return { run, calls };
 }
 
+/**
+ * NOT recorded: what `wrangler d1 execute --remote --json` prints when the API refuses the
+ * query, built from wrangler 4.152.0's source (throwFetchError): `text` is always the generic
+ * sentence, and D1's own words are in `notes`. No real remote call has produced it here.
+ */
+export const remoteD1Error = (d1Says) => ({ code: 1, stderr: "", stdout: `${JSON.stringify({ error: {
+  text: `A request to the Cloudflare API (/accounts/${ACCOUNT}/d1/database/22222222-2222-2222-2222-222222222222/query) failed.`,
+  notes: [{ text: `${d1Says} [code: 7500]` }],
+} }, null, 2)}\n` });
+
 /** A directory standing in for a clone: `files` maps a path to its text. Returns the directory. */
 export function cloneWith(files) {
   const dir = mkdtempSync(join(tmpdir(), "portfolio-app-preprod-"));
