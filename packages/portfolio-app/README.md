@@ -673,12 +673,34 @@ wrong id pasted into `env.preprod` stops there, not at a dropped table.
 `wrangler d1 migrations apply` reports the commands it ran and no rows read or written, so the
 per-table counts are what a pre-prod run gives as a forecast of the same migration on prod.
 
-`seed` replaces each pre-prod database with a copy of prod: export prod, drop every table and
-view of the twin, import the dump, run `preprod/after-seed.sql` from the app's repo if there is
-one, delete the dump. The dump carries prod's migrations table, so afterwards the twin is at
-exactly prod's schema level. If the import or `after-seed.sql` fails, the twin is emptied again,
-so pre-prod never keeps a copy whose stored keys and addresses were not cleared; the next
-`migrate` or `seed` fills it.
+`seed` replaces each pre-prod database with a copy of prod: export prod, reorder the dump, drop
+every table and view of the twin, import the dump, check the copy, run `preprod/after-seed.sql`
+from the app's repo if there is one, delete the dump. The dump carries prod's migrations table,
+so afterwards the twin is at exactly prod's schema level. If the import, the check or
+`after-seed.sql` fails, the twin is emptied again, so pre-prod never keeps a copy whose stored
+keys and addresses were not cleared; the next `migrate` or `seed` fills it.
+
+The export writes each table's `CREATE TABLE` followed by its rows, in the order the tables
+were created, and D1 refuses a row whose foreign key names a table that does not exist yet
+(`no such table: main.<table>`). A database in which a referenced table was created after a
+table that references it, as any migration that adds such a table does, therefore exports to a
+dump D1 cannot import. So before the import `seed` moves statements, without changing one:
+
+1. every `CREATE TABLE`, then every `CREATE UNIQUE INDEX` (a foreign key may point at columns
+   that are unique only through one, and a row is refused until it exists);
+2. each table's rows, a referenced table's before the rows of a table that references it;
+3. the rest as the export wrote it, after every row: `sqlite_sequence`, the other indexes,
+   triggers (so none fires on a copied row), views.
+
+Parents first is what lets the copy load without leaning on the `PRAGMA defer_foreign_keys`
+the export starts with. Two kinds of rows still need it: those of tables that reference each
+other in a cycle, and a row that references a later row of its own table. The twin's tables
+are dropped in the matching order, a table only after every table that references it.
+
+The check after the import: the twin has as many tables as the dump creates, each has as many
+rows as the dump inserts, and `PRAGMA foreign_key_check` returns nothing. It runs before
+`after-seed.sql`, which may delete rows. The dump is read into memory to be reordered, so a
+database whose dump does not fit in a string (about half a gigabyte) cannot be seeded this way.
 
 `after-seed.sql` runs at prod's schema level, before any pending migration, so it may name only
 tables and columns prod already has. Statements for a new table or column go in once the
@@ -689,8 +711,32 @@ deploy that has a migration pending. An app whose prod database is still empty h
 
 `seed` refuses any target that is not the derived twin of its source
 with a database id of its own. The dump holds real rows and a deploy log may be public, so
-`seed` prints table names and counts only, keeps the dump outside the checkout, and withholds
-wrangler's own output, which can quote a row in an error.
+`seed` prints table names and counts only and keeps the dump outside the checkout. When
+the export, the import or `after-seed.sql` fails, `seed` prints one thing of wrangler's output:
+the error reason with its SQLite or D1 code, such as
+`[ERROR] no such table: main.country: SQLITE_ERROR`. It never prints statement text: everything
+from the first `VALUES (` to the end of the output is dropped before the reason is looked for,
+and whatever the reason has in quotes is shown as `"…"` (SQLite quotes the statement there, as in
+`near "…": syntax error`). The deploy token and the account id are masked. Table and column names
+in a reason still show. If there is no such reason, `seed` prints only that the output is
+withheld, and so it does whenever a query that drops, counts or checks the copy fails.
+
+To see the whole output, repeat the step on your own machine, in an empty directory outside any
+checkout that holds a copy of the app's `wrangler.jsonc`, and delete the directory afterwards: it
+holds real rows. `<tool>` is the absolute path of this skill's `scripts` directory.
+
+```sh
+npx wrangler@4.152.0 d1 export <live database> --remote --output dump.sql
+node --input-type=module -e 'import { readFileSync, writeFileSync } from "node:fs";
+  import { orderDump } from "<tool>/lib/dump.mjs";
+  writeFileSync("dump.sql", orderDump(readFileSync("dump.sql", "utf8")).sql);'
+npx wrangler@4.152.0 d1 execute <live database> --local --file dump.sql
+npx wrangler@4.152.0 d1 execute <live database> --local --file <checkout>/preprod/after-seed.sql
+```
+
+`--local` keeps the last two away from Cloudflare, so they show an error in the SQL, not one that
+only the remote service gives. `migrate` prints the end of a failed migration's output with the
+token and the account id masked and nothing dropped: that SQL is the app's own.
 
 ### `verify-deploy`, `status`, `release-gate`, `rollback`: which commit is running
 
@@ -1063,6 +1109,21 @@ terms ran and one of 6 failed with "too many terms in compound SELECT", so table
 most 5 to a statement. The tests show the order and content of the wrangler commands against a
 stub; they do not show that wrangler or D1 behave as the stub does.
 
+On 2026-12-28, after the first real seed of election-atlas failed in CI with wrangler's reason
+withheld, the failure was reproduced with the tool at `v1` (677921c) on a local database:
+`no such table: main.country: SQLITE_ERROR`, from a dump that writes a table's rows before the
+`CREATE TABLE` of a table they reference. Three local databases were then built by
+`wrangler d1 migrations apply --local` and exported; the dumps, with what each source held, are
+`test/fixtures/wrangler-d1-dumps.json`. With the reordering described under `seed`, `seed` ran
+twice on each (the second run drops a full twin first) and each twin was read back through
+wrangler: the same tables, rows per table, schema text and `sqlite_sequence` as its source, and
+no foreign-key violation. The same held for a local database built from election-atlas's three
+real migrations with a few made-up rows in every table (25 tables), on which
+`migrate --env preprod` then rehearsed a fourth, made-up migration and left the local "live"
+database as it was. The atlas's real rows were not used. `test/preprod-seed-copy.test.mjs` loads
+the same dumps in SQLite with foreign keys enforced, in one transaction and statement by
+statement; it shows what SQLite does with the SQL, not what a remote D1 import does.
+
 **Run for real, with every write refused by a harness.** `bootstrap --env preprod` against
 election-atlas's main branch printed only `election-atlas-preprod` and
 `election-atlas-docs-preprod` and attempted no write; `bootstrap-site`, `check-env`,
@@ -1127,6 +1188,34 @@ services accept them.
   depends on it.
 - A `PRAGMA foreign_key_check` answer with a violation in it: D1 enforces foreign keys, and
   the lab would not produce one. The row shape read is the one SQLite documents.
+- `seed` against a remote database, at all. Everything above about the copy was seen on local
+  databases, where wrangler runs an imported file as one batch. For a remote one it uploads
+  the file and D1 ingests it; how D1 then runs it is not documented and was not observed. In
+  particular:
+  - whether a remote export has the shape of a local one (tables with their rows in creation
+    order, then indexes, triggers and views). A different shape is reordered by the same rule;
+    a dump that is not SQL in this shape at all fails the check after the import;
+  - whether the export's leading `PRAGMA defer_foreign_keys=TRUE` holds for the whole imported
+    file. D1's documentation says a PRAGMA applies to the current transaction and tells
+    importers to order their tables, and a public report
+    ([cloudflare/developer-platform#46](https://github.com/cloudflare/developer-platform/issues/46))
+    describes a remote import that failed with it and loaded with `PRAGMA foreign_keys = OFF`.
+    The tool does not turn foreign keys off: the documentation contradicts itself on whether
+    that is possible. If the PRAGMA does not hold, a database with tables that reference each
+    other in a cycle, or a row that references a later row of its own table, fails to import
+    with `FOREIGN KEY constraint failed`, and the twin is emptied; election-atlas's `source`
+    table references itself (`supersedes`);
+  - whether the `PRAGMA defer_foreign_keys = on` that leads the statement dropping the twin's
+    tables holds for the drops after it. Without it, only tables in a cycle fail to drop;
+  - what wrangler prints when a remote import fails. A reason in another form than the two
+    `seed` reads (on the `[ERROR]` line, or under it for a refused API call) is withheld;
+  - `ANALYZE sqlite_schema` and rows for `sqlite_stat1`, which the export writes for a database
+    that was ever analyzed (`PRAGMA optimize` does it): a local import takes them.
+- That a copied value equals the source's. The check counts tables and rows and runs the
+  foreign-key check; it compares no value. D1's documentation says an exported number passes
+  through JavaScript's 52-bit precision, so an integer beyond it would arrive changed.
+- A database with a virtual table (FTS5). D1's documentation says the export refuses it, so
+  `seed` would stop at the export, before the twin is touched; this was not tried.
 - That each app's own `access_check.py` and `check-access --env production` agree: the three
   rules were written from those scripts' intent and pass on the live layout, but were not
   compared with the scripts case by case.
