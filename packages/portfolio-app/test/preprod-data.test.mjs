@@ -343,4 +343,3 @@ test("seed is a pre-prod command only, and migrate needs to be told which enviro
   assert.equal((await cli(sc, ["migrate"])).code, 2);
   assert.deepEqual(sc.ran, [], "no wrangler command ran");
 });
-

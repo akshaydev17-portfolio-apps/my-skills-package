@@ -792,8 +792,8 @@ does not. Placeholder values:
 
 ### Keychain entries
 
-Both tokens are read at run time with `security find-generic-password -s portfolio-app -a <account> -w`,
-and are never written to a file, a log line or the plan output.
+Every entry is read at run time with `security find-generic-password -s portfolio-app -a <account> -w`,
+and its value is never written to a file, a log line or the plan output.
 
 | service | account | token | used for |
 |---|---|---|---|
@@ -801,10 +801,10 @@ and are never written to a file, a log line or the plan output.
 | `portfolio-app` | `cloudflare-deploy-token` | the narrow deploy token the sub-apps' CI deploys with | sent to GitHub as `CLOUDFLARE_API_TOKEN`; and, on this machine, the pre-prod commands that read, migrate, set a pre-prod Worker's secrets or roll back |
 | `portfolio-app` | `preprod-checks-client-id`, `preprod-checks-client-secret` | the pre-prod service token's two values | written by `bootstrap-site --env preprod --apply`; sent to a repo's `preprod` environment as `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET` |
 
-The setup token's permissions, as the Cloudflare dashboard names them. Only the reads a
-`--public` plan adds name a missing permission: when the token may not read the R2 bucket, the
-zone, its Worker routes or the Worker scripts, the plan shows a `✗` line naming the permission
-to add. A token missing Access or D1 permission fails the run (exit 1) with Cloudflare's error
+The setup token's permissions, as the Cloudflare dashboard names them. Some reads name a missing
+permission: when the token may not read an R2 bucket (`--public` or `--env preprod`), the zone,
+its Worker routes or the Worker scripts (`--public`), or the service tokens (`bootstrap-site`),
+the plan shows a `✗` line naming the permission to add. A token missing Access or D1 permission fails the run (exit 1) with Cloudflare's error
 instead. Planning only reads, so a token that can read but not edit R2 Storage or Workers Routes
 passes the plan and is caught at `--apply`, possibly after D1 or R2 already exist; re-running
 after fixing the token resumes safely, since every step only fills in what is missing.
@@ -812,8 +812,8 @@ after fixing the token resumes safely, since every step only fills in what is mi
 | permission | needed for |
 |---|---|
 | Account · Access: Apps and Policies · Edit | every run: Access policies and apps (a `--public` run only reads the apps) |
-| Account · D1 · Edit | every run: the D1 database |
-| Account · Workers R2 Storage · Edit | `--public` when the clone binds an R2 bucket |
+| Account · D1 · Edit | every `bootstrap` run: the D1 database |
+| Account · Workers R2 Storage · Edit | `--public` or `--env preprod`, when the clone binds an R2 bucket |
 | Zone · Zone · Read, on the site's zone | `--public`: finding the zone id for the routes |
 | Zone · Workers Routes · Edit, on the site's zone | `--public`: listing, creating and replacing (deleting the old pair of) the route |
 | Account · Workers Scripts · Read | `--public`: checking the Worker is deployed before routing to it |
