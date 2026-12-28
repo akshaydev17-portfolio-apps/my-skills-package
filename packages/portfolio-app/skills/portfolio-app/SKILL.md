@@ -113,7 +113,7 @@ All take `--env preprod` or `--env production` where both make sense. Only the f
 | `check-env [--path /<prefix>…] [--allow-cron "<expr>"…]` | The config rules above. Reads files only. `--path` gives the live prefixes of a Worker whose routes are attached outside its config (a `--public` app). |
 | `check-access --env <env>` | The sign-in layout, asked of the API. `preprod`: one app over the whole host, no Bypass, nothing else on the host. `production`: one `--path /<path>` with `--protected-path`, `--public-path` or `--public` describing the app. |
 | `migrate --env <env>` | Pending D1 migrations: restore point, apply, foreign-key check (also when nothing is pending), row counts per table. In `preprod` a pending migration first refreshes the database from prod, so it runs on today's data. |
-| `seed --env preprod` | Replaces each pre-prod database with a copy of prod, then runs `preprod/after-seed.sql`; if that fails, the copy is emptied again. Prints counts only. |
+| `seed --env preprod` | Replaces each pre-prod database with a copy of prod, checks the copy (tables, rows per table, foreign keys), then runs `preprod/after-seed.sql`; if any of that fails, the copy is emptied again. Prints counts only, and on a failure what wrangler said, with row values cut and the token and account id masked. |
 | `verify-deploy --env <env> --sha <commit>` | Exit 0 only when Cloudflare says every Worker of the app runs that commit. |
 | `status --env <env>` | The commit each Worker runs. |
 | `release-gate --repo <owner/name> --sha <commit>` | Exit 0 only when the commit is on the default branch, GitHub's newest `preprod` deployment of it succeeded, and every pre-prod Worker runs it now. |

@@ -1,0 +1,192 @@
+{
+  "note": "What `wrangler d1 export` (wrangler 4.152.0) wrote for three LOCAL throwaway databases (--local; no remote call), recorded on 2026-12-28. Each database was built by `wrangler d1 migrations apply --local` from the migration files given here, then exported; `counts`, `sequence`, `schema` and `foreignKeyCheck` are what the source database answered just after. lateParent: a referenced table made after tables that reference it, by ALTER TABLE ADD COLUMN and by a rebuild, the shape that stopped the first real copy. orderLab: what else in a dump depends on order: a foreign key onto a column that is unique only through CREATE UNIQUE INDEX, a trigger made after the rows it would react to, a view, AUTOINCREMENT tables whose sqlite_sequence is ahead of their highest id, sqlite_stat1, and names, comments and values full of quotes, semicolons and SQL. needsDeferral: two tables that reference each other and a row that references a later row of its own table. Not recorded: a remote export, which this task did not run.",
+  "wrangler": "4.152.0",
+  "lateParent": {
+    "migrations": {
+      "0001_init.sql": "CREATE TABLE region (code TEXT PRIMARY KEY, name TEXT NOT NULL) WITHOUT ROWID;\nINSERT INTO region (code, name) VALUES ('KA', 'Karnataka'), ('TN', 'Tamil Nadu');\nCREATE TABLE party (code TEXT PRIMARY KEY, name TEXT NOT NULL) WITHOUT ROWID;\nINSERT INTO party (code, name) VALUES ('A', 'Alpha'), ('B', 'Beta');\nCREATE TABLE house (id TEXT PRIMARY KEY, region_code TEXT NOT NULL REFERENCES region(code)) WITHOUT ROWID;\nINSERT INTO house (id, region_code) VALUES ('KA-LA', 'KA'), ('TN-LA', 'TN'), ('TN-LC', 'TN');\n",
+      "0002_countries.sql": "-- The shape of the migration that stopped the first real copy: a referenced table that is\n-- created after tables that reference it.\nPRAGMA defer_foreign_keys = on;\nCREATE TABLE country (code TEXT PRIMARY KEY, name TEXT NOT NULL) WITHOUT ROWID;\nINSERT INTO country (code, name) VALUES ('IN', 'India');\n-- an older table gains a column that references the new one\nALTER TABLE party ADD COLUMN country TEXT REFERENCES country(code);\nUPDATE party SET country = 'IN';\n-- an older table is rebuilt, so it is now younger than the table that references it\nCREATE TABLE region_before_0002 AS SELECT * FROM region;\nDROP TABLE region;\nCREATE TABLE region (code TEXT PRIMARY KEY, country TEXT NOT NULL REFERENCES country(code), name TEXT NOT NULL) WITHOUT ROWID;\nINSERT INTO region (code, country, name) SELECT code, 'IN', name FROM region_before_0002;\nDROP TABLE region_before_0002;\n"
+    },
+    "dump": "PRAGMA defer_foreign_keys=TRUE;\nCREATE TABLE IF NOT EXISTS \"d1_migrations\"(\n\t\tid         INTEGER PRIMARY KEY AUTOINCREMENT,\n\t\tname       TEXT UNIQUE,\n\t\tapplied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL\n);\nINSERT INTO \"d1_migrations\" (\"id\",\"name\",\"applied_at\") VALUES(1,'0001_init.sql','2026-12-28 18:53:07');\nINSERT INTO \"d1_migrations\" (\"id\",\"name\",\"applied_at\") VALUES(2,'0002_countries.sql','2026-12-28 18:53:07');\nCREATE TABLE party (code TEXT PRIMARY KEY, name TEXT NOT NULL, country TEXT REFERENCES country(code)) WITHOUT ROWID;\nINSERT INTO \"party\" (\"code\",\"name\",\"country\") VALUES('A','Alpha','IN');\nINSERT INTO \"party\" (\"code\",\"name\",\"country\") VALUES('B','Beta','IN');\nCREATE TABLE house (id TEXT PRIMARY KEY, region_code TEXT NOT NULL REFERENCES region(code)) WITHOUT ROWID;\nINSERT INTO \"house\" (\"id\",\"region_code\") VALUES('KA-LA','KA');\nINSERT INTO \"house\" (\"id\",\"region_code\") VALUES('TN-LA','TN');\nINSERT INTO \"house\" (\"id\",\"region_code\") VALUES('TN-LC','TN');\nCREATE TABLE country (code TEXT PRIMARY KEY, name TEXT NOT NULL) WITHOUT ROWID;\nINSERT INTO \"country\" (\"code\",\"name\") VALUES('IN','India');\nCREATE TABLE region (code TEXT PRIMARY KEY, country TEXT NOT NULL REFERENCES country(code), name TEXT NOT NULL) WITHOUT ROWID;\nINSERT INTO \"region\" (\"code\",\"country\",\"name\") VALUES('KA','IN','Karnataka');\nINSERT INTO \"region\" (\"code\",\"country\",\"name\") VALUES('TN','IN','Tamil Nadu');\nDELETE FROM sqlite_sequence;\nINSERT INTO \"sqlite_sequence\" (\"name\",\"seq\") VALUES('d1_migrations',2);",
+    "counts": {
+      "country": 1,
+      "d1_migrations": 2,
+      "house": 3,
+      "party": 2,
+      "region": 2
+    },
+    "sequence": [
+      {
+        "name": "d1_migrations",
+        "seq": 2
+      }
+    ],
+    "schema": [
+      {
+        "type": "table",
+        "name": "country",
+        "sql": "CREATE TABLE country (code TEXT PRIMARY KEY, name TEXT NOT NULL) WITHOUT ROWID"
+      },
+      {
+        "type": "table",
+        "name": "d1_migrations",
+        "sql": "CREATE TABLE \"d1_migrations\"(\n\t\tid         INTEGER PRIMARY KEY AUTOINCREMENT,\n\t\tname       TEXT UNIQUE,\n\t\tapplied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL\n)"
+      },
+      {
+        "type": "table",
+        "name": "house",
+        "sql": "CREATE TABLE house (id TEXT PRIMARY KEY, region_code TEXT NOT NULL REFERENCES region(code)) WITHOUT ROWID"
+      },
+      {
+        "type": "table",
+        "name": "party",
+        "sql": "CREATE TABLE party (code TEXT PRIMARY KEY, name TEXT NOT NULL, country TEXT REFERENCES country(code)) WITHOUT ROWID"
+      },
+      {
+        "type": "table",
+        "name": "region",
+        "sql": "CREATE TABLE region (code TEXT PRIMARY KEY, country TEXT NOT NULL REFERENCES country(code), name TEXT NOT NULL) WITHOUT ROWID"
+      }
+    ],
+    "foreignKeyCheck": []
+  },
+  "orderLab": {
+    "migrations": {
+      "0001_init.sql": "-- A foreign key whose parent column is unique only through a separate index.\nCREATE TABLE owner (\n  id     INTEGER PRIMARY KEY,\n  handle TEXT NOT NULL,          -- unique by owner_handle below; a \";\" in a comment\n  note   TEXT NOT NULL DEFAULT 'none; -- not a comment, REFERENCES ghost(id)',\n  pets   INTEGER NOT NULL DEFAULT 0\n  /* REFERENCES phantom(id); */\n);\nCREATE UNIQUE INDEX owner_handle ON owner (handle);\nCREATE TABLE pet (\n  id           INTEGER PRIMARY KEY,\n  owner_handle TEXT NOT NULL REFERENCES \"Owner\"(handle),\n  name         TEXT NOT NULL,\n  photo        BLOB,\n  weight       REAL\n);\nCREATE INDEX pet_by_owner ON pet (owner_handle);\nCREATE UNIQUE INDEX pet_name_per_owner ON pet (owner_handle, name) WHERE weight IS NOT NULL;\nCREATE TABLE audit (id INTEGER PRIMARY KEY AUTOINCREMENT, what TEXT NOT NULL);\nCREATE TABLE \"odd; name\" (\"a \"\"quoted\"\" column\" TEXT PRIMARY KEY, [bracket col] TEXT, `tick col` TEXT) WITHOUT ROWID;\nCREATE TABLE acf_fields (id INTEGER PRIMARY KEY, label TEXT NOT NULL);\nCREATE TABLE node (id INTEGER PRIMARY KEY, parent INTEGER REFERENCES node(id), label TEXT NOT NULL);\nINSERT INTO owner (id, handle) VALUES (1, 'ada'), (2, 'bob'), (3, 'cy');\nINSERT INTO pet (id, owner_handle, name, photo, weight) VALUES\n  (1, 'ada', 'Rex', X'00ff10', 4.5),\n  (2, 'ada', 'it''s; -- a name', NULL, NULL),\n  (3, 'bob', 'INSERT INTO \"audit\" (\"what\") VALUES(''x'');', NULL, 1e3),\n  (4, 'cy', 'two\nlines', X'', 0.25);\nINSERT INTO audit (what) VALUES ('one'), ('two'), ('three'), ('four'), ('five');\nDELETE FROM audit WHERE id >= 4;\nINSERT INTO \"odd; name\" VALUES ('k1', 'CREATE TABLE fake (x);', 'v'), ('k2', NULL, ';');\nINSERT INTO acf_fields (id, label) VALUES (1, 'first'), (2, 'second');\nINSERT INTO node (id, parent, label) VALUES (1, NULL, 'root'), (2, 1, 'child'), (3, 2, 'grandchild');\n",
+      "0002_trigger_view.sql": "-- Made after the rows: a trigger that would count every copied pet again if it fired.\nCREATE TRIGGER pet_added AFTER INSERT ON pet BEGIN\n  INSERT INTO \"audit\" (\"what\") VALUES('pet ' || NEW.name || CASE WHEN NEW.weight IS NULL THEN '; unweighed' ELSE '' END);\n  UPDATE owner SET pets = pets + 1 WHERE handle = NEW.owner_handle;\nEND;\nCREATE VIEW pet_owners AS SELECT p.name AS pet, o.handle AS owner FROM pet p JOIN owner o ON o.handle = p.owner_handle;\nCREATE TABLE toy (id INTEGER PRIMARY KEY AUTOINCREMENT, pet_id INTEGER NOT NULL REFERENCES pet(id), label TEXT);\nINSERT INTO toy (pet_id, label) VALUES (1, 'ball'), (4, 'rope');\nANALYZE;\n"
+    },
+    "dump": "PRAGMA defer_foreign_keys=TRUE;\nCREATE TABLE IF NOT EXISTS \"d1_migrations\"(\n\t\tid         INTEGER PRIMARY KEY AUTOINCREMENT,\n\t\tname       TEXT UNIQUE,\n\t\tapplied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL\n);\nINSERT INTO \"d1_migrations\" (\"id\",\"name\",\"applied_at\") VALUES(1,'0001_init.sql','2026-12-28 18:53:20');\nINSERT INTO \"d1_migrations\" (\"id\",\"name\",\"applied_at\") VALUES(2,'0002_trigger_view.sql','2026-12-28 18:53:20');\nCREATE TABLE owner (\n  id     INTEGER PRIMARY KEY,\n  handle TEXT NOT NULL,          -- unique by owner_handle below; a \";\" in a comment\n  note   TEXT NOT NULL DEFAULT 'none; -- not a comment, REFERENCES ghost(id)',\n  pets   INTEGER NOT NULL DEFAULT 0\n  /* REFERENCES phantom(id); */\n);\nINSERT INTO \"owner\" (\"id\",\"handle\",\"note\",\"pets\") VALUES(1,'ada','none; -- not a comment, REFERENCES ghost(id)',0);\nINSERT INTO \"owner\" (\"id\",\"handle\",\"note\",\"pets\") VALUES(2,'bob','none; -- not a comment, REFERENCES ghost(id)',0);\nINSERT INTO \"owner\" (\"id\",\"handle\",\"note\",\"pets\") VALUES(3,'cy','none; -- not a comment, REFERENCES ghost(id)',0);\nCREATE TABLE pet (\n  id           INTEGER PRIMARY KEY,\n  owner_handle TEXT NOT NULL REFERENCES \"Owner\"(handle),\n  name         TEXT NOT NULL,\n  photo        BLOB,\n  weight       REAL\n);\nINSERT INTO \"pet\" (\"id\",\"owner_handle\",\"name\",\"photo\",\"weight\") VALUES(1,'ada','Rex',X'00ff10',4.5);\nINSERT INTO \"pet\" (\"id\",\"owner_handle\",\"name\",\"photo\",\"weight\") VALUES(2,'ada','it''s; -- a name',NULL,NULL);\nINSERT INTO \"pet\" (\"id\",\"owner_handle\",\"name\",\"photo\",\"weight\") VALUES(3,'bob','INSERT INTO \"audit\" (\"what\") VALUES(''x'');',NULL,1000);\nINSERT INTO \"pet\" (\"id\",\"owner_handle\",\"name\",\"photo\",\"weight\") VALUES(4,'cy',replace('two\\nlines','\\n',char(10)),X'',0.25);\nCREATE TABLE audit (id INTEGER PRIMARY KEY AUTOINCREMENT, what TEXT NOT NULL);\nINSERT INTO \"audit\" (\"id\",\"what\") VALUES(1,'one');\nINSERT INTO \"audit\" (\"id\",\"what\") VALUES(2,'two');\nINSERT INTO \"audit\" (\"id\",\"what\") VALUES(3,'three');\nCREATE TABLE IF NOT EXISTS \"odd; name\" (\"a \"\"quoted\"\" column\" TEXT PRIMARY KEY, [bracket col] TEXT, `tick col` TEXT) WITHOUT ROWID;\nINSERT INTO \"odd; name\" (\"a \"\"quoted\"\" column\",\"bracket col\",\"tick col\") VALUES('k1','CREATE TABLE fake (x);','v');\nINSERT INTO \"odd; name\" (\"a \"\"quoted\"\" column\",\"bracket col\",\"tick col\") VALUES('k2',NULL,';');\nCREATE TABLE acf_fields (id INTEGER PRIMARY KEY, label TEXT NOT NULL);\nINSERT INTO \"acf_fields\" (\"id\",\"label\") VALUES(1,'first');\nINSERT INTO \"acf_fields\" (\"id\",\"label\") VALUES(2,'second');\nCREATE TABLE node (id INTEGER PRIMARY KEY, parent INTEGER REFERENCES node(id), label TEXT NOT NULL);\nINSERT INTO \"node\" (\"id\",\"parent\",\"label\") VALUES(1,NULL,'root');\nINSERT INTO \"node\" (\"id\",\"parent\",\"label\") VALUES(2,1,'child');\nINSERT INTO \"node\" (\"id\",\"parent\",\"label\") VALUES(3,2,'grandchild');\nCREATE TABLE toy (id INTEGER PRIMARY KEY AUTOINCREMENT, pet_id INTEGER NOT NULL REFERENCES pet(id), label TEXT);\nINSERT INTO \"toy\" (\"id\",\"pet_id\",\"label\") VALUES(1,1,'ball');\nINSERT INTO \"toy\" (\"id\",\"pet_id\",\"label\") VALUES(2,4,'rope');\nANALYZE sqlite_schema;\nINSERT INTO \"sqlite_stat1\" (\"tbl\",\"idx\",\"stat\") VALUES('toy',NULL,'2');\nINSERT INTO \"sqlite_stat1\" (\"tbl\",\"idx\",\"stat\") VALUES('node',NULL,'3');\nINSERT INTO \"sqlite_stat1\" (\"tbl\",\"idx\",\"stat\") VALUES('acf_fields',NULL,'2');\nINSERT INTO \"sqlite_stat1\" (\"tbl\",\"idx\",\"stat\") VALUES('odd; name','odd; name','2 1');\nINSERT INTO \"sqlite_stat1\" (\"tbl\",\"idx\",\"stat\") VALUES('audit',NULL,'3');\nINSERT INTO \"sqlite_stat1\" (\"tbl\",\"idx\",\"stat\") VALUES('pet','pet_name_per_owner','3 1 1');\nINSERT INTO \"sqlite_stat1\" (\"tbl\",\"idx\",\"stat\") VALUES('pet','pet_by_owner','4 2');\nINSERT INTO \"sqlite_stat1\" (\"tbl\",\"idx\",\"stat\") VALUES('owner','owner_handle','3 1');\nINSERT INTO \"sqlite_stat1\" (\"tbl\",\"idx\",\"stat\") VALUES('d1_migrations','sqlite_autoindex_d1_migrations_1','1 1');\nINSERT INTO \"sqlite_stat1\" (\"tbl\",\"idx\",\"stat\") VALUES('_cf_METADATA',NULL,'1');\nDELETE FROM sqlite_sequence;\nINSERT INTO \"sqlite_sequence\" (\"name\",\"seq\") VALUES('audit',5);\nINSERT INTO \"sqlite_sequence\" (\"name\",\"seq\") VALUES('d1_migrations',2);\nINSERT INTO \"sqlite_sequence\" (\"name\",\"seq\") VALUES('toy',2);\nCREATE UNIQUE INDEX owner_handle ON owner (handle);\nCREATE INDEX pet_by_owner ON pet (owner_handle);\nCREATE UNIQUE INDEX pet_name_per_owner ON pet (owner_handle, name) WHERE weight IS NOT NULL;\nCREATE TRIGGER pet_added AFTER INSERT ON pet BEGIN\n  INSERT INTO \"audit\" (\"what\") VALUES('pet ' || NEW.name || CASE WHEN NEW.weight IS NULL THEN '; unweighed' ELSE '' END);\n  UPDATE owner SET pets = pets + 1 WHERE handle = NEW.owner_handle;\nEND;\nCREATE VIEW pet_owners AS SELECT p.name AS pet, o.handle AS owner FROM pet p JOIN owner o ON o.handle = p.owner_handle;",
+    "counts": {
+      "acf_fields": 2,
+      "audit": 3,
+      "d1_migrations": 2,
+      "node": 3,
+      "odd; name": 2,
+      "owner": 3,
+      "pet": 4,
+      "toy": 2
+    },
+    "sequence": [
+      {
+        "name": "audit",
+        "seq": 5
+      },
+      {
+        "name": "d1_migrations",
+        "seq": 2
+      },
+      {
+        "name": "toy",
+        "seq": 2
+      }
+    ],
+    "schema": [
+      {
+        "type": "index",
+        "name": "owner_handle",
+        "sql": "CREATE UNIQUE INDEX owner_handle ON owner (handle)"
+      },
+      {
+        "type": "index",
+        "name": "pet_by_owner",
+        "sql": "CREATE INDEX pet_by_owner ON pet (owner_handle)"
+      },
+      {
+        "type": "index",
+        "name": "pet_name_per_owner",
+        "sql": "CREATE UNIQUE INDEX pet_name_per_owner ON pet (owner_handle, name) WHERE weight IS NOT NULL"
+      },
+      {
+        "type": "table",
+        "name": "acf_fields",
+        "sql": "CREATE TABLE acf_fields (id INTEGER PRIMARY KEY, label TEXT NOT NULL)"
+      },
+      {
+        "type": "table",
+        "name": "audit",
+        "sql": "CREATE TABLE audit (id INTEGER PRIMARY KEY AUTOINCREMENT, what TEXT NOT NULL)"
+      },
+      {
+        "type": "table",
+        "name": "d1_migrations",
+        "sql": "CREATE TABLE \"d1_migrations\"(\n\t\tid         INTEGER PRIMARY KEY AUTOINCREMENT,\n\t\tname       TEXT UNIQUE,\n\t\tapplied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL\n)"
+      },
+      {
+        "type": "table",
+        "name": "node",
+        "sql": "CREATE TABLE node (id INTEGER PRIMARY KEY, parent INTEGER REFERENCES node(id), label TEXT NOT NULL)"
+      },
+      {
+        "type": "table",
+        "name": "odd; name",
+        "sql": "CREATE TABLE \"odd; name\" (\"a \"\"quoted\"\" column\" TEXT PRIMARY KEY, [bracket col] TEXT, `tick col` TEXT) WITHOUT ROWID"
+      },
+      {
+        "type": "table",
+        "name": "owner",
+        "sql": "CREATE TABLE owner (\n  id     INTEGER PRIMARY KEY,\n  handle TEXT NOT NULL,          -- unique by owner_handle below; a \";\" in a comment\n  note   TEXT NOT NULL DEFAULT 'none; -- not a comment, REFERENCES ghost(id)',\n  pets   INTEGER NOT NULL DEFAULT 0\n  /* REFERENCES phantom(id); */\n)"
+      },
+      {
+        "type": "table",
+        "name": "pet",
+        "sql": "CREATE TABLE pet (\n  id           INTEGER PRIMARY KEY,\n  owner_handle TEXT NOT NULL REFERENCES \"Owner\"(handle),\n  name         TEXT NOT NULL,\n  photo        BLOB,\n  weight       REAL\n)"
+      },
+      {
+        "type": "table",
+        "name": "toy",
+        "sql": "CREATE TABLE toy (id INTEGER PRIMARY KEY AUTOINCREMENT, pet_id INTEGER NOT NULL REFERENCES pet(id), label TEXT)"
+      },
+      {
+        "type": "trigger",
+        "name": "pet_added",
+        "sql": "CREATE TRIGGER pet_added AFTER INSERT ON pet BEGIN\n  INSERT INTO \"audit\" (\"what\") VALUES('pet ' || NEW.name || CASE WHEN NEW.weight IS NULL THEN '; unweighed' ELSE '' END);\n  UPDATE owner SET pets = pets + 1 WHERE handle = NEW.owner_handle;\nEND"
+      },
+      {
+        "type": "view",
+        "name": "pet_owners",
+        "sql": "CREATE VIEW pet_owners AS SELECT p.name AS pet, o.handle AS owner FROM pet p JOIN owner o ON o.handle = p.owner_handle"
+      }
+    ],
+    "foreignKeyCheck": []
+  },
+  "needsDeferral": {
+    "migrations": {
+      "0001_init.sql": "-- Rows no order can satisfy one by one: two tables that reference each other, and a row\n-- that references a later row of its own table.\nPRAGMA defer_foreign_keys = on;\nCREATE TABLE husband (id INTEGER PRIMARY KEY, wife_id INTEGER NOT NULL REFERENCES wife(id));\nCREATE TABLE wife (id INTEGER PRIMARY KEY, husband_id INTEGER NOT NULL REFERENCES husband(id));\nINSERT INTO husband (id, wife_id) VALUES (1, 10), (2, 20);\nINSERT INTO wife (id, husband_id) VALUES (10, 1), (20, 2);\nCREATE TABLE step (id INTEGER PRIMARY KEY, next INTEGER REFERENCES step(id));\nINSERT INTO step (id, next) VALUES (1, 2), (2, 3), (3, NULL);\n"
+    },
+    "dump": "PRAGMA defer_foreign_keys=TRUE;\nCREATE TABLE IF NOT EXISTS \"d1_migrations\"(\n\t\tid         INTEGER PRIMARY KEY AUTOINCREMENT,\n\t\tname       TEXT UNIQUE,\n\t\tapplied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL\n);\nINSERT INTO \"d1_migrations\" (\"id\",\"name\",\"applied_at\") VALUES(1,'0001_init.sql','2026-12-28 18:53:35');\nCREATE TABLE husband (id INTEGER PRIMARY KEY, wife_id INTEGER NOT NULL REFERENCES wife(id));\nINSERT INTO \"husband\" (\"id\",\"wife_id\") VALUES(1,10);\nINSERT INTO \"husband\" (\"id\",\"wife_id\") VALUES(2,20);\nCREATE TABLE wife (id INTEGER PRIMARY KEY, husband_id INTEGER NOT NULL REFERENCES husband(id));\nINSERT INTO \"wife\" (\"id\",\"husband_id\") VALUES(10,1);\nINSERT INTO \"wife\" (\"id\",\"husband_id\") VALUES(20,2);\nCREATE TABLE step (id INTEGER PRIMARY KEY, next INTEGER REFERENCES step(id));\nINSERT INTO \"step\" (\"id\",\"next\") VALUES(1,2);\nINSERT INTO \"step\" (\"id\",\"next\") VALUES(2,3);\nINSERT INTO \"step\" (\"id\",\"next\") VALUES(3,NULL);\nDELETE FROM sqlite_sequence;\nINSERT INTO \"sqlite_sequence\" (\"name\",\"seq\") VALUES('d1_migrations',1);",
+    "counts": {
+      "d1_migrations": 1,
+      "husband": 2,
+      "step": 3,
+      "wife": 2
+    },
+    "sequence": [
+      {
+        "name": "d1_migrations",
+        "seq": 1
+      }
+    ],
+    "schema": [
+      {
+        "type": "table",
+        "name": "d1_migrations",
+        "sql": "CREATE TABLE \"d1_migrations\"(\n\t\tid         INTEGER PRIMARY KEY AUTOINCREMENT,\n\t\tname       TEXT UNIQUE,\n\t\tapplied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL\n)"
+      },
+      {
+        "type": "table",
+        "name": "husband",
+        "sql": "CREATE TABLE husband (id INTEGER PRIMARY KEY, wife_id INTEGER NOT NULL REFERENCES wife(id))"
+      },
+      {
+        "type": "table",
+        "name": "step",
+        "sql": "CREATE TABLE step (id INTEGER PRIMARY KEY, next INTEGER REFERENCES step(id))"
+      },
+      {
+        "type": "table",
+        "name": "wife",
+        "sql": "CREATE TABLE wife (id INTEGER PRIMARY KEY, husband_id INTEGER NOT NULL REFERENCES husband(id))"
+      }
+    ],
+    "foreignKeyCheck": []
+  }
+}

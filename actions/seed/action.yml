@@ -2,7 +2,7 @@
 # Inputs reach the tool as environment variables, never as text in the shell line.
 # The job needs Node 20 or newer on its PATH.
 name: portfolio-app seed
-description: "Replace each pre-prod D1 database with a copy of prod, then run the app's preprod/after-seed.sql. Prints counts only."
+description: "Replace each pre-prod D1 database with a copy of prod, check the copy, then run the app's preprod/after-seed.sql. Prints counts only, and on a failure what wrangler said with row values cut."
 inputs:
   clone:
     description: "The checkout of the app's repo."
