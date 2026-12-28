@@ -116,6 +116,41 @@ jobs:
           for f in scripts/*.sh; do bash -n "$f"; done
           echo "parsed ${#files[@]} files"
 
+  # The actions under actions/ are how an app's deploy job runs the portfolio-app tool: from
+  # this repo's checkout, with no npm install. This runs one for real, on the two configs the
+  # pre-prod design keeps: the one that states everything must pass, the one that states
+  # nothing must be refused. It reads two files and calls nothing.
+  actions:
+    name: actions run the tool
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with: { node-version: "22" }
+
+      - name: check-env passes the config that states everything
+        uses: ./actions/check-env
+        with:
+          domain: example.com
+          clone: packages/portfolio-app/test/fixtures
+          wrangler: t2.wrangler.jsonc
+
+      - name: check-env refuses the config that states nothing
+        id: refused
+        continue-on-error: true
+        uses: ./actions/check-env
+        with:
+          domain: example.com
+          clone: packages/portfolio-app/test/fixtures
+          wrangler: t1.wrangler.jsonc
+
+      - name: The refusal was a refusal
+        env:
+          OUTCOME: ${{ steps.refused.outcome }}
+        run: |
+          [ "$OUTCOME" = "failure" ] || { echo "::error title=check-env::it passed the config that keeps the live route and cron"; exit 1; }
+          echo "check-env refused fixture T1, as it must"
+
   # The plugins under plugins/ ship from this repo (Claude Code by path, DSH by git address),
   # not from npm, so the npm gates above never see them.
   path-plugins:

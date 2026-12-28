@@ -1,0 +1,43 @@
+# `portfolio-app rollback`, run from this repository's own copy of the tool: no npm install.
+# Inputs reach the tool as environment variables, never as text in the shell line.
+# The job needs Node 20 or newer on its PATH.
+name: portfolio-app rollback
+description: "Plan, or with apply: true carry out, a rollback of each Worker to the version deployed from a commit."
+inputs:
+  env:
+    description: "preprod or production."
+    required: true
+  to:
+    description: "The full commit sha to roll back to."
+    required: true
+  apply:
+    description: "true to roll back; anything else only prints the plan."
+    required: false
+    default: "false"
+  clone:
+    description: "The checkout of the app's repo."
+    required: false
+    default: "."
+  wrangler:
+    description: "Worker config paths inside the checkout, one per line, in the order to roll back. Default: every tracked wrangler.jsonc, by path."
+    required: false
+  cloudflare-api-token:
+    description: "The narrow deploy token (the environment's CLOUDFLARE_API_TOKEN secret). Never the setup token."
+    required: true
+  cloudflare-account-id:
+    description: "The Cloudflare account id (the environment's CLOUDFLARE_ACCOUNT_ID secret)."
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: portfolio-app rollback
+      shell: bash
+      env:
+        INPUT_ENV: ${{ inputs.env }}
+        INPUT_TO: ${{ inputs.to }}
+        INPUT_APPLY: ${{ inputs.apply }}
+        INPUT_CLONE: ${{ inputs.clone }}
+        INPUT_WRANGLER: ${{ inputs.wrangler }}
+        CLOUDFLARE_API_TOKEN: ${{ inputs.cloudflare-api-token }}
+        CLOUDFLARE_ACCOUNT_ID: ${{ inputs.cloudflare-account-id }}
+      run: node "$GITHUB_ACTION_PATH/../../packages/portfolio-app/skills/portfolio-app/scripts/portfolio-app.mjs" action rollback

@@ -80,16 +80,21 @@ export function parseJsonc(text) {
 /**
  * Replaces each placeholder that is the `database_id` of an entry in the top-level
  * `d1_databases` array, the entries `d1Target` reads; nested sections such as
- * `env.preview.d1_databases` and every other byte stay.
+ * `env.preview.d1_databases` and every other byte stay. With `environment`, it is the other
+ * way round: only the entries of `env.<environment>.d1_databases` are touched, and the
+ * top level stays.
  */
-export function replacePlaceholder(text, databaseId) {
+export function replacePlaceholder(text, databaseId, environment = null) {
   const placeholders = D1_PLACEHOLDERS.map((p) => JSON.stringify(p));
   const open = []; // each enclosing `{` or `[`, with the key it is the value of
   let lastString = null; // the last string token
   let between = ""; // the non-comment text since that string
   const keyed = () => lastString !== null && /^\s*:\s*$/.test(between);
-  const inTopLevelD1Entry = () =>
-    open.length === 3 && open[0].ch === "{" && open[1].ch === "[" && open[1].key === '"d1_databases"' && open[2].ch === "{";
+  const isD1Entry = (list, entry) => list.ch === "[" && list.key === '"d1_databases"' && entry.ch === "{";
+  const inTopLevelD1Entry = () => (environment === null
+    ? open.length === 3 && open[0].ch === "{" && isD1Entry(open[1], open[2])
+    : open.length === 5 && open[0].ch === "{" && open[1].ch === "{" && open[1].key === '"env"' &&
+      open[2].ch === "{" && open[2].key === JSON.stringify(environment) && isD1Entry(open[3], open[4]));
   return tokenize(text)
     .map((t) => {
       if (t.kind === "comment") return t.text;
@@ -169,4 +174,15 @@ export function r2Target(config) {
     return { state: "conflict", reason: `bucket_name "${names[0]}" is not a valid R2 bucket name (3–63 lowercase letters, digits or hyphens)` };
   }
   return { state: "wanted", name: names[0] };
+}
+
+/**
+ * The Worker configs of a repo, as paths inside the clone: every tracked file named
+ * `wrangler.jsonc` or `wrangler.json`. A tracked `wrangler.toml` is returned too, so the
+ * caller can refuse it by name rather than skip a Worker it cannot read.
+ */
+export function discoverWranglerFiles(run, cloneDir) {
+  const { code, stdout, stderr } = run("git", ["-C", cloneDir, "ls-files", "--", "wrangler.json*", "*/wrangler.json*", "wrangler.toml", "*/wrangler.toml"]);
+  if (code !== 0) throw new Error(`could not list the Worker configs of ${cloneDir}: ${stderr.trim() || `git exited ${code}`}; pass --wrangler <path> for each`);
+  return stdout.split("\n").map((line) => line.trim()).filter((file) => /(^|\/)wrangler\.(jsonc|json|toml)$/.test(file)).sort();
 }

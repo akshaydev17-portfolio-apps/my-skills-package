@@ -59,6 +59,29 @@ publish, and finishes the commit + tag.
 `<package>@<semver>` — e.g. `coursework-author@1.0.0`. Per-package tags keep
 `git describe --match "$PKG@*"` unambiguous when several packages carry different versions.
 
+## The `v1` tag: the portfolio-app actions
+
+The directories under `actions/` are GitHub actions that run the `portfolio-app` tool from this
+repository's own checkout (packages/portfolio-app/README.md, "Pre-prod"). The app repos use
+them as `uses: akshaydev17-portfolio-apps/my-skills-package/actions/<command>@v1`. They are not
+published to npm and the release workflow has no part in them.
+
+`v1` is a second kind of tag, beside `<package>@<semver>`: one **moving** tag for the actions'
+interface. `git describe --match "<package>@*"` does not see it, so it cannot disturb a
+release. The repo owner creates and moves it by hand, on a commit of `main` whose CI is green:
+
+```sh
+git fetch origin main
+git tag -f v1 <commit on main> && git push -f origin v1
+```
+
+Create it once, after the pull request that adds `actions/` is merged. Move it after any later
+merge that changes `actions/` or `packages/portfolio-app/skills/portfolio-app/scripts/`, once
+CI on `main` has passed: every app repo then runs the new code on its next workflow run, so a
+bad move reaches all of them at once. Their pre-prod deploys run before any release, which is
+where a broken action shows first. A change that removes or renames an action input, or
+changes what a command refuses, goes out under a new tag (`v2`), with `v1` left where it is.
+
 ## Adding a skill
 
 1. `packages/<skill>/` with `package.json`, `plugin.json`, `.claude-plugin/plugin.json`,

@@ -196,3 +196,100 @@ export async function workerExists(cf, name) {
   const scripts = (await cfRequest(cf, "GET", `/accounts/${cf.accountId}/workers/scripts`)).result ?? [];
   return scripts.some((s) => s.id === name);
 }
+
+// --- Pre-prod: the whole-host sign-in app, the service token, and what each Worker runs ---
+//
+// API shape (read 2026-12-28; README "Research notes: pre-prod"):
+//   service tokens     GET/POST /accounts/{id}/access/service_tokens — `duration` is a Go
+//                      duration ("8760h", the default) or "forever"; the answer to the
+//                      create is the only time `client_secret` is shown.
+//                      DELETE …/service_tokens/{token_id}.
+//   Service Auth       a policy with `decision: "non_identity"` whose include rule is
+//                      `{ service_token: { token_id } }`
+//   deployments        GET/POST /accounts/{id}/workers/scripts/{name}/deployments — the first
+//                      in the list is the one serving traffic; POST with one version at 100
+//                      percent is what `wrangler rollback` sends.
+//   versions           GET …/scripts/{name}/versions?per_page= — `result.items[]`, each with
+//                      `annotations`; `workers/tag` is what `wrangler deploy --tag` set
+//                      (at most 100 bytes). GET …/versions/{version_id} reads one.
+//   Worker secrets     GET/PUT …/scripts/{name}/secrets — names only on the way out;
+//                      `{ name, text, type: "secret_text" }` on the way in.
+//   D1                 GET /accounts/{id}/d1/database/{uuid} (size, table count),
+//                      GET …/database/{uuid}/time_travel/bookmark
+
+/** The status Cloudflare answers (with error 10007, "This Worker does not exist on your account") for a Worker it does not have. */
+const NO_SUCH_WORKER = 404;
+
+export const listServiceTokens = (cf) => cfListAll(cf, `/accounts/${cf.accountId}/access/service_tokens`, { per_page: "1000" });
+
+/** The answer carries `client_id` and, this once, `client_secret`. */
+export async function createServiceToken(cf, { name, duration }) {
+  return (await cfRequest(cf, "POST", `/accounts/${cf.accountId}/access/service_tokens`, { name, duration })).result;
+}
+
+export async function deleteServiceToken(cf, tokenId) {
+  await cfRequest(cf, "DELETE", `/accounts/${cf.accountId}/access/service_tokens/${encodeURIComponent(tokenId)}`);
+}
+
+/** A PUT body: `app`'s full settings with one more reusable policy linked after the ones it has. */
+export function withAddedPolicy(app, policyId) {
+  const links = (app.policies ?? []).map((p, i) => ({ id: p.id, precedence: p.precedence ?? i + 1 }));
+  return { ...app, policies: [...links, { id: policyId, precedence: Math.max(0, ...links.map((l) => l.precedence)) + 1 }] };
+}
+
+/** Runs a read that names a Worker; null when Cloudflare says the Worker does not exist. */
+async function orNoWorker(read) {
+  try {
+    return await read();
+  } catch (err) {
+    if (err.status === NO_SUCH_WORKER) return null;
+    throw err;
+  }
+}
+
+const scriptPath = (cf, script) => `/accounts/${cf.accountId}/workers/scripts/${encodeURIComponent(script)}`;
+
+/** The deployment serving traffic (`{ id, versions: [{ version_id, percentage }], created_on, … }`), or null: no such Worker, or never deployed. */
+export async function activeDeployment(cf, script) {
+  const json = await orNoWorker(() => cfRequest(cf, "GET", `${scriptPath(cf, script)}/deployments`));
+  return json?.result?.deployments?.[0] ?? null;
+}
+
+export async function getWorkerVersion(cf, script, versionId) {
+  return (await cfRequest(cf, "GET", `${scriptPath(cf, script)}/versions/${encodeURIComponent(versionId)}`)).result;
+}
+
+/** The newest versions first, each with its annotations; null when the Worker does not exist. A rollback reaches the 100 newest. */
+export async function listWorkerVersions(cf, script) {
+  const json = await orNoWorker(() => cfRequest(cf, "GET", `${scriptPath(cf, script)}/versions?per_page=100`));
+  return json ? json.result?.items ?? [] : null;
+}
+
+/** Makes `versionId` the only version serving traffic: the call `wrangler rollback` makes. */
+export async function deployWorkerVersion(cf, script, versionId, message) {
+  return (await cfRequest(cf, "POST", `${scriptPath(cf, script)}/deployments`, {
+    strategy: "percentage",
+    versions: [{ version_id: versionId, percentage: 100 }],
+    annotations: { "workers/message": message },
+  })).result;
+}
+
+/** The names of a Worker's secrets, or null when the Worker does not exist. Values never come back. */
+export async function listWorkerSecretNames(cf, script) {
+  const json = await orNoWorker(() => cfRequest(cf, "GET", `${scriptPath(cf, script)}/secrets`));
+  return json ? (json.result ?? []).map((s) => s.name) : null;
+}
+
+/** The value travels in the request body, and `cfRequest` never puts a body into an error. */
+export async function putWorkerSecret(cf, script, name, text) {
+  await cfRequest(cf, "PUT", `${scriptPath(cf, script)}/secrets`, { name, text, type: "secret_text" });
+}
+
+export async function getD1(cf, databaseId) {
+  return (await cfRequest(cf, "GET", `/accounts/${cf.accountId}/d1/database/${encodeURIComponent(databaseId)}`)).result;
+}
+
+/** A point D1 can be restored to: the state of the database right now. */
+export async function d1Bookmark(cf, databaseId) {
+  return (await cfRequest(cf, "GET", `/accounts/${cf.accountId}/d1/database/${encodeURIComponent(databaseId)}/time_travel/bookmark`)).result?.bookmark ?? null;
+}

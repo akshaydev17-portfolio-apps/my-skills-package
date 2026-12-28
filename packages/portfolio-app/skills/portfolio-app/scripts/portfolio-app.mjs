@@ -4,20 +4,38 @@
 //   portfolio-app bootstrap --repo <owner/name> --path /<prefix> [--public | --public-path <path>…] [--d1 <name>] [--clone <dir>] [--wrangler <path>] [--access-vars] [--apply]
 //   portfolio-app verify --path /<prefix> [--public-path <path>…] [--domain <host>] [--team <team>]
 //
+// and, for the pre-prod copy of the site (`--env preprod`):
+//
+//   portfolio-app bootstrap-site | bootstrap --env preprod | check-env | check-access | migrate | seed
+//                 | verify-deploy | status | release-gate | rollback | verify --env preprod
+//
 // This file only wires the real world (fetch, child processes, the filesystem) into the
 // library under ./lib, where every function takes its dependencies as arguments.
 
 import { spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
-import { normalizePrefix, normalizePublicPath } from "./lib/prefix.mjs";
-import { verifyPath } from "./lib/verify.mjs";
+import { normalizePrefix, normalizePublicPath, workerRoute } from "./lib/prefix.mjs";
+import { verifyHost, verifyPath } from "./lib/verify.mjs";
 import { resolveWranglerPath } from "./lib/wrangler-config.mjs";
 import { applyBootstrap, formatPlan, planBootstrap } from "./lib/bootstrap.mjs";
-import { SETUP_TOKEN_ACCOUNT, defaultConfigPath, isInsideGitWorkTree, keychainRead, parseConfig } from "./lib/local.mjs";
+import {
+  POLICY_NAME, SETUP_TOKEN_ACCOUNT, defaultConfigPath, deployCredentials, isInsideGitWorkTree, keychainRead, parseConfig,
+} from "./lib/local.mjs";
+import { argvFromInputs } from "./lib/action-inputs.mjs";
+import { checkProductionAccess, inspectHostAccess, tokenExpiry } from "./lib/check-access.mjs";
+import { checkEnv, formatCheckEnv } from "./lib/check-env.mjs";
+import { listAccessApps, listAccessPolicies, listServiceTokens } from "./lib/cloudflare.mjs";
+import { configProblem, loadWorkerConfigs, workersOf } from "./lib/configs.mjs";
+import { migrateConfig, seedConfig } from "./lib/data.mjs";
+import { applyRollback, formatStatus, fullSha, planRollback, releaseGate, runningVersion, verifyDeploy } from "./lib/deploys.mjs";
+import { PREPROD, PRODUCTION, SERVICE_TOKEN_NAME, parseEnvironment, preprodHost } from "./lib/env.mjs";
+import { applyPreprodBootstrap, formatPreprodPlan, planPreprodBootstrap } from "./lib/preprod.mjs";
+import { applySite, formatSitePlan, planSite } from "./lib/site.mjs";
 
 const USAGE = `usage:
   portfolio-app bootstrap --repo <owner/name> --path /<prefix> [--public | --public-path <path>…]
@@ -55,10 +73,58 @@ const USAGE = `usage:
       every listed public path answers signed out).
       Needs no token.
 
+pre-prod (preprod.<domain>, every app behind one sign-in app; the README has the whole contract):
+  portfolio-app bootstrap-site --env preprod [--config <file>] [--apply]
+      Once for the site. Plans (default) or applies the one Access app that covers the whole
+      pre-prod hostname, and the service token "preprod-checks" (it never expires) with its
+      Service Auth policy on that app only. The token's secret goes to the keychain.
+  portfolio-app bootstrap --env preprod --repo <owner/name> [--clone <dir>] [--wrangler <path>…]
+                          [--access-vars] [--config <file>] [--apply]
+      An app's pre-prod twins: D1 <db>-preprod (its id written into env.preprod), R2
+      <bucket>-preprod, the GitHub "preprod" environment with the deploy credentials and the
+      service token, and the Worker secrets listed in preprod/secrets.json. No Access app is
+      created: the whole-host one must exist. --access-vars sets ACCESS_AUD and
+      ACCESS_TEAM_DOMAIN in "preprod" only.
+  portfolio-app check-env [--domain <host>] [--clone <dir>] [--wrangler <path>…] [--path /<prefix>…]
+                          [--allow-cron "<expr>"…] [--allowed-destination <email>…]
+      Refuses a Worker config whose env.preprod could touch a live resource. Needs no
+      token. --path names the live route prefixes of a Worker whose routes are attached
+      outside its config. --allow-cron names a cron that runs in pre-prod too.
+  portfolio-app check-access --env preprod [--domain <host>]
+  portfolio-app check-access --env production --path /<path> [--protected-path <path>…]
+                          [--public-path <destination>…] [--public] [--domain <host>]
+      Asks the Cloudflare API whether the sign-in layout is as it should be, before a
+      deploy. preprod: one app over the whole host, nothing else on it, no Bypass.
+      production: each --protected-path asks for sign-in, and an app that lets anyone in
+      holds nothing under --path but the --public-path destinations.
+  portfolio-app migrate --env <preprod|production> [--clone <dir>] [--wrangler <path>…]
+      Applies pending D1 migrations: bookmark, apply, foreign-key check, row counts. In
+      preprod a pending migration first refreshes the database from prod.
+  portfolio-app seed --env preprod [--clone <dir>] [--wrangler <path>…]
+      Replaces each pre-prod database with a copy of prod, then runs preprod/after-seed.sql.
+  portfolio-app verify-deploy --env <env> --sha <commit> [--clone <dir>] [--wrangler <path>…]
+      Exits 0 only when Cloudflare says every Worker of the app is running that commit.
+  portfolio-app status --env <env> [--clone <dir>] [--wrangler <path>…]
+      Prints the commit each Worker is running. Reads only.
+  portfolio-app release-gate --repo <owner/name> --sha <commit> [--clone <dir>] [--wrangler <path>…]
+      Exits 0 only when the commit is on the default branch, GitHub's newest preprod
+      deployment of it succeeded, and every pre-prod Worker is running it now.
+  portfolio-app rollback --env <env> --to <commit> [--clone <dir>] [--wrangler <path>…] [--apply]
+      Plans (default) or applies a rollback of each Worker, in the order of --wrangler,
+      to the version deployed from that commit.
+  portfolio-app verify --env preprod [--path /<prefix>] [--domain <host>] [--team <team>]
+      Exits 0 only when the pre-prod hostname redirects to Cloudflare Access.
+  The commands a deploy job runs take the deploy token from CLOUDFLARE_API_TOKEN and the
+  account from CLOUDFLARE_ACCOUNT_ID, or from the keychain and the config when those are
+  not set. Only bootstrap and bootstrap-site read the setup token.
+
 exit codes: 0 ok · 1 verify failed or a step failed · 2 usage error or plan conflict`;
 
-export function runProcess(cmd, args, { input } = {}) {
-  const res = spawnSync(cmd, args, { input, encoding: "utf8", stdio: ["pipe", "pipe", "pipe"] });
+export function runProcess(cmd, args, { input, cwd, env } = {}) {
+  const res = spawnSync(cmd, args, {
+    input, cwd, encoding: "utf8", stdio: ["pipe", "pipe", "pipe"], maxBuffer: 256 * 1024 * 1024,
+    ...(env ? { env: { ...process.env, ...env } } : {}),
+  });
   if (res.error) return { code: 127, stdout: "", stderr: res.error.message };
   return { code: res.status ?? 1, stdout: res.stdout ?? "", stderr: res.stderr ?? "" };
 }
@@ -86,6 +152,13 @@ function prefixArg(raw) {
   }
 }
 
+/** The one `--path` of a command that looks at a single path; a second is refused, never dropped. */
+function onePath(values, command) {
+  const paths = values.path ?? [];
+  if (paths.length > 1) throw new UsageError(`${command} takes one --path, not ${paths.length} (${paths.join(", ")}); run it once for each`);
+  return paths[0];
+}
+
 function loadConfig(path, run) {
   if (!existsSync(path)) {
     throw new UsageError(`no config at ${path} — see the README for its schema (or pass --config)`);
@@ -94,6 +167,266 @@ function loadConfig(path, run) {
     throw new UsageError(`${path} is inside a git work tree; keep the config outside any repo so it cannot be committed`);
   }
   return parseConfig(readFileSync(path, "utf8"), path);
+}
+
+/** `--env`, or a usage error naming the values it takes. */
+function environmentArg(values, { only } = {}) {
+  let environment;
+  try {
+    environment = parseEnvironment(values.env);
+  } catch (err) {
+    throw new UsageError(err.message);
+  }
+  if (only && (values.env === undefined || environment !== only)) throw new UsageError(`this command needs --env ${only}`);
+  return environment;
+}
+
+/** The live hostname and the Zero Trust team: the flags, else the config file. */
+function siteSettings(values, run) {
+  if (values.domain) return { domain: values.domain, team: values.team, allowedEmails: null };
+  const configPath = values.config ?? defaultConfigPath();
+  if (!existsSync(configPath)) throw new UsageError("this command needs --domain <host> (or a config file that names one)");
+  const config = loadConfig(configPath, run);
+  return { domain: config.domain, team: values.team ?? config.team, allowedEmails: config.allowedEmails };
+}
+
+/** The narrow deploy token and the account, as `cf`. */
+function deployCf(values, { fetch, run, env }) {
+  const { token, accountId } = deployCredentials({ run, env }, () => loadConfig(values.config ?? defaultConfigPath(), run));
+  return { fetch, token, accountId };
+}
+
+/** The Worker configs of `--clone`, every one readable, or a usage error. */
+function workerConfigs(values, run) {
+  const cloneDir = resolve(values.clone ?? ".");
+  let configs;
+  try {
+    configs = loadWorkerConfigs(run, cloneDir, values.wrangler ?? []);
+  } catch (err) {
+    throw new UsageError(err.message);
+  }
+  const problem = configProblem(configs);
+  if (problem) throw new UsageError(problem.message);
+  return { cloneDir, configs };
+}
+
+async function verifyHostCommand(values, { fetch, run, log }) {
+  if ((values["public-path"] ?? []).length > 0) throw new UsageError("verify --env preprod takes no --public-path: every pre-prod path is behind sign-in");
+  const { domain, team } = siteSettings(values, run);
+  const host = preprodHost(domain);
+  const path = onePath(values, `verify --env ${PREPROD}`);
+  const prefix = path ? prefixArg(path) : null;
+  const { ok, results } = await verifyHost({ fetch, host, team, prefix });
+  for (const r of results) log(`${r.ok ? "✓" : "✗"} ${r.url} ${r.reason}`);
+  log(ok ? `${host}${prefix ?? ""} is behind Cloudflare Access` : `${host}${prefix ?? ""} is NOT behind Cloudflare Access — refusing`);
+  return ok ? 0 : 1;
+}
+
+async function checkEnvCommand(values, { run, log }) {
+  const settings = siteSettings(values, run);
+  const cloneDir = resolve(values.clone ?? ".");
+  let configs;
+  try {
+    configs = loadWorkerConfigs(run, cloneDir, values.wrangler ?? []);
+  } catch (err) {
+    throw new UsageError(err.message);
+  }
+  const listed = values["allowed-destination"] ?? [];
+  const result = checkEnv(configs, {
+    domain: settings.domain,
+    livePaths: (values.path ?? []).map((p) => workerRoute("", prefixArg(p))),
+    allowCrons: values["allow-cron"] ?? [],
+    allowedDestinations: listed.length > 0 ? listed : settings.allowedEmails,
+  });
+  log(formatCheckEnv(result, settings));
+  return result.ok ? 0 : 1;
+}
+
+async function checkAccessCommand(values, deps) {
+  const { run, log } = deps;
+  if (values.env === undefined) throw new UsageError(`check-access needs --env ${PREPROD} or --env ${PRODUCTION}`);
+  const environment = environmentArg(values);
+  const { domain } = siteSettings(values, run);
+  // Everything about the arguments is settled before a credential is read or a request made.
+  const production = environment === PREPROD ? null : productionAccessArgs(values);
+  const cf = deployCf(values, deps);
+  const apps = await listAccessApps(cf);
+  const policies = await listAccessPolicies(cf);
+
+  if (environment === PREPROD) {
+    const host = preprodHost(domain);
+    let tokens = null;
+    try {
+      tokens = await listServiceTokens(cf);
+    } catch (err) {
+      if (err.status !== 401 && err.status !== 403) throw err;
+    }
+    const found = inspectHostAccess(apps, policies, { host, policyName: POLICY_NAME, serviceTokens: tokens });
+    for (const problem of found.problems) log(`✗ ${problem}`);
+    for (const note of found.notes) log(`· ${note}`);
+    if (found.problems.length === 0) {
+      log(`✓ Access app "${found.app.name}" guards the whole of ${host}: sign-in by "${POLICY_NAME}", no Bypass, no other app on the host`);
+      const token = (tokens ?? []).find((t) => t.name === SERVICE_TOKEN_NAME);
+      if (found.serviceAuth && token) log(`${tokenExpiry(token) ? "!" : "✓"} service token "${SERVICE_TOKEN_NAME}" may pass it for machine checks; ${tokenExpiry(token) ?? "it never expires"}`);
+      else log(`· no service token is attached: hosted checks of pre-prod need a signed-in browser`);
+    }
+    log(found.problems.length === 0 ? `${host} is behind its sign-in app` : `${host} is NOT safely behind sign-in — refusing`);
+    return found.problems.length === 0 ? 0 : 1;
+  }
+
+  const result = checkProductionAccess(apps, policies, { domain, ...production });
+  for (const line of result.lines) log(`✓ ${line}`);
+  for (const problem of result.problems) log(`✗ ${problem}`);
+  log(result.ok ? `${domain}${production.scope} has the sign-in layout it should` : `${domain}${production.scope} does NOT have the sign-in layout it should — refusing`);
+  return result.ok ? 0 : 1;
+}
+
+/** What `check-access --env production` was told about the app: `{ scope, protectedPaths, publicDestinations, isPublic }`. */
+function productionAccessArgs(values) {
+  const scope = onePath(values, `check-access --env ${PRODUCTION}`);
+  if (!scope || !/^\/[A-Za-z0-9._~/-]+$/.test(scope) || scope.endsWith("/")) throw new UsageError("check-access --env production needs --path /<path>, the app's own path");
+  const destinations = (list, flag) => {
+    for (const d of list) if (!/^\/[A-Za-z0-9._~/*-]*$/.test(d)) throw new UsageError(`${flag} ${d} must be a path starting with /`);
+    return list;
+  };
+  const publicDestinations = destinations(values["public-path"] ?? [], "--public-path");
+  if (values.public && (publicDestinations.length > 0 || (values["protected-path"] ?? []).length > 0)) {
+    throw new UsageError("--public is an app for everyone: it takes no --public-path and no --protected-path");
+  }
+  const given = destinations(values["protected-path"] ?? [], "--protected-path");
+  const protectedPaths = given.length > 0 || values.public ? given : [scope, `${scope}/portfolio-app-verify`];
+  return { scope, protectedPaths, publicDestinations, isPublic: values.public };
+}
+
+/** What migrate and seed hand to wrangler: the deploy token in the child's environment. */
+function dataContext(values, deps) {
+  const cf = deployCf(values, deps);
+  return { run: deps.run, env: { CLOUDFLARE_API_TOKEN: cf.token, CLOUDFLARE_ACCOUNT_ID: cf.accountId }, log: deps.log, cf };
+}
+
+async function migrateCommand(values, deps) {
+  if (values.env === undefined) throw new UsageError(`migrate needs --env ${PREPROD} or --env ${PRODUCTION}`);
+  const environment = environmentArg(values);
+  const { cloneDir, configs } = workerConfigs(values, deps.run);
+  const ctx = dataContext(values, deps);
+  let applied = 0;
+  const done = new Set();
+  for (const loaded of configs) applied += await migrateConfig(ctx, loaded, { environment, cloneDir, done });
+  deps.log(`${environment}: ${applied} migration(s) applied`);
+  return 0;
+}
+
+async function seedCommand(values, deps) {
+  environmentArg(values, { only: PREPROD });
+  const { cloneDir, configs } = workerConfigs(values, deps.run);
+  const ctx = dataContext(values, deps);
+  const done = new Set();
+  for (const loaded of configs) await seedConfig(ctx, loaded, { cloneDir, done });
+  if (done.size === 0) deps.log("no D1 database is bound in this repo's Worker configs — nothing to seed");
+  return 0;
+}
+
+async function verifyDeployCommand(values, deps) {
+  if (values.env === undefined) throw new UsageError(`verify-deploy needs --env ${PREPROD} or --env ${PRODUCTION}`);
+  const environment = environmentArg(values);
+  const sha = shaArg(values.sha, "--sha");
+  const { configs } = workerConfigs(values, deps.run);
+  const { ok, results } = await verifyDeploy(deployCf(values, deps), workersOf(configs, environment).map((w) => w.worker), sha);
+  for (const r of results) deps.log(`${r.ok ? "✓" : "✗"} ${r.reason}`);
+  deps.log(ok ? `${environment} is running ${sha}` : `${environment} is NOT running ${sha} — refusing`);
+  return ok ? 0 : 1;
+}
+
+async function statusCommand(values, deps) {
+  const environment = environmentArg(values);
+  const { configs } = workerConfigs(values, deps.run);
+  const cf = deployCf(values, deps);
+  const runnings = [];
+  for (const { worker } of workersOf(configs, environment)) runnings.push(await runningVersion(cf, worker));
+  deps.log(`${environment}:`);
+  for (const line of formatStatus(runnings)) deps.log(`  ${line}`);
+  return 0;
+}
+
+async function releaseGateCommand(values, deps) {
+  const repo = repoArg(values.repo, "release-gate");
+  const sha = shaArg(values.sha, "--sha");
+  const { configs } = workerConfigs(values, deps.run);
+  const { ok, checks } = await releaseGate({ cf: deployCf(values, deps), run: deps.run },
+    { repo, sha, workers: workersOf(configs, PREPROD).map((w) => w.worker) });
+  for (const c of checks) deps.log(`${c.ok ? "✓" : "✗"} ${c.reason}`);
+  deps.log(ok ? `${sha} may be released to ${PRODUCTION}` : `${sha} may NOT be released — refusing`);
+  return ok ? 0 : 1;
+}
+
+async function rollbackCommand(values, deps) {
+  if (values.env === undefined) throw new UsageError(`rollback needs --env ${PREPROD} or --env ${PRODUCTION}`);
+  const environment = environmentArg(values);
+  const sha = shaArg(values.to, "--to");
+  const { configs } = workerConfigs(values, deps.run);
+  const cf = deployCf(values, deps);
+  const actions = await planRollback(cf, workersOf(configs, environment).map((w) => w.worker), sha);
+  const conflict = actions.some((a) => a.state === "conflict");
+  const mark = { ok: "✓", create: "+", conflict: "✗" };
+  deps.log(`portfolio-app rollback --env ${environment} --to ${sha} — ${values.apply && !conflict ? "applying" : "plan only; nothing changes without --apply"}`);
+  for (const a of actions) deps.log(`  ${mark[a.state]} ${a.summary}`);
+  if (conflict) return 2;
+  if (!values.apply) return 0;
+  await applyRollback({ cf, log: deps.log }, actions, sha);
+  deps.log("done");
+  return 0;
+}
+
+async function bootstrapSiteCommand(values, { fetch, run, log }) {
+  environmentArg(values, { only: PREPROD });
+  const config = loadConfig(values.config ?? defaultConfigPath(), run);
+  const cf = { fetch, accountId: config.accountId, token: keychainRead(run, SETUP_TOKEN_ACCOUNT) };
+  const actions = await planSite({ cf, run, fetch }, { config });
+  const hasConflict = actions.some((a) => a.state === "conflict");
+  log(formatSitePlan(actions, { config, apply: values.apply && !hasConflict }));
+  if (hasConflict) return 2;
+  if (!values.apply) return 0;
+  log("applying:");
+  await applySite({ cf, run, log }, actions);
+  log("done");
+  return 0;
+}
+
+async function bootstrapPreprodCommand(values, deps) {
+  const { fetch, run, log } = deps;
+  const repo = repoArg(values.repo, "bootstrap");
+  for (const flag of ["public", "public-path", "d1", "path"]) {
+    const given = Array.isArray(values[flag]) ? values[flag].length > 0 : Boolean(values[flag]);
+    if (given) throw new UsageError(`--${flag} does not go with --env ${PREPROD}: pre-prod has one sign-in app for the whole host, and every name is derived`);
+  }
+  const cloneDir = resolve(values.clone ?? ".");
+  const config = loadConfig(values.config ?? defaultConfigPath(), run);
+  const cf = { fetch, accountId: config.accountId, token: keychainRead(run, SETUP_TOKEN_ACCOUNT) };
+  let deployToken = null;
+  const lazyDeployCf = () => (deployToken ??= deployCf(values, deps));
+  const opts = { repo, cloneDir, wranglers: values.wrangler ?? [], accessVars: values["access-vars"], config };
+  const actions = await planPreprodBootstrap({ cf, deployCf: lazyDeployCf, run }, opts);
+  const hasConflict = actions.some((a) => a.state === "conflict");
+  log(formatPreprodPlan(actions, { repo, apply: values.apply && !hasConflict }));
+  if (hasConflict) return 2;
+  if (!values.apply) return 0;
+  log("applying:");
+  await applyPreprodBootstrap({ cf, deployCf: lazyDeployCf, run, randomBytes: deps.randomBytes ?? randomBytes, log }, actions, opts);
+  log("done");
+  return 0;
+}
+
+function repoArg(repo, command) {
+  if (!repo || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) throw new UsageError(`${command} needs --repo <owner/name>`);
+  return repo;
+}
+
+function shaArg(raw, flag) {
+  try {
+    return fullSha(raw);
+  } catch (err) {
+    throw new UsageError(`${flag}: ${err.message}`);
+  }
 }
 
 async function verifyCommand(values, { fetch, run, log }) {
@@ -152,24 +485,61 @@ async function bootstrapCommand(values, { fetch, run, log }) {
   return 0;
 }
 
+/** Every option of every command, as `parseArgs` takes them. An action's inputs are named after them. */
+export const OPTIONS = {
+  repo: { type: "string" },
+  path: { type: "string", multiple: true },
+  d1: { type: "string" },
+  public: { type: "boolean", default: false },
+  "public-path": { type: "string", multiple: true },
+  clone: { type: "string" },
+  wrangler: { type: "string", multiple: true },
+  "access-vars": { type: "boolean", default: false },
+  config: { type: "string" },
+  domain: { type: "string" },
+  team: { type: "string" },
+  apply: { type: "boolean", default: false },
+  env: { type: "string" },
+  "allow-cron": { type: "string", multiple: true },
+  "allowed-destination": { type: "string", multiple: true },
+  "protected-path": { type: "string", multiple: true },
+  sha: { type: "string" },
+  to: { type: "string" },
+};
+
+/**
+ * `--path` and `--wrangler` are repeatable for the pre-prod commands. bootstrap and verify
+ * on the live site take one of each and, as before, the last one given wins.
+ */
+const single = (values) => ({ ...values, path: values.path?.at(-1), wrangler: values.wrangler?.at(-1) });
+
+const COMMANDS = {
+  "bootstrap-site": bootstrapSiteCommand,
+  "check-env": checkEnvCommand,
+  "check-access": checkAccessCommand,
+  migrate: migrateCommand,
+  seed: seedCommand,
+  "verify-deploy": verifyDeployCommand,
+  status: statusCommand,
+  "release-gate": releaseGateCommand,
+  rollback: rollbackCommand,
+};
+
+/**
+ * The commands a deploy job runs, each published as an action under `actions/`. bootstrap and
+ * bootstrap-site are not among them: they need the setup token, which CI never holds. Nor is
+ * verify: it requests pages signed out, and Cloudflare has answered GitHub's runners with a
+ * bare 403 there, so from CI the question goes to the API instead (check-access).
+ */
+export const ACTION_COMMANDS = ["check-env", "check-access", "migrate", "seed", "verify-deploy", "status", "release-gate", "rollback"];
+
 export async function main(argv, deps) {
   const [command, ...rest] = argv;
   try {
     const { values } = parseArgs({
-      args: rest,
+      args: command === "action" ? rest.slice(1) : rest,
       options: {
-        repo: { type: "string" },
-        path: { type: "string" },
-        d1: { type: "string" },
-        public: { type: "boolean", default: false },
-        "public-path": { type: "string", multiple: true },
-        clone: { type: "string" },
-        wrangler: { type: "string" },
-        "access-vars": { type: "boolean", default: false },
-        config: { type: "string" },
-        domain: { type: "string" },
-        team: { type: "string" },
-        apply: { type: "boolean", default: false },
+        ...OPTIONS,
         help: { type: "boolean", short: "h", default: false },
       },
     });
@@ -177,8 +547,23 @@ export async function main(argv, deps) {
       deps.log(USAGE);
       return command ? 0 : 2;
     }
-    if (command === "verify") return await verifyCommand(values, deps);
-    if (command === "bootstrap") return await bootstrapCommand(values, deps);
+    if (command === "action") {
+      // A GitHub action's inputs arrive as INPUT_* variables; they become this command's flags.
+      const [wrapped] = rest;
+      if (!ACTION_COMMANDS.includes(wrapped)) throw new UsageError(`action needs one of: ${ACTION_COMMANDS.join(", ")}`);
+      let flags;
+      try {
+        flags = argvFromInputs(deps.env ?? {}, OPTIONS);
+      } catch (err) {
+        throw new UsageError(err.message);
+      }
+      return await main([wrapped, ...flags], deps);
+    }
+    // bootstrap and verify without --env are the live site's commands, as they always were.
+    const environment = values.env === undefined ? null : environmentArg(values);
+    if (command === "verify") return environment === PREPROD ? await verifyHostCommand(values, deps) : await verifyCommand(single(values), deps);
+    if (command === "bootstrap") return environment === PREPROD ? await bootstrapPreprodCommand(values, deps) : await bootstrapCommand(single(values), deps);
+    if (command in COMMANDS) return await COMMANDS[command](values, deps);
     throw new UsageError(`unknown command "${command}"`);
   } catch (err) {
     deps.error(`portfolio-app: ${err.message}`);
@@ -198,6 +583,7 @@ if (invoked && existsSync(invoked) && realpathSync(invoked) === realpathSync(fil
     run: runProcess,
     log: (line) => console.log(line),
     error: (line) => console.error(line),
+    env: process.env,
   });
   process.exitCode = code;
 }

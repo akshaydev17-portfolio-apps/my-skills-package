@@ -1,0 +1,44 @@
+# `portfolio-app release-gate`, run from this repository's own copy of the tool: no npm install.
+# Inputs reach the tool as environment variables, never as text in the shell line.
+# The job needs Node 20 or newer on its PATH.
+name: portfolio-app release-gate
+description: "Pass only when the commit is on the default branch, GitHub's newest preprod deployment of it succeeded, and every pre-prod Worker is running it now."
+inputs:
+  sha:
+    description: "The full commit sha to release."
+    required: true
+  repo:
+    description: "owner/name of the app's repo."
+    required: false
+    default: "${{ github.repository }}"
+  clone:
+    description: "The checkout of the app's repo."
+    required: false
+    default: "."
+  wrangler:
+    description: "Worker config paths inside the checkout, one per line. Default: every tracked wrangler.jsonc."
+    required: false
+  cloudflare-api-token:
+    description: "The narrow deploy token (the environment's CLOUDFLARE_API_TOKEN secret). Never the setup token."
+    required: true
+  cloudflare-account-id:
+    description: "The Cloudflare account id (the environment's CLOUDFLARE_ACCOUNT_ID secret)."
+    required: true
+  github-token:
+    description: "A token that may read the repo's deployments (the job needs `deployments: read`)."
+    required: false
+    default: "${{ github.token }}"
+runs:
+  using: composite
+  steps:
+    - name: portfolio-app release-gate
+      shell: bash
+      env:
+        INPUT_SHA: ${{ inputs.sha }}
+        INPUT_REPO: ${{ inputs.repo }}
+        INPUT_CLONE: ${{ inputs.clone }}
+        INPUT_WRANGLER: ${{ inputs.wrangler }}
+        CLOUDFLARE_API_TOKEN: ${{ inputs.cloudflare-api-token }}
+        CLOUDFLARE_ACCOUNT_ID: ${{ inputs.cloudflare-account-id }}
+        GH_TOKEN: ${{ inputs.github-token }}
+      run: node "$GITHUB_ACTION_PATH/../../packages/portfolio-app/skills/portfolio-app/scripts/portfolio-app.mjs" action release-gate

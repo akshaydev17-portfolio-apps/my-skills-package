@@ -1,0 +1,197 @@
+// bootstrap --env preprod: an app's pre-prod twins. Plan and apply run against the stub
+// account and stub gh, so these show which calls the tool would make and with which
+// names. None of the write calls has been made on the real account or a real repo.
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { parseJsonc } from "../skills/portfolio-app/scripts/lib/wrangler-config.mjs";
+import { main } from "../skills/portfolio-app/scripts/portfolio-app.mjs";
+import { ACCOUNT, DEPLOY_TOKEN, SETUP_TOKEN, config } from "./helpers.mjs";
+import { cloneWith, fixtureText, isWrite, preprodFetch, preprodRun, preprodWorld, worker, workerVersion } from "./preprod-helpers.mjs";
+
+const REPO = "owner/election-atlas";
+const ATLAS = fixtureText("election-atlas.wrangler.jsonc");
+const LIVE_ID = "11111111-1111-1111-1111-111111111111";
+
+function atlasWorld(opts) {
+  const world = preprodWorld(opts);
+  world.local.remote = "https://github.com/owner/election-atlas.git";
+  world.local.tracked = ["backend/wrangler.jsonc"];
+  world.site.d1.push({ uuid: LIVE_ID, name: "election-atlas" });
+  world.site.r2.push({ name: "election-atlas-docs" });
+  return world;
+}
+
+function writeConfig() {
+  const path = join(mkdtempSync(join(tmpdir(), "portfolio-app-config-")), "config.json");
+  writeFileSync(path, JSON.stringify(config));
+  return path;
+}
+
+async function cli(world, argv) {
+  const http = preprodFetch(world.site);
+  const proc = preprodRun(world.local);
+  const out = [];
+  const code = await main(argv, { fetch: http.fetch, run: proc.run, log: (l) => out.push(l), error: (l) => out.push(l), env: {}, randomBytes: (n) => Buffer.alloc(n, 7) });
+  return { code, out: out.join("\n"), http, proc };
+}
+const bootstrap = (world, cloneDir, ...flags) => cli(world, ["bootstrap", "--env", "preprod", "--repo", REPO, "--clone", cloneDir, "--config", writeConfig(), ...flags]);
+/** Every quoted name in the plan's "create" and "exists" lines. */
+const quotedNames = (text) => [...text.matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+
+test("the plan for election-atlas names only -preprod resources and writes nothing", async () => {
+  const world = atlasWorld();
+  const cloneDir = cloneWith({ "backend/wrangler.jsonc": ATLAS });
+  const r = await bootstrap(world, cloneDir);
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /plan only; nothing changes without --apply/);
+  assert.match(r.out, /\+ create D1 database "election-atlas-preprod"/);
+  assert.match(r.out, /\+ create R2 bucket "election-atlas-docs-preprod"/);
+  assert.match(r.out, /\+ create environment preprod/);
+
+  // Every resource the plan names is a pre-prod one; the only other quoted names are the
+  // whole-host sign-in app and the service token.
+  const names = quotedNames(r.out).filter((n) => !["preprod (all apps)", "preprod-checks"].includes(n));
+  assert.ok(names.length >= 3);
+  for (const name of names) assert.ok(name.endsWith("-preprod"), `"${name}" is not a pre-prod name`);
+  assert.doesNotMatch(r.out, /production/);
+  assert.ok(!r.out.includes(LIVE_ID), "the live database id is not part of a pre-prod plan");
+
+  assert.deepEqual(r.http.calls.filter(isWrite.http), []);
+  assert.deepEqual(r.proc.calls.filter(isWrite.process), []);
+  assert.equal(readFileSync(join(cloneDir, "backend/wrangler.jsonc"), "utf8"), ATLAS, "the clone is untouched");
+  assert.deepEqual(world.site.d1.map((d) => d.name), ["election-atlas"]);
+  assert.deepEqual(world.local.github.environments, {});
+  assert.ok(!r.proc.calls.some((c) => c.cmd === "security" && c.args.includes("-w") && c.args.includes("cloudflare-deploy-token")), "an app with no listed secrets never has the deploy token read in plan mode");
+});
+
+test("apply creates the twins and the preprod environment, and touches nothing named production", async () => {
+  const world = atlasWorld();
+  const cloneDir = cloneWith({ "backend/wrangler.jsonc": ATLAS });
+  const r = await bootstrap(world, cloneDir, "--apply");
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(world.site.d1.map((d) => d.name), ["election-atlas", "election-atlas-preprod"]);
+  assert.deepEqual(world.site.r2.map((b) => b.name), ["election-atlas-docs", "election-atlas-docs-preprod"]);
+  assert.deepEqual(Object.keys(world.local.github.environments), ["preprod"]);
+  assert.deepEqual(world.local.github.environments.preprod.secrets, ["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID"]);
+  assert.equal(world.local.github.environments.preprod.values.CLOUDFLARE_API_TOKEN, DEPLOY_TOKEN, "GitHub is given the narrow deploy token");
+  for (const call of r.proc.calls) assert.ok(!call.args.includes("production"), `no gh call names production: ${call.args.join(" ")}`);
+  assert.deepEqual(r.http.calls.filter((c) => c.method === "POST").map((c) => c.body.name), ["election-atlas-preprod", "election-atlas-docs-preprod"]);
+  assert.ok(!r.http.calls.some((c) => /\/access\//.test(c.url) && c.method !== "GET"), "no Access app or policy is created or changed");
+
+  // The config has no env.preprod yet, so the id is printed for the pull request that adds it.
+  const twinId = world.site.d1[1].uuid;
+  assert.match(r.out, new RegExp(`database_id of "election-atlas-preprod" for env\\.preprod: ${twinId}`));
+  assert.equal(readFileSync(join(cloneDir, "backend/wrangler.jsonc"), "utf8"), ATLAS);
+  for (const secret of [SETUP_TOKEN, DEPLOY_TOKEN, ACCOUNT]) assert.ok(!r.out.includes(secret));
+
+  const again = await bootstrap(world, cloneDir);
+  assert.equal(again.code, 0);
+  assert.match(again.out, /nothing to create — already bootstrapped/);
+});
+
+test("the twin's id is written over the placeholder in env.preprod, and the live id is left alone", async () => {
+  const world = preprodWorld();
+  world.local.tracked = ["wrangler.jsonc"];
+  const text = fixtureText("t2.wrangler.jsonc").replace("22222222-2222-2222-2222-222222222222", "REPLACE_AFTER_d1_create");
+  const cloneDir = cloneWith({ "wrangler.jsonc": text });
+  const r = await cli(world, ["bootstrap", "--env", "preprod", "--repo", "owner/demo", "--clone", cloneDir, "--config", writeConfig(), "--apply"]);
+  assert.equal(r.code, 0, r.out);
+  const written = parseJsonc(readFileSync(join(cloneDir, "wrangler.jsonc"), "utf8"));
+  assert.equal(written.env.preprod.d1_databases[0].database_id, world.site.d1.find((d) => d.name === "demo-preprod").uuid);
+  assert.equal(written.d1_databases[0].database_id, LIVE_ID);
+});
+
+test("an env.preprod that carries some other database's id is a conflict, not something to overwrite", async () => {
+  const world = preprodWorld();
+  world.local.tracked = ["wrangler.jsonc"];
+  world.site.d1.push({ uuid: "33333333-3333-3333-3333-333333333333", name: "demo-preprod" });
+  const r = await cli(world, ["bootstrap", "--env", "preprod", "--repo", "owner/demo", "--clone", cloneWith({ "wrangler.jsonc": fixtureText("t2.wrangler.jsonc") }), "--config", writeConfig(), "--apply"]);
+  assert.equal(r.code, 2);
+  assert.match(r.out, /env\.preprod carries a database_id for "demo-preprod" that is not the id of the database by that name/);
+  assert.deepEqual(r.http.calls.filter(isWrite.http), []);
+});
+
+test("without the whole-host sign-in app nothing is applied, and the plan says which command makes it", async () => {
+  const world = atlasWorld({ siteReady: false });
+  const r = await bootstrap(world, cloneWith({ "backend/wrangler.jsonc": ATLAS }), "--apply");
+  assert.equal(r.code, 2);
+  assert.match(r.out, /✗ no Access app guards the whole of preprod\.example\.com.*bootstrap-site --env preprod/);
+  assert.deepEqual(r.http.calls.filter(isWrite.http), []);
+  assert.deepEqual(r.proc.calls.filter(isWrite.process), []);
+});
+
+test("--access-vars writes the whole-host app's AUD into the preprod environment only", async () => {
+  const world = atlasWorld();
+  const r = await bootstrap(world, cloneWith({ "backend/wrangler.jsonc": ATLAS }), "--access-vars", "--apply");
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(world.local.github.environments.preprod.variables, { ACCESS_AUD: world.site.apps[0].aud, ACCESS_TEAM_DOMAIN: "test-team.cloudflareaccess.com" });
+  assert.deepEqual(Object.keys(world.local.github.environments), ["preprod"]);
+});
+
+test("the service token reaches the preprod environment when the keychain holds it, and is reported missing when not", async () => {
+  const without = await bootstrap(atlasWorld(), cloneWith({ "backend/wrangler.jsonc": ATLAS }));
+  assert.match(without.out, /the keychain holds no service token "preprod-checks".*hosted checks of pre-prod are skipped/);
+  const world = atlasWorld();
+  Object.assign(world.local.keychain, { "preprod-checks-client-id": "client-id.access", "preprod-checks-client-secret": "client-secret-value-not-for-output" });
+  const r = await bootstrap(world, cloneWith({ "backend/wrangler.jsonc": ATLAS }), "--apply");
+  assert.equal(r.code, 0, r.out);
+  assert.equal(world.local.github.environments.preprod.values.CF_ACCESS_CLIENT_SECRET, "client-secret-value-not-for-output");
+  assert.ok(!r.out.includes("client-secret-value-not-for-output"));
+  const sets = r.proc.calls.filter((c) => c.cmd === "gh" && c.args[1] === "set");
+  assert.ok(sets.every((c) => !c.args.includes("client-secret-value-not-for-output")), "a secret travels on stdin, never as an argument");
+});
+
+test("Worker secrets: generated ones are set with the deploy token once the Worker exists; the owner's are only reported", async () => {
+  const secrets = JSON.stringify({ "backend/wrangler.jsonc": { KEY_ENCRYPTION_KEY: "generate", ADMIN_EMAILS: "allowed-emails", THIRD_PARTY_KEY: "owner" } });
+  const files = { "backend/wrangler.jsonc": ATLAS, "preprod/secrets.json": secrets };
+
+  const before = atlasWorld();
+  const early = await bootstrap(before, cloneWith(files));
+  assert.equal(early.code, 0, early.out);
+  assert.match(early.out, /Worker "election-atlas-preprod" is not deployed yet.*re-run after its first deploy to set KEY_ENCRYPTION_KEY/);
+  assert.match(early.out, /! Worker "election-atlas-preprod" needs secret THIRD_PARTY_KEY, a value only the owner has/);
+
+  const world = atlasWorld();
+  world.site.workers["election-atlas-preprod"] = worker([workerVersion("v1")], { secrets: [] });
+  const r = await bootstrap(world, cloneWith(files), "--apply");
+  assert.equal(r.code, 0, r.out);
+  const puts = r.http.calls.filter((c) => c.method === "PUT");
+  assert.deepEqual(puts.map((c) => [c.token, c.body.name, c.body.type]), [["deploy", "KEY_ENCRYPTION_KEY", "secret_text"], ["deploy", "ADMIN_EMAILS", "secret_text"]]);
+  assert.ok(puts.every((c) => c.url.includes("/workers/scripts/election-atlas-preprod/secrets")), "only the pre-prod Worker is given a secret");
+  const values = world.site.workers["election-atlas-preprod"].secretValues;
+  assert.equal(values.KEY_ENCRYPTION_KEY, Buffer.alloc(32, 7).toString("base64"), "32 random bytes, base64");
+  assert.equal(values.ADMIN_EMAILS, config.allowedEmails.join(","));
+  assert.ok(!r.out.includes(values.KEY_ENCRYPTION_KEY) && !r.out.includes(values.ADMIN_EMAILS), "no value is printed");
+
+  const again = await bootstrap(world, cloneWith(files));
+  assert.match(again.out, /✓ Worker "election-atlas-preprod" has secret KEY_ENCRYPTION_KEY/);
+  assert.deepEqual(again.http.calls.filter(isWrite.http), [], "a secret that is set is not set again");
+});
+
+test("a secrets list with an unknown mark, or for a config that is not the app's, is a conflict", async () => {
+  const bad = await bootstrap(atlasWorld(), cloneWith({ "backend/wrangler.jsonc": ATLAS, "preprod/secrets.json": JSON.stringify({ "backend/wrangler.jsonc": { X: "copy-from-prod" } }) }));
+  assert.equal(bad.code, 2);
+  assert.match(bad.out, /marks X as "copy-from-prod"/);
+  const stray = await bootstrap(atlasWorld(), cloneWith({ "backend/wrangler.jsonc": ATLAS, "preprod/secrets.json": JSON.stringify({ "frontend/wrangler.jsonc": { X: "generate" } }) }));
+  assert.equal(stray.code, 2);
+  assert.match(stray.out, /lists secrets for frontend\/wrangler\.jsonc, which is not one of this run's Worker configs/);
+});
+
+test("flags that choose a name or a sign-in shape do not go with --env preprod, and a clone of another repo is refused", async () => {
+  const cloneDir = cloneWith({ "backend/wrangler.jsonc": ATLAS });
+  for (const flags of [["--public"], ["--path", "/elections"], ["--d1", "other"], ["--public-path", "/elections"]]) {
+    const r = await bootstrap(atlasWorld(), cloneDir, ...flags);
+    assert.equal(r.code, 2, flags.join(" "));
+    assert.match(r.out, /does not go with --env preprod/);
+  }
+  const world = atlasWorld();
+  world.local.remote = "https://github.com/owner/something-else.git";
+  const r = await bootstrap(world, cloneDir);
+  assert.equal(r.code, 2);
+  assert.match(r.out, /is a clone of owner\/something-else, not owner\/election-atlas/);
+  assert.equal((await cli(atlasWorld(), ["bootstrap", "--env", "staging", "--repo", REPO])).code, 2);
+});

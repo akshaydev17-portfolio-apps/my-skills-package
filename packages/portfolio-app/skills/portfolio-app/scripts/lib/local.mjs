@@ -2,8 +2,11 @@
 // file, the macOS keychain, git and gh. Each takes `run(cmd, args, { input })` →
 // `{ code, stdout, stderr }`, so tests stub the process layer instead of the tools.
 //
-// Secret values only ever travel through `input` (stdin) or a return value — never an
-// argv, which any local process can read, and never a log line.
+// Secret values only ever travel through `input` (stdin), a child's environment or a return
+// value — never an argv, which any local process can read, and never a log line.
+//
+// The gh functions take the GitHub environment as their last argument and default to
+// "production", which is what they named before pre-prod existed.
 
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -85,45 +88,83 @@ export function cloneRepo(run, cloneDir) {
 
 const notFound = (stderr) => /HTTP 404|Not Found/i.test(stderr);
 
-export function ghEnvironmentExists(run, repo) {
-  const { code, stderr } = run("gh", ["api", `repos/${repo}/environments/${GITHUB_ENVIRONMENT}`]);
+export function ghEnvironmentExists(run, repo, environment = GITHUB_ENVIRONMENT) {
+  const { code, stderr } = run("gh", ["api", `repos/${repo}/environments/${environment}`]);
   if (code === 0) return true;
   if (notFound(stderr)) return false;
-  throw new Error(`gh: could not read environment ${GITHUB_ENVIRONMENT} of ${repo}: ${stderr.trim()}`);
+  throw new Error(`gh: could not read environment ${environment} of ${repo}: ${stderr.trim()}`);
 }
 
-export function ghSecretNames(run, repo) {
+export function ghSecretNames(run, repo, environment = GITHUB_ENVIRONMENT) {
   const { code, stdout, stderr } = run("gh", [
-    "secret", "list", "--repo", repo, "--env", GITHUB_ENVIRONMENT, "--json", "name",
+    "secret", "list", "--repo", repo, "--env", environment, "--json", "name",
   ]);
-  if (code !== 0) throw new Error(`gh: could not list ${GITHUB_ENVIRONMENT} secrets of ${repo}: ${stderr.trim()}`);
+  if (code !== 0) throw new Error(`gh: could not list ${environment} secrets of ${repo}: ${stderr.trim()}`);
   return JSON.parse(stdout || "[]").map((s) => s.name);
 }
 
 /** The environment's variables as `{ name: value }`. Variables are not secret, so `gh` lists their values. */
-export function ghVariables(run, repo) {
+export function ghVariables(run, repo, environment = GITHUB_ENVIRONMENT) {
   const { code, stdout, stderr } = run("gh", [
-    "variable", "list", "--repo", repo, "--env", GITHUB_ENVIRONMENT, "--json", "name,value",
+    "variable", "list", "--repo", repo, "--env", environment, "--json", "name,value",
   ]);
-  if (code !== 0) throw new Error(`gh: could not list ${GITHUB_ENVIRONMENT} variables of ${repo}: ${stderr.trim()}`);
+  if (code !== 0) throw new Error(`gh: could not list ${environment} variables of ${repo}: ${stderr.trim()}`);
   return Object.fromEntries(JSON.parse(stdout || "[]").map((v) => [v.name, v.value]));
 }
 
 /** Creates or updates the variable; the value goes over stdin like a secret's, though it is not one. */
-export function ghSetVariable(run, repo, name, value) {
-  const { code, stderr } = run("gh", ["variable", "set", name, "--repo", repo, "--env", GITHUB_ENVIRONMENT], { input: value });
-  if (code !== 0) throw new Error(`gh: could not set variable ${name} on ${repo}/${GITHUB_ENVIRONMENT}: ${stderr.trim()}`);
+export function ghSetVariable(run, repo, name, value, environment = GITHUB_ENVIRONMENT) {
+  const { code, stderr } = run("gh", ["variable", "set", name, "--repo", repo, "--env", environment], { input: value });
+  if (code !== 0) throw new Error(`gh: could not set variable ${name} on ${repo}/${environment}: ${stderr.trim()}`);
 }
 
-export function ghCreateEnvironment(run, repo) {
-  const { code, stderr } = run("gh", ["api", "-X", "PUT", `repos/${repo}/environments/${GITHUB_ENVIRONMENT}`]);
-  if (code !== 0) throw new Error(`gh: could not create environment ${GITHUB_ENVIRONMENT} on ${repo}: ${stderr.trim()}`);
+export function ghCreateEnvironment(run, repo, environment = GITHUB_ENVIRONMENT) {
+  const { code, stderr } = run("gh", ["api", "-X", "PUT", `repos/${repo}/environments/${environment}`]);
+  if (code !== 0) throw new Error(`gh: could not create environment ${environment} on ${repo}: ${stderr.trim()}`);
 }
 
 /** The value goes over stdin: `gh secret set` reads it from there when `--body` is absent. */
-export function ghSetSecret(run, repo, name, value) {
-  const { code, stderr } = run("gh", ["secret", "set", name, "--repo", repo, "--env", GITHUB_ENVIRONMENT], {
+export function ghSetSecret(run, repo, name, value, environment = GITHUB_ENVIRONMENT) {
+  const { code, stderr } = run("gh", ["secret", "set", name, "--repo", repo, "--env", environment], {
     input: value,
   });
-  if (code !== 0) throw new Error(`gh: could not set secret ${name} on ${repo}/${GITHUB_ENVIRONMENT}: ${stderr.trim()}`);
+  if (code !== 0) throw new Error(`gh: could not set secret ${name} on ${repo}/${environment}: ${stderr.trim()}`);
+}
+
+/**
+ * A value `security -i` can take as one word: letters, digits and the punctuation Cloudflare
+ * uses in ids and secrets. Anything else (a space, a quote, a backslash) is refused, not escaped.
+ */
+const KEYCHAIN_WORD = /^[A-Za-z0-9._~+/=:@,-]+$/;
+
+/**
+ * Creates or replaces a keychain entry. `security add-generic-password` takes the value as
+ * an argument, which other processes can read; `security -i` reads whole commands from
+ * stdin instead, so the value never appears in an argv.
+ */
+export function keychainWrite(run, account, value) {
+  if (!KEYCHAIN_WORD.test(account) || !KEYCHAIN_WORD.test(value)) {
+    throw new Error(`refusing to write keychain entry "${account}": its value holds a character the keychain command cannot take safely`);
+  }
+  const { code, stderr } = run("security", ["-i"], { input: `add-generic-password -U -s ${KEYCHAIN_SERVICE} -a ${account} -w ${value}\n` });
+  if (code !== 0) throw new Error(`could not write keychain entry service="${KEYCHAIN_SERVICE}" account="${account}": ${stderr.trim() || `exit ${code}`}`);
+}
+
+/** `gh api <path>` parsed, for the read calls that have no `gh` subcommand. */
+export function ghApi(run, path) {
+  const { code, stdout, stderr } = run("gh", ["api", path]);
+  if (code !== 0) throw Object.assign(new Error(`gh: could not read ${path}: ${stderr.trim()}`), { notFound: notFound(stderr) });
+  return JSON.parse(stdout || "null");
+}
+
+/**
+ * The Cloudflare credentials a command that only reads, deploys or migrates works with: the
+ * narrow deploy token, never the setup token. A deploy job has both in its environment
+ * (`CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`); on the owner's machine they come from
+ * the keychain and the config. `loadConfig` is called only when the environment lacks one.
+ */
+export function deployCredentials({ run, env = {} }, loadConfig) {
+  const token = env.CLOUDFLARE_API_TOKEN || keychainRead(run, DEPLOY_TOKEN_ACCOUNT);
+  const accountId = env.CLOUDFLARE_ACCOUNT_ID || loadConfig().accountId;
+  return { token, accountId };
 }

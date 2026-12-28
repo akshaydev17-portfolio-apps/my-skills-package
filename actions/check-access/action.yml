@@ -1,0 +1,46 @@
+# `portfolio-app check-access`, run from this repository's own copy of the tool: no npm install.
+# Inputs reach the tool as environment variables, never as text in the shell line.
+# The job needs Node 20 or newer on its PATH.
+name: portfolio-app check-access
+description: "Refuse a deploy unless the Cloudflare Access layout is what it should be. Reads the API only."
+inputs:
+  env:
+    description: "preprod or production."
+    required: true
+  domain:
+    description: "The live site's hostname; the pre-prod one is derived from it."
+    required: true
+  path:
+    description: "production only: the app's own path (for example /quiz). One only; use the action once for each."
+    required: false
+  protected-path:
+    description: "production only: paths that must ask for sign-in, one per line. Default: the app's path and a probe under it."
+    required: false
+  public-path:
+    description: "production only: the destinations an app that lets anyone in may hold under the app's path, one per line."
+    required: false
+  public:
+    description: "production only: true for an app meant for everyone, which must have no Access app on its path."
+    required: false
+    default: "false"
+  cloudflare-api-token:
+    description: "The narrow deploy token (the environment's CLOUDFLARE_API_TOKEN secret). Never the setup token."
+    required: true
+  cloudflare-account-id:
+    description: "The Cloudflare account id (the environment's CLOUDFLARE_ACCOUNT_ID secret)."
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: portfolio-app check-access
+      shell: bash
+      env:
+        INPUT_ENV: ${{ inputs.env }}
+        INPUT_DOMAIN: ${{ inputs.domain }}
+        INPUT_PATH: ${{ inputs.path }}
+        INPUT_PROTECTED_PATH: ${{ inputs.protected-path }}
+        INPUT_PUBLIC_PATH: ${{ inputs.public-path }}
+        INPUT_PUBLIC: ${{ inputs.public }}
+        CLOUDFLARE_API_TOKEN: ${{ inputs.cloudflare-api-token }}
+        CLOUDFLARE_ACCOUNT_ID: ${{ inputs.cloudflare-account-id }}
+      run: node "$GITHUB_ACTION_PATH/../../packages/portfolio-app/skills/portfolio-app/scripts/portfolio-app.mjs" action check-access

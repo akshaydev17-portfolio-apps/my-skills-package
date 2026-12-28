@@ -1,6 +1,6 @@
 ---
 name: portfolio-app
-description: Bootstrap a new sub-app of the personal site (akshayprabhakant.com) — its Cloudflare Access app for the path, its D1 database id in backend/wrangler.jsonc, and its GitHub production environment secrets; or, for an app explicitly meant to be public, its D1 database, R2 bucket and Worker route `<prefix>*` with no Access step; or, for an app signed in by default with named public paths, a second Bypass-for-Everyone Access app on exactly those paths — and check that a path is behind Cloudflare Access. Use when asked to set up, bootstrap, onboard or wire a new sub-app or path of the site, put a path behind Access, set up a public sub-app, make some paths of a signed-in sub-app public (a public view, a landing page, static assets), create a sub-app's D1 database or R2 bucket, route a path to a sub-app's Worker, set a sub-app repo's deploy secrets, or add a login check that blocks deploys when a path is public.
+description: Bootstrap a new sub-app of the personal site (akshayprabhakant.com) — its Cloudflare Access app for the path, its D1 database id in backend/wrangler.jsonc, and its GitHub production environment secrets; or, for an app explicitly meant to be public, its D1 database, R2 bucket and Worker route `<prefix>*` with no Access step; or, for an app signed in by default with named public paths, a second Bypass-for-Everyone Access app on exactly those paths — and check that a path is behind Cloudflare Access. Use when asked to set up, bootstrap, onboard or wire a new sub-app or path of the site, put a path behind Access, set up a public sub-app, make some paths of a signed-in sub-app public (a public view, a landing page, static assets), create a sub-app's D1 database or R2 bucket, route a path to a sub-app's Worker, set a sub-app repo's deploy secrets, or add a login check that blocks deploys when a path is public. Also use for the site's pre-prod copy (preprod.akshayprabhakant.com): putting an app on pre-prod, writing or checking its `env.preprod`, its pre-prod D1 or R2 twins, seeding or migrating pre-prod, checking which commit is deployed, gating a release to prod, or rolling one back.
 ---
 
 # Bootstrap a portfolio sub-app
@@ -47,6 +47,100 @@ One-time machine setup (config file and the two keychain entries) is in the pack
 ## The app's Worker route and its pass-through
 
 A Cloudflare Worker route matches the whole URL, query string included, and a pattern cannot contain a query, so the exact route `<domain>/<prefix>` never matches `/<prefix>?<query>`: that request falls through to the zone's origin (GitHub Pages, a 404). The one pattern that matches it is `<domain>/<prefix>*`, which every app's Worker gets — from `--public` here, and in the app's own `frontend/wrangler.jsonc` (`"routes": [{ "pattern": "<domain>/<prefix>*", "zone_name": "<domain>" }]`) for the others. `<prefix>*` also matches siblings such as `/<prefix>foo` and `/<prefix>.html`, so the app's Worker must return `fetch(req)` untouched for every path that is neither `/<prefix>` nor under `/<prefix>/` (the README has the snippet). `bootstrap --public --apply` checks both for a public app. Access does not change with it: an Access app keeps exactly `<domain>/<prefix>` and `<domain>/<prefix>/*`, which already cover `/<prefix>?<query>`; `<prefix>*` there would put `/<prefix>foo` behind sign-in.
+
+## Pre-prod: every change runs on a private copy of the site first
+
+The site has a second copy at `preprod.<domain>` (for this site, `preprod.akshayprabhakant.com`). Every app has a twin there, built from the same commit and the same config as the live one. A merge to `main` deploys to pre-prod; a release then moves one commit that passed there to prod. The base below is the same for every app, so an app has nothing to design, only a short list to fill in. The README's "Pre-prod" section has the detail behind each line here.
+
+### The contract every app follows
+
+**Names are derived, never chosen.** Nobody picks a pre-prod name, and the tool takes no flag for one:
+
+| thing | live | pre-prod |
+|---|---|---|
+| hostname | `<domain>` | `preprod.<domain>` |
+| wrangler environment | top level | `env.preprod` |
+| Worker | `<name>` | `<name>-preprod` (wrangler appends it) |
+| route | `<domain>/<path>` | `preprod.<domain>/<path>`, the same path |
+| D1 database, R2 bucket, service binding | `<x>` | `<x>-preprod` |
+| GitHub environment | `production` | `preprod` |
+
+**One sign-in app guards the whole pre-prod hostname.** Nothing on pre-prod is public, whatever the app is in prod. No app gets an Access app of its own there: a second app on any path of that host would decide who gets in on its paths. Machine checks pass the gate with the service token `preprod-checks`, which never expires and is attached to that one app only.
+
+**Each `wrangler.jsonc` states its whole pre-prod environment.** Wrangler copies `routes`, `triggers`, `workers_dev` and `preview_urls` from the top level into an environment that does not state them, and copies no binding and no var. So an `env.preprod` that says nothing deploys a Worker holding the live routes and the live cron. `check-env` refuses a config unless `env.preprod`:
+
+- exists (C1);
+- states `routes`, all on `preprod.<domain>`, one for each live path and no other (C2); only `site-shell` holds the bare hostname, as a Custom Domain;
+- states `"workers_dev": false` and `"preview_urls": false` (C3);
+- states `triggers`: `{ "crons": [] }`, or live crons the user has named for pre-prod with `--allow-cron` (C4);
+- restates every binding and every var the top level has, under the same binding names, pointing at the twins: `<db>-preprod` with an id of its own (no live id of any config in the repo) and the same `migrations_dir`, `<bucket>-preprod`, `<service>-preprod` (C5);
+- has no var that names the live hostname (C6);
+- limits any `send_email` binding to named destination addresses (C7);
+
+and the top level names no `-preprod` resource (C8). A config key the check has no rule for is refused, not waved through.
+
+**Three workflows per repo, the same shape everywhere.** `ci.yml` (tests and `check-env`; on a push to `main` it calls `deploy.yml` for `preprod`), `deploy.yml` (inputs `environment` and `sha`; one job per Worker group with `environment: <environment>`, jobs chained with `needs:`), `release.yml` (runs the release gate in a job with `environment: production`, then calls `deploy.yml` for `production`). The steps of a deploy job, in this order, for both environments:
+
+1. its own guard: `production` only for a commit on `main` that passed the release gate; `preprod` only from `main`
+2. `check-env`
+3. `check-access` (through the Cloudflare API, before any deploy step)
+4. `migrate`, if the app has D1
+5. the app's own build and `wrangler deploy [--env preprod] --tag <full commit sha> --message <full commit sha>`, API Worker before frontend
+6. `verify-deploy`
+7. the app's smoke check, given a base URL; in `preprod` it sends the service token, and without one it is reported as skipped, never as passed
+
+Steps 2, 3, 4 and 6, the release gate, `seed`, `status` and `rollback` are actions in this repo, so a deploy job runs the tool with no install: `uses: akshaydev17-portfolio-apps/my-skills-package/actions/<command>@v1`. All but `check-env`, which needs no token, take the deploy token as an input (`cloudflare-api-token: ${{ secrets.CLOUDFLARE_API_TOKEN }}`), never from this machine.
+
+**No job but `deploy.yml`'s declares `environment: preprod`.** GitHub records a deployment for every job that names an environment, and the release gate reads the newest `preprod` record of the commit. The gate job under `preprod` would read its own unfinished record and never pass; a `seed`, `status` or `rollback` job there would add a `success` that hides a failed deploy. The gate job uses `environment: production`; run the others from this machine, or in a job with `environment: production`.
+
+**What an app supplies**, and nothing else:
+
+1. an `env.preprod` in each `wrangler.jsonc` that passes `check-env`;
+2. its build and deploy steps in `deploy.yml`, honouring `environment`, with `--tag`;
+3. a smoke check that takes a base URL;
+4. optionally `preprod/after-seed.sql`: statements run on the pre-prod copy after each seed, for rows that must not survive the copy (stored keys, tokens). It runs at prod's schema level, before any pending migration, so it may name only tables and columns prod already has: statements for a new table go in after its migration is released to prod and before the next seed, and statements for a dropped table come out at the same point;
+5. for everything that reaches outside (email, another service, a cron): off in pre-prod, or pinned to the owner;
+6. optionally `preprod/secrets.json`: its pre-prod Worker secrets by config path, each marked `"generate"` (32 random bytes), `"allowed-emails"` (the config's sign-in list) or `"owner"` (only the owner has the value; the tool reports it and never sets it). No secret is ever copied from prod.
+
+### Commands
+
+All take `--env preprod` or `--env production` where both make sense. Only the first two read the setup token; every other one works with the narrow deploy token (from `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` in a job, from the keychain and the config on this machine).
+
+| command | what it does |
+|---|---|
+| `bootstrap-site --env preprod [--apply]` | Once for the site: the whole-host sign-in app, then the service token and its Service Auth policy on that app only. The token's secret goes to the keychain. |
+| `bootstrap --env preprod --repo <owner/name> --clone <dir> [--access-vars] [--apply]` | An app's twins: D1 and R2 found or created, the D1 id written into `env.preprod`, the GitHub `preprod` environment with the deploy credentials and the service token, the secrets of `preprod/secrets.json`. Creates no Access app. |
+| `check-env [--path /<prefix>…] [--allow-cron "<expr>"…]` | The config rules above. Reads files only. `--path` gives the live prefixes of a Worker whose routes are attached outside its config (a `--public` app). |
+| `check-access --env <env>` | The sign-in layout, asked of the API. `preprod`: one app over the whole host, no Bypass, nothing else on the host. `production`: one `--path /<path>` with `--protected-path`, `--public-path` or `--public` describing the app. |
+| `migrate --env <env>` | Pending D1 migrations: restore point, apply, foreign-key check (also when nothing is pending), row counts per table. In `preprod` a pending migration first refreshes the database from prod, so it runs on today's data. |
+| `seed --env preprod` | Replaces each pre-prod database with a copy of prod, then runs `preprod/after-seed.sql`; if that fails, the copy is emptied again. Prints counts only. |
+| `verify-deploy --env <env> --sha <commit>` | Exit 0 only when Cloudflare says every Worker of the app runs that commit. |
+| `status --env <env>` | The commit each Worker runs. |
+| `release-gate --repo <owner/name> --sha <commit>` | Exit 0 only when the commit is on the default branch, GitHub's newest `preprod` deployment of it succeeded, and every pre-prod Worker runs it now. |
+| `rollback --env <env> --to <commit> [--apply]` | Each Worker back to the version deployed from that commit, in the order of `--wrangler`; nothing changes if any Worker has no such version. Data is not rolled back. |
+| `verify --env preprod [--path /<prefix>]` | Exit 0 only when the pre-prod hostname redirects to Access, signed out. Run it from this machine, not from CI. |
+
+`bootstrap` and `verify` without `--env` are the live site's commands and behave exactly as the sections above describe.
+
+### Putting an app on pre-prod
+
+1. **The site's part exists.** `check-access --env preprod` exits 0. If it does not, the whole-host sign-in app is missing: show the user the plan of `bootstrap-site --env preprod` and apply it only with their approval of that plan. *Done when `check-access --env preprod` exits 0.*
+2. **Plan the twins.** `bootstrap --env preprod --repo <owner/name> --clone <dir>`; show the plan verbatim. Every name in it ends in `-preprod`; if one does not, stop and report it. *Done when the plan is shown and has no `✗`.*
+3. **Apply with the user's approval of that plan.** Re-run with `--apply`. It prints each new D1 id. *Done when it ends with `done`.*
+4. **Write `env.preprod`** in each `wrangler.jsonc`, with the ids from step 3, and the app's `preprod/` files if it needs them. *Done when `check-env` exits 0 in the clone.*
+5. **Add the three workflows**, in the step order above. *Done when a pull request holds steps 4 and 5 together and CI runs `check-env` on it.*
+6. **After the first pre-prod deploy:** re-run step 2 with `--apply` if the plan lists secrets waiting for the Worker, and have the user set each `owner` secret with the `wrangler secret put` line the plan prints. If any secret was set, either way, re-run the pre-prod deploy of the same commit: setting a secret makes a new Worker version with no commit tag, and if Cloudflare serves it at once (not verified), `status`, `verify-deploy` and the release gate no longer see the commit. Then `verify --env preprod --path /<prefix>` from this machine and `status --env preprod`. *Done when both pass and every Worker shows the merged commit.*
+
+A release is `release.yml` with a commit; the gate decides. To undo one: `rollback --env production --to <the previous commit>`, plan first.
+
+### Never, on pre-prod
+
+- Never run `bootstrap-site --apply`, `bootstrap --env preprod --apply` or `rollback --apply` without the user's approval of the plan it will carry out.
+- Never create an Access app on a path of the pre-prod hostname, and never add a Bypass policy to the whole-host app.
+- Never make `check-env` pass by pointing `env.preprod` at a live database, bucket, service or hostname, and never pass `--allow-cron` for a cron the user did not name.
+- Never copy a secret from prod, and never put the setup token or the service token's secret into a file, a log or the conversation.
+- Never run `seed` or `migrate` against anything but the derived twin; the tool refuses, and that refusal is not something to work around.
+- Never attach the service token to a live Access app.
 
 ## Never
 

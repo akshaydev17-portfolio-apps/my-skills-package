@@ -1,0 +1,582 @@
+{
+  "note": "Answers the Cloudflare API gave to GET requests made with the narrow deploy token on 2026-12-28, kept for their SHAPE. Every identifying value was replaced before saving: ids, AUD tags, etags and the bookmark by made-up ones (the same real id always by the same made-up id, so cross-references still line up), the hostname by example.com, the team by test-team, every email by owner@example.com, the app and database names by demo names. The `resources` object of the single version was dropped. Lists are cut to a few entries. `accessLayout` is the whole live sign-in layout of that day, reduced to each app's name, destinations and policy decisions. Nothing here was written by hand except what `notRecorded` says.",
+  "notRecorded": "The account had no service token and no Service Auth policy on 2026-12-28, and this task made no write call, so three shapes could not be recorded and come from Cloudflare's API reference instead: a service token as listed ({ id, name, client_id, duration, expires_at }), the answer to creating one (the same plus client_secret), and a Service Auth policy (decision non_identity, include [{ service_token: { token_id } }]). The tests build those by hand and say so.",
+  "accessApp": {
+    "id": "00000000-0000-4000-8000-000000000001",
+    "uid": "00000000-0000-4000-8000-000000000001",
+    "type": "self_hosted",
+    "name": "demo (/demo)",
+    "aud": "0000000000000000000000000000000000000000000000000000000000000001",
+    "created_at": "2026-11-30T11:46:35Z",
+    "updated_at": "2026-11-30T11:46:35Z",
+    "domain": "example.com/demo",
+    "self_hosted_domains": [
+      "example.com/demo",
+      "example.com/demo/*"
+    ],
+    "destinations": [
+      {
+        "type": "public",
+        "uri": "example.com/demo"
+      },
+      {
+        "type": "public",
+        "uri": "example.com/demo/*"
+      }
+    ],
+    "app_launcher_visible": true,
+    "allowed_idps": [],
+    "tags": [],
+    "auto_redirect_to_identity": false,
+    "policies": [
+      {
+        "created_at": "2026-11-01T12:24:15Z",
+        "decision": "allow",
+        "exclude": [],
+        "id": "00000000-0000-4000-8000-000000000002",
+        "include": [
+          {
+            "email": {
+              "email": "owner@example.com"
+            }
+          }
+        ],
+        "name": "portfolio-app sign-in",
+        "require": [],
+        "uid": "00000000-0000-4000-8000-000000000002",
+        "updated_at": "2026-11-01T12:24:15Z",
+        "reusable": true,
+        "precedence": 1
+      }
+    ],
+    "session_duration": "24h",
+    "enable_binding_cookie": false,
+    "http_only_cookie_attribute": true,
+    "options_preflight_bypass": false,
+    "eager_redirect_cookie_setting": true
+  },
+  "accessLayout": [
+    {
+      "id": "00000000-0000-4000-8000-000000000001",
+      "type": "self_hosted",
+      "name": "chief-of-staff (/sandbox/chief-of-staff)",
+      "destinations": [
+        {
+          "type": "public",
+          "uri": "example.com/sandbox/chief-of-staff"
+        },
+        {
+          "type": "public",
+          "uri": "example.com/sandbox/chief-of-staff/*"
+        }
+      ],
+      "policies": [
+        {
+          "id": "00000000-0000-4000-8000-000000000002",
+          "name": "portfolio-app sign-in",
+          "decision": "allow",
+          "reusable": true,
+          "precedence": 1
+        }
+      ]
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000003",
+      "type": "self_hosted",
+      "name": "chief-of-staff (public)",
+      "destinations": [
+        {
+          "type": "public",
+          "uri": "example.com/chief-of-staff/oidc/.well-known/openid-configuration"
+        },
+        {
+          "type": "public",
+          "uri": "example.com/chief-of-staff/oidc/jwks.json"
+        }
+      ],
+      "policies": [
+        {
+          "id": "00000000-0000-4000-8000-000000000004",
+          "name": "portfolio-app public",
+          "decision": "bypass",
+          "reusable": true,
+          "precedence": 1
+        }
+      ]
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000005",
+      "type": "self_hosted",
+      "name": "chief-of-staff (/chief-of-staff)",
+      "destinations": [
+        {
+          "type": "public",
+          "uri": "example.com/chief-of-staff"
+        },
+        {
+          "type": "public",
+          "uri": "example.com/chief-of-staff/*"
+        },
+        {
+          "type": "public",
+          "uri": "example.com/chief-of-staff/oidc/.well-known/openid-configuration/*"
+        },
+        {
+          "type": "public",
+          "uri": "example.com/chief-of-staff/oidc/jwks.json/*"
+        }
+      ],
+      "policies": [
+        {
+          "id": "00000000-0000-4000-8000-000000000002",
+          "name": "portfolio-app sign-in",
+          "decision": "allow",
+          "reusable": true,
+          "precedence": 1
+        }
+      ]
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000006",
+      "type": "self_hosted",
+      "name": "graph-notes (public)",
+      "destinations": [
+        {
+          "type": "public",
+          "uri": "example.com/graph"
+        },
+        {
+          "type": "public",
+          "uri": "example.com/graph/*"
+        },
+        {
+          "type": "public",
+          "uri": "example.com/graph/public"
+        },
+        {
+          "type": "public",
+          "uri": "example.com/graph/public.txt"
+        },
+        {
+          "type": "public",
+          "uri": "example.com/graph/_next/*"
+        },
+        {
+          "type": "public",
+          "uri": "example.com/graph/icons/*"
+        },
+        {
+          "type": "public",
+          "uri": "example.com/graph/manifest.webmanifest"
+        },
+        {
+          "type": "public",
+          "uri": "example.com/graph/api/public/*"
+        }
+      ],
+      "policies": [
+        {
+          "id": "00000000-0000-4000-8000-000000000004",
+          "name": "portfolio-app public",
+          "decision": "bypass",
+          "reusable": true,
+          "precedence": 1
+        }
+      ]
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000007",
+      "type": "self_hosted",
+      "name": "graph-notes (/graph)",
+      "destinations": [
+        {
+          "type": "public",
+          "uri": "example.com/graph/signin"
+        },
+        {
+          "type": "public",
+          "uri": "example.com/graph/api/*"
+        }
+      ],
+      "policies": [
+        {
+          "id": "00000000-0000-4000-8000-000000000002",
+          "name": "portfolio-app sign-in",
+          "decision": "allow",
+          "reusable": true,
+          "precedence": 1
+        }
+      ]
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000008",
+      "type": "self_hosted",
+      "name": "time-track (public)",
+      "destinations": [
+        {
+          "type": "public",
+          "uri": "example.com/time-track"
+        },
+        {
+          "type": "public",
+          "uri": "example.com/time-track/_next/*"
+        }
+      ],
+      "policies": [
+        {
+          "id": "00000000-0000-4000-8000-000000000004",
+          "name": "portfolio-app public",
+          "decision": "bypass",
+          "reusable": true,
+          "precedence": 1
+        }
+      ]
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000009",
+      "type": "self_hosted",
+      "name": "time-track (/time-track)",
+      "destinations": [
+        {
+          "type": "public",
+          "uri": "example.com/time-track/*"
+        }
+      ],
+      "policies": [
+        {
+          "id": "00000000-0000-4000-8000-000000000002",
+          "name": "portfolio-app sign-in",
+          "decision": "allow",
+          "reusable": true,
+          "precedence": 1
+        }
+      ]
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000010",
+      "type": "self_hosted",
+      "name": "Quiz Room (public)",
+      "destinations": [
+        {
+          "type": "public",
+          "uri": "example.com/quiz/view"
+        },
+        {
+          "type": "public",
+          "uri": "example.com/quiz/view.txt"
+        },
+        {
+          "type": "public",
+          "uri": "example.com/quiz/index.txt"
+        },
+        {
+          "type": "public",
+          "uri": "example.com/quiz/_next/*"
+        },
+        {
+          "type": "public",
+          "uri": "example.com/quiz/api/public/*"
+        },
+        {
+          "type": "public",
+          "uri": "example.com/quiz"
+        }
+      ],
+      "policies": [
+        {
+          "id": "00000000-0000-4000-8000-000000000011",
+          "name": "Quiz public pages",
+          "decision": "bypass",
+          "reusable": true,
+          "precedence": 1
+        }
+      ]
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000012",
+      "type": "self_hosted",
+      "name": "example.com",
+      "destinations": [
+        {
+          "type": "public",
+          "uri": "example.com/quiz/*"
+        }
+      ],
+      "policies": [
+        {
+          "id": "00000000-0000-4000-8000-000000000013",
+          "name": "Invited Solvers",
+          "decision": "allow",
+          "reusable": true,
+          "precedence": 1
+        }
+      ]
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000014",
+      "type": "self_hosted",
+      "name": "example.com",
+      "destinations": [
+        {
+          "type": "public",
+          "uri": "example.com/api/desk/*"
+        }
+      ],
+      "policies": [
+        {
+          "id": "00000000-0000-4000-8000-000000000015",
+          "name": "Allowed Emails",
+          "decision": "allow",
+          "reusable": true,
+          "precedence": 1
+        }
+      ]
+    }
+  ],
+  "accessAppsEnvelope": {
+    "result": [],
+    "success": true,
+    "errors": [],
+    "messages": [],
+    "result_info": {
+      "page": 1,
+      "per_page": 1000,
+      "count": 10,
+      "total_count": 10,
+      "total_pages": 1
+    }
+  },
+  "accessPolicy": {
+    "created_at": "2026-11-01T12:24:15Z",
+    "decision": "allow",
+    "exclude": [],
+    "id": "00000000-0000-4000-8000-000000000002",
+    "include": [
+      {
+        "email": {
+          "email": "owner@example.com"
+        }
+      }
+    ],
+    "name": "portfolio-app sign-in",
+    "require": [],
+    "uid": "00000000-0000-4000-8000-000000000002",
+    "updated_at": "2026-11-01T12:24:15Z",
+    "reusable": true,
+    "app_count": 4
+  },
+  "serviceTokensEmpty": {
+    "result": [],
+    "success": true,
+    "errors": [],
+    "messages": [],
+    "result_info": {
+      "page": 1,
+      "per_page": 1000,
+      "count": 0,
+      "total_count": 0,
+      "total_pages": 0
+    }
+  },
+  "deployments": {
+    "result": {
+      "deployments": [
+        {
+          "id": "00000000-0000-4000-8000-000000000016",
+          "source": "wrangler",
+          "strategy": "percentage",
+          "author_email": "owner@example.com",
+          "annotations": {
+            "workers/message": "main c11959f",
+            "workers/triggered_by": "deployment"
+          },
+          "versions": [
+            {
+              "version_id": "00000000-0000-4000-8000-000000000017",
+              "percentage": 100
+            }
+          ],
+          "created_on": "2026-12-21T09:32:39.643357Z"
+        },
+        {
+          "id": "00000000-0000-4000-8000-000000000018",
+          "source": "wrangler",
+          "strategy": "percentage",
+          "author_email": "owner@example.com",
+          "annotations": {
+            "workers/message": "main b9a85fd",
+            "workers/triggered_by": "deployment"
+          },
+          "versions": [
+            {
+              "version_id": "00000000-0000-4000-8000-000000000019",
+              "percentage": 100
+            }
+          ],
+          "created_on": "2026-11-18T06:10:47.479754Z"
+        }
+      ]
+    },
+    "success": true,
+    "errors": [],
+    "messages": [],
+    "result_info": {
+      "page": 1,
+      "per_page": 10,
+      "count": 10,
+      "total_count": 12,
+      "total_pages": 2
+    }
+  },
+  "versions": {
+    "result": {
+      "items": [
+        {
+          "id": "00000000-0000-4000-8000-000000000017",
+          "number": 25,
+          "metadata": {
+            "created_on": "2026-12-21T09:32:39.265531Z",
+            "source": "wrangler",
+            "author_id": "00000000000000000000000000000001",
+            "author_email": "owner@example.com",
+            "has_preview": true
+          },
+          "annotations": {
+            "workers/message": "main c11959f",
+            "workers/triggered_by": "version_upload"
+          }
+        },
+        {
+          "id": "00000000-0000-4000-8000-000000000020",
+          "number": 24,
+          "metadata": {
+            "created_on": "2026-12-21T09:28:45.862633Z",
+            "source": "wrangler",
+            "author_id": "00000000000000000000000000000001",
+            "author_email": "owner@example.com",
+            "has_preview": true
+          },
+          "annotations": {
+            "workers/alias": "pr-14",
+            "workers/message": "PR #14 f365408",
+            "workers/tag": "pr-14",
+            "workers/triggered_by": "version_upload"
+          }
+        },
+        {
+          "id": "00000000-0000-4000-8000-000000000019",
+          "number": 23,
+          "metadata": {
+            "created_on": "2026-11-18T06:10:47.018517Z",
+            "source": "wrangler",
+            "author_id": "00000000000000000000000000000001",
+            "author_email": "owner@example.com",
+            "has_preview": true
+          },
+          "annotations": {
+            "workers/message": "main b9a85fd",
+            "workers/triggered_by": "version_upload"
+          }
+        }
+      ]
+    },
+    "success": true,
+    "errors": null,
+    "messages": null,
+    "result_info": {
+      "page": 1,
+      "per_page": 5,
+      "count": 5,
+      "total_count": 25
+    }
+  },
+  "version": {
+    "result": {
+      "id": "00000000-0000-4000-8000-000000000017",
+      "number": 25,
+      "metadata": {
+        "created_on": "2026-12-21T09:32:39.265531Z",
+        "source": "wrangler",
+        "author_id": "00000000000000000000000000000001",
+        "author_email": "owner@example.com",
+        "has_preview": true
+      },
+      "annotations": {
+        "workers/message": "main c11959f",
+        "workers/triggered_by": "version_upload"
+      }
+    },
+    "success": true,
+    "errors": [],
+    "messages": []
+  },
+  "secrets": {
+    "result": [
+      {
+        "name": "ADMIN_EMAILS",
+        "type": "secret_text"
+      },
+      {
+        "name": "KEY_ENCRYPTION_KEY",
+        "type": "secret_text"
+      }
+    ],
+    "success": true,
+    "errors": [],
+    "messages": []
+  },
+  "missingWorker": {
+    "status": 404,
+    "body": {
+      "result": null,
+      "success": false,
+      "errors": [
+        {
+          "code": 10007,
+          "message": "This Worker does not exist on your account."
+        }
+      ],
+      "messages": []
+    }
+  },
+  "d1": {
+    "result": {
+      "uuid": "00000000-0000-4000-8000-000000000021",
+      "name": "demo",
+      "created_at": "2026-11-02T09:09:51.082Z",
+      "version": "production",
+      "num_tables": 25,
+      "file_size": 6385664,
+      "running_in_region": "APAC",
+      "read_replication": {
+        "mode": "disabled"
+      },
+      "jurisdiction": null
+    },
+    "errors": [],
+    "messages": [],
+    "success": true
+  },
+  "d1Bookmark": {
+    "result": {
+      "bookmark": "00000001-00000000-00000001-00000000000000000000000000000002"
+    },
+    "success": true,
+    "errors": [],
+    "messages": []
+  },
+  "missingBucket": {
+    "status": 404,
+    "body": {
+      "success": false,
+      "errors": [
+        {
+          "code": 10006,
+          "message": "The specified bucket does not exist."
+        }
+      ],
+      "messages": [],
+      "result": null
+    }
+  }
+}

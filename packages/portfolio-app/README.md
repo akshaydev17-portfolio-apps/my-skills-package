@@ -10,6 +10,11 @@ those paths. A path listed without a final `/*` is meant to be public on its own
 app also gets a narrowing `<path>/*` that keeps the paths under it behind sign-in, and they are
 checked to still ask for it.
 
+It also holds the part of the site's pre-prod copy that is the same for every app (the
+[Pre-prod](#pre-prod) section): the twins of an app's resources, a check that a pre-prod Worker
+config cannot touch anything live, the D1 migrate and seed steps, and the reading of which
+commit each Worker runs that gates a release and drives a rollback.
+
 Ships one skill (`skills/portfolio-app/SKILL.md`) and the script it drives
 (`skills/portfolio-app/scripts/portfolio-app.mjs`), which is also the package's `portfolio-app`
 bin, so it runs with or without an agent. Works with Claude Code, Codex, Gemini and DSH; the
@@ -479,6 +484,289 @@ signed-out request without a browser the two look the same, so the line says to 
 a private browser window. The private probes need a real 3xx to the login, so a bot-protection
 `403` can never pass a private path.
 
+## Pre-prod
+
+The site has a private copy of itself at `preprod.<domain>`. Every app has a twin there, built
+from the same commit and the same Worker config as the live one, so a change runs in pre-prod
+before it is released. The commands in this section are the part of that which is the same for
+every app. `bootstrap` and `verify` without `--env` are not changed by any of it
+(`test/no-env-pinned.test.mjs` compares whole runs with ones recorded before pre-prod existed).
+
+### Names are derived
+
+No command takes a pre-prod name. Each one is the live name with one fixed change
+(`scripts/lib/env.mjs`):
+
+| thing | live | pre-prod |
+|---|---|---|
+| hostname | `<domain>` | `preprod.<domain>` |
+| wrangler environment | top level | `env.preprod` |
+| Worker | `<name>` | `<name>-preprod` (wrangler appends the environment) |
+| route | `<domain>/<path>` | `preprod.<domain>/<path>` |
+| D1 database, R2 bucket, service binding | `<x>` | `<x>-preprod` |
+| GitHub environment | `production` | `preprod` |
+
+The hostname is derived from the config's `domain`; there is no second config value for it.
+
+### `bootstrap-site --env preprod`: the gate, once for the site
+
+```sh
+portfolio-app bootstrap-site --env preprod            # plan
+portfolio-app bootstrap-site --env preprod --apply
+```
+
+Plans, and with `--apply` creates:
+
+1. one self-hosted Access app, `preprod (all apps)`, whose only destination is the bare
+   hostname `preprod.<domain>`, attached to the reusable policy `portfolio-app sign-in` that the
+   live apps use. A bare hostname covers every path on it, so nothing on pre-prod is public;
+2. the service token `preprod-checks`, with the duration `forever`: it never expires, so
+   nothing here needs renewing;
+3. a reusable Service Auth policy, `portfolio-app preprod-checks`, that admits that one token
+   and nothing else, added to the app of step 1 and to no other app.
+
+The sign-in app is created first and with the sign-in policy only, so the gate exists before
+anything can be deployed behind it, and a failure further down leaves it in place; a re-run
+finishes the rest. Cloudflare shows a service token's secret once, in its answer to the create.
+It goes straight to the keychain (`portfolio-app` / `preprod-checks-client-id` and
+`preprod-checks-client-secret`) over `security -i`'s stdin, never as an argument, and is never
+printed. If the keychain write fails, the token just created is deleted again, so a re-run
+starts clean. The plan is a conflict, and nothing is applied, if the reusable sign-in policy
+does not exist, if another app already holds a path on the pre-prod host, if a reusable policy
+named `portfolio-app preprod-checks` exists and does not admit exactly that token (the plan says
+to delete it), or if the setup token may not read service tokens.
+
+A machine passes the gate by sending the two values as the headers `CF-Access-Client-Id` and
+`CF-Access-Client-Secret`.
+
+### `bootstrap --env preprod`: an app's twins
+
+```sh
+portfolio-app bootstrap --env preprod --repo <owner/name> --clone <dir> [--wrangler <path>…] [--access-vars] [--apply]
+```
+
+It reads every tracked `wrangler.jsonc` of the clone (or the ones `--wrangler` names) and, for
+each, plans:
+
+- **D1**: finds or creates `<db>-preprod`. If `env.preprod.d1_databases` holds a placeholder
+  for it, `--apply` writes the id there and nowhere else. If the config has no `env.preprod`
+  yet, `--apply` prints the id for the pull request that adds it.
+- **R2**: finds or creates `<bucket>-preprod` for each bucket the config binds.
+- **GitHub**: the `preprod` environment; `CLOUDFLARE_API_TOKEN` (the narrow deploy token) and
+  `CLOUDFLARE_ACCOUNT_ID`; `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET` when the keychain
+  holds the service token. With `--access-vars`, `ACCESS_AUD` (the whole-host app's) and
+  `ACCESS_TEAM_DOMAIN`, in `preprod` only.
+- **Worker secrets**: those the app lists in `preprod/secrets.json`.
+
+It creates no Access app and no route. The whole-host sign-in app must already exist and be
+sound, or the plan is a conflict that names `bootstrap-site`. `--public`, `--public-path`,
+`--path` and `--d1` are refused with `--env preprod`: there is no sign-in shape to choose and no
+name to give. Every name in the plan ends in `-preprod`.
+
+`preprod/secrets.json`, in the app's repo, lists each pre-prod Worker's secrets by the config
+that deploys it:
+
+```json
+{ "backend/wrangler.jsonc": { "KEY_ENCRYPTION_KEY": "generate", "ADMIN_EMAILS": "allowed-emails", "PROVIDER_KEY": "owner" } }
+```
+
+| mark | value |
+|---|---|
+| `"generate"` | 32 random bytes, base64 |
+| `"allowed-emails"` | the config's `allowedEmails`, comma-separated |
+| `"owner"` | a value only the owner has: reported with the `wrangler secret put` line, never set |
+
+A secret is set through the Workers API with the deploy token, once the pre-prod Worker exists
+(a secret needs a Worker to hold it, so the first run before the first deploy lists them as
+waiting). A secret that is already set is left alone, and no value is ever read from, or copied
+from, the live Worker. By Cloudflare's API reference, setting a secret creates a new version of
+the Worker; that version carries no commit tag. So set secrets before the deploy whose commit
+`verify-deploy` should see, or deploy again after.
+
+### `check-env`: a pre-prod deploy cannot touch a live resource
+
+```sh
+portfolio-app check-env [--domain <host>] [--clone <dir>] [--wrangler <path>…] [--path /<prefix>…]
+                        [--allow-cron "<expr>"…] [--allowed-destination <email>…]
+```
+
+Wrangler copies some keys from the top level of a config into an environment that does not
+state them (`routes`, `triggers`, `workers_dev`, `preview_urls` among them) and copies no
+binding and no var. An `env.preprod` that states nothing therefore deploys a Worker named
+`<name>-preprod` that takes over the live routes and runs the live cron
+(`test/fixtures/wrangler-resolved.json` is wrangler's own reading of such a config). `check-env`
+reads the config file itself, needs no token, and refuses unless:
+
+| rule | `env.preprod` must |
+|---|---|
+| C1 | exist |
+| C2 | state `routes`; each on `preprod.<domain>`, in the same zone, with a path the Worker has live; one for every live path. Only `site-shell` may hold the bare hostname, as a Custom Domain. The singular `route` is refused. |
+| C3 | state `"workers_dev": false` and `"preview_urls": false` |
+| C4 | state `triggers`; a cron listed there must be one of the live crons and be named with `--allow-cron` |
+| C5 | restate every binding and var of the top level under the same names: D1 `<db>-preprod` with an id that is neither a placeholder nor a live id of any config in the repo and the same `migrations_dir`; R2 `<bucket>-preprod`; service `<service>-preprod`; and bind nothing the top level does not |
+| C6 | hold no var or `define` value naming the live hostname (`HOME_ORIGIN` excepted: the shell's link home) |
+| C7 | give any `send_email` binding `destination_address` or `allowed_destination_addresses`, within `--allowed-destination` (default: the config's `allowedEmails`) |
+| C8 | (the top level) name no `-preprod` resource |
+
+Two more refusals keep the rules honest. An environment may not set its own `name` or
+`account_id`. And a key the check has no rule for is refused by name, at the top level and in
+the environment: KV, queues, Durable Objects and the rest get a rule when an app first uses
+them, not a silent pass. `test/check-env.test.mjs` holds the check's key lists against the
+config schema of two wrangler releases.
+
+For a Worker whose live routes are attached outside its config (a `--public` app), pass each
+live prefix as `--path`; the pre-prod routes are then checked against `<prefix>*`. A TOML config
+is refused: the tool reads JSON with comments only.
+
+### `check-access --env`: the sign-in layout, asked of the API
+
+A deploy job runs it before its first deploy step. It reads the account's Access apps and
+policies with the deploy token instead of requesting pages, because Cloudflare has answered
+GitHub's runners with a bare 403 on gated paths, which says nothing either way.
+
+```sh
+portfolio-app check-access --env preprod
+portfolio-app check-access --env production --path /quiz --protected-path /quiz/play --public-path /quiz/view --public-path '/quiz/_next/*'
+portfolio-app check-access --env production --path /elections --public
+```
+
+`preprod` passes when exactly one app holds the bare pre-prod hostname and nothing else, it is
+attached to the reusable sign-in policy, it has no Bypass policy and no second Allow policy,
+any Service Auth policy on it admits only the token `preprod-checks`, and no other app holds a
+path on that host. It also reports whether that token expires.
+
+`production` keeps each app's layout as it is and applies three rules to it: every
+`--protected-path` resolves (the way Access resolves: an exact destination first, then the
+longest) to an app that asks for sign-in; every `--public-path` destination resolves to some
+app; and an app with a Bypass policy that reaches the app's path holds nothing but the
+`--public-path` destinations. With `--public`, no Access app may reach the path at all.
+Without `--protected-path`, the app's path and a probe under it are the protected paths. It takes
+one `--path`; an app with two live prefixes runs it once for each.
+
+### `migrate` and `seed`: the D1 step
+
+```sh
+portfolio-app migrate --env <preprod|production> [--clone <dir>] [--wrangler <path>…]
+portfolio-app seed --env preprod [--clone <dir>] [--wrangler <path>…]
+```
+
+Both run `npx wrangler@4.152.0`, the same version for every app, with the deploy token in the
+child's environment. In pre-prod, before anything else, they read each target database by its
+id through the Cloudflare API and refuse unless its name is the derived `<db>-preprod`: a
+wrong id pasted into `env.preprod` stops there, not at a dropped table.
+
+`migrate`, for each database a config binds:
+
+1. compares the migration files with the database's migrations table;
+2. in `preprod`, if one is pending, seeds that database first, so the migration is rehearsed on a copy
+   of today's prod at prod's schema level;
+3. prints the D1 Time Travel bookmark (the point to restore to) and runs
+   `wrangler d1 migrations apply`;
+4. runs `PRAGMA foreign_key_check` and fails if it returns a row, saying that the migration
+   was applied and is not rolled back. The check runs when nothing was pending too, so
+   re-running a failed job does not pass over the violation;
+5. prints each table's row count before and after.
+
+`wrangler d1 migrations apply` reports the commands it ran and no rows read or written, so the
+per-table counts are what a pre-prod run gives as a forecast of the same migration on prod.
+
+`seed` replaces each pre-prod database with a copy of prod: export prod, drop every table and
+view of the twin, import the dump, run `preprod/after-seed.sql` from the app's repo if there is
+one, delete the dump. The dump carries prod's migrations table, so afterwards the twin is at
+exactly prod's schema level. If the import or `after-seed.sql` fails, the twin is emptied again,
+so pre-prod never keeps a copy whose stored keys and addresses were not cleared; the next
+`migrate` or `seed` fills it.
+
+`after-seed.sql` runs at prod's schema level, before any pending migration, so it may name only
+tables and columns prod already has. Statements for a new table or column go in once the
+migration that adds it has been released to prod, and before the next seed; statements for a
+dropped one come out at the same point. Otherwise the file fails, and with it every pre-prod
+deploy that has a migration pending. An app whose prod database is still empty has no
+`after-seed.sql` until its first release.
+
+`seed` refuses any target that is not the derived twin of its source
+with a database id of its own. The dump holds real rows and a deploy log may be public, so
+`seed` prints table names and counts only, keeps the dump outside the checkout, and withholds
+wrangler's own output, which can quote a row in an error.
+
+### `verify-deploy`, `status`, `release-gate`, `rollback`: which commit is running
+
+Every deploy stamps its Worker version with the commit: `wrangler deploy --tag <full sha>
+--message <full sha>`. Cloudflare keeps the tag as the version annotation `workers/tag`, and its
+deployments list names the version serving traffic. So what is running is read back from
+Cloudflare, not taken from a job that says it deployed.
+
+```sh
+portfolio-app verify-deploy --env <env> --sha <commit>
+portfolio-app status --env <env>
+portfolio-app release-gate --repo <owner/name> --sha <commit>
+portfolio-app rollback --env <env> --to <commit> [--apply]
+```
+
+A Worker whose serving version has no tag reads as "no commit tag" and fails `verify-deploy`
+and the gate. That is every Worker on the account until its repo deploys with `--tag`, and
+possibly a Worker after a secret is set on it (see the research notes).
+
+`release-gate` passes only when all three hold, each read at that moment: the commit is on the
+repo's default branch; GitHub's newest `preprod` deployment record for the commit ended in
+`success`; every pre-prod Worker of the app is running the commit. The second rule reads the
+newest record only, so a deploy workflow's jobs must run one after another (`needs:`): then a
+failed job is the newest record, or stops the later ones.
+
+GitHub makes such a record for any job that declares an environment, whatever the job does. So:
+
+- the job that runs `release-gate` declares `environment: production` (it needs an environment
+  for the deploy token). Under `environment: preprod` its own unfinished record would be the
+  newest one for the commit, and the gate could never pass;
+- no job but the deploy workflow's declares `environment: preprod`. A `seed`, `status` or
+  `rollback` job there would add a newer `success` that hides a failed deploy or smoke check.
+  Run those from the owner's machine, or in a job that declares `environment: production`, which
+  holds the same narrow deploy token.
+
+`rollback` finds, for each Worker, the version tagged with the commit among the 100 newest (as
+far back as Cloudflare lets a rollback reach) and makes it the one serving, in the order of
+`--wrangler` (by path when the configs are discovered). If any Worker has no such version it
+changes nothing, so an app is never left on two commits. It does not roll back D1, R2 or
+secrets; the bookmark `migrate` printed is the restore point for data.
+
+### `verify --env preprod`
+
+`portfolio-app verify --env preprod [--path /<prefix>]` requests the root of the pre-prod
+hostname and two paths nothing serves (or an app's two probes, with `--path`), signed out, and
+exits 0 only when each redirects to `<team>.cloudflareaccess.com`. It takes at most one `--path`
+and no `--public-path`.
+Run it from the owner's machine; in CI, `check-access` asks the same question of the API.
+
+### The actions: how a deploy job runs the tool
+
+The shared steps are published from this repository as composite actions, one per command a
+deploy job runs, so an app's workflow needs no npm install:
+
+```yaml
+- uses: akshaydev17-portfolio-apps/my-skills-package/actions/check-env@v1
+  with:
+    domain: <the site's hostname>
+- uses: akshaydev17-portfolio-apps/my-skills-package/actions/check-access@v1
+  with:
+    env: ${{ inputs.environment }}
+    domain: <the site's hostname>
+    cloudflare-api-token: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+    cloudflare-account-id: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+```
+
+`actions/` holds `check-env`, `check-access`, `migrate`, `seed`, `verify-deploy`, `status`,
+`release-gate` and `rollback`. Each runs this package's script from the action's own checkout
+(`$GITHUB_ACTION_PATH/../../packages/portfolio-app/…`) as `portfolio-app action <command>`,
+which reads its flags from `INPUT_*` environment variables: an input is never pasted into a
+shell line. An input is named after the flag it sets; a repeatable flag takes one value per
+line. The job needs Node 20 or newer; `migrate` and `seed` also download wrangler with `npx`.
+`release-gate` needs `contents: read` and `deployments: read` on the job's token. There is no action for `bootstrap`
+or `bootstrap-site`, which need the setup token, and none for `verify`.
+
+`@v1` is a moving tag the repository owner creates and moves by hand (RELEASING.md); it does
+not exist until the owner creates it. Until then, and for a workflow that must not move, use a
+full commit sha in its place.
+
 ## One-time machine setup
 
 ### Config file
@@ -504,18 +792,19 @@ does not. Placeholder values:
 
 ### Keychain entries
 
-Both tokens are read at run time with `security find-generic-password -s portfolio-app -a <account> -w`,
-and are never written to a file, a log line or the plan output.
+Every entry is read at run time with `security find-generic-password -s portfolio-app -a <account> -w`,
+and its value is never written to a file, a log line or the plan output.
 
 | service | account | token | used for |
 |---|---|---|---|
 | `portfolio-app` | `cloudflare-setup-token` | broad setup token; permissions below | Cloudflare API calls from this machine only |
-| `portfolio-app` | `cloudflare-deploy-token` | the narrow deploy token the sub-apps' CI deploys with | sent to GitHub as `CLOUDFLARE_API_TOKEN`, nothing else |
+| `portfolio-app` | `cloudflare-deploy-token` | the narrow deploy token the sub-apps' CI deploys with | sent to GitHub as `CLOUDFLARE_API_TOKEN`; and, on this machine, the pre-prod commands that read, migrate, set a pre-prod Worker's secrets or roll back |
+| `portfolio-app` | `preprod-checks-client-id`, `preprod-checks-client-secret` | the pre-prod service token's two values | written by `bootstrap-site --env preprod --apply`; sent to a repo's `preprod` environment as `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET` |
 
-The setup token's permissions, as the Cloudflare dashboard names them. Only the reads a
-`--public` plan adds name a missing permission: when the token may not read the R2 bucket, the
-zone, its Worker routes or the Worker scripts, the plan shows a `✗` line naming the permission
-to add. A token missing Access or D1 permission fails the run (exit 1) with Cloudflare's error
+The setup token's permissions, as the Cloudflare dashboard names them. Some reads name a missing
+permission: when the token may not read an R2 bucket (`--public` or `--env preprod`), the zone,
+its Worker routes or the Worker scripts (`--public`), or the service tokens (`bootstrap-site`),
+the plan shows a `✗` line naming the permission to add. A token missing Access or D1 permission fails the run (exit 1) with Cloudflare's error
 instead. Planning only reads, so a token that can read but not edit R2 Storage or Workers Routes
 passes the plan and is caught at `--apply`, possibly after D1 or R2 already exist; re-running
 after fixing the token resumes safely, since every step only fills in what is missing.
@@ -523,11 +812,12 @@ after fixing the token resumes safely, since every step only fills in what is mi
 | permission | needed for |
 |---|---|
 | Account · Access: Apps and Policies · Edit | every run: Access policies and apps (a `--public` run only reads the apps) |
-| Account · D1 · Edit | every run: the D1 database |
-| Account · Workers R2 Storage · Edit | `--public` when the clone binds an R2 bucket |
+| Account · D1 · Edit | every `bootstrap` run: the D1 database |
+| Account · Workers R2 Storage · Edit | `--public` or `--env preprod`, when the clone binds an R2 bucket |
 | Zone · Zone · Read, on the site's zone | `--public`: finding the zone id for the routes |
 | Zone · Workers Routes · Edit, on the site's zone | `--public`: listing, creating and replacing (deleting the old pair of) the route |
 | Account · Workers Scripts · Read | `--public`: checking the Worker is deployed before routing to it |
+| Account · Access: Service Tokens · Edit | `bootstrap-site --env preprod`: listing and creating the service token. Whether the setup token already has it is not known; a plan made with a token that lacks it shows a `✗` line naming it |
 
 Create each once (the `-w` with no value makes `security` prompt for it, so it stays out of
 shell history):
@@ -727,3 +1017,88 @@ evidence:
 
   If a live trial of "`database_name`, no `database_id`, deploy then migrate" succeeds, step 2
   can shrink to removing the placeholder line instead of creating the database.
+
+### Pre-prod (read, probed and run 2026-12-28)
+
+What the pre-prod commands rest on, and how far each part was taken.
+
+**Read in Cloudflare's documentation.** A service token's `duration` is a Go duration (default
+`8760h`) or `forever`; the client secret is shown only in the answer to the create; creating one
+needs "Access: Service Tokens Write". A Service Auth policy has the decision `non_identity`, and
+a rule naming one token is `service_token` with a `token_id` (the reference describes the rule;
+the JSON written here follows that description, not a recorded request). `wrangler deploy
+--tag` stores the annotation `workers/tag`, at most 100 bytes; `workers/message` is cut at 1000.
+A rollback reaches the 100 most recent versions. The first deployment in the deployments list
+is the active one. Setting a Worker secret through the API "creates a new version".
+
+**Read from the account, with the narrow deploy token, GET only.** Access apps and policies,
+service tokens (there were none), Worker deployments, versions (`?per_page=100` was accepted)
+and single versions, secret names, a Worker that does not exist (404, error 10007), D1 by name,
+by id and its Time Travel bookmark, an R2 bucket that does not exist (404, error 10006). The
+shapes are saved, with every identifying value replaced, in
+`test/fixtures/cloudflare-recorded.json`. Two things they showed that shaped the code:
+
+- No deployed Worker carries `workers/tag` today. The only tag on the account was on a
+  pull-request preview upload. So `verify-deploy`, the release gate and `rollback` work for an
+  app from its first deploy with `--tag`, and read every earlier version as untagged.
+- The live sign-in layouts are not all the shape `bootstrap` plans (one app has a Bypass app
+  on `<prefix>` and `<prefix>/*` with the Allow app on two narrower paths). So
+  `check-access --env production` judges a layout by how its paths resolve, not by comparing
+  it with a plan.
+
+**Run with wrangler 4.152.0, locally, no remote call.** `unstable_readConfig` on the two
+fixture configs (`test/fixtures/wrangler-resolved.json`): an environment that states nothing
+keeps the live routes and cron and loses every binding. The config keys of 4.152.0 and 4.177.0
+sorted into inherited and not (`test/fixtures/wrangler-config-keys.json`). And the whole
+`migrate` and `seed` flow on a local two-table database, once, during development, with a local
+switch that is not part of the tool: a fresh twin with two
+migrations pending was seeded from prod at migration 1 and then given only migration 2; a
+second `seed` put it back at migration 1, with `preprod/after-seed.sql` applied and the dump
+gone. What wrangler printed is in `test/fixtures/wrangler-d1-lab.json`. A compound `SELECT` of 5
+terms ran and one of 6 failed with "too many terms in compound SELECT", so tables are counted at
+most 5 to a statement. The tests show the order and content of the wrangler commands against a
+stub; they do not show that wrangler or D1 behave as the stub does.
+
+**Run for real, with every write refused by a harness.** `bootstrap --env preprod` against
+election-atlas's main branch printed only `election-atlas-preprod` and
+`election-atlas-docs-preprod` and attempted no write; `bootstrap-site`, `check-env`,
+`check-access` (both environments), `status`, `verify-deploy`, `release-gate`, the `rollback`
+plan and `verify --env preprod` each ran against the real account and repo and attempted none.
+Where a command reads the setup token, the harness handed it the deploy token: the setup token
+was not read at any point.
+
+**Never run for real.** Every write the pre-prod commands make. The tests show which calls
+would be sent and in what order, against stubs; they do not show that the services accept them.
+
+| call | made by |
+|---|---|
+| `POST /access/apps` with a bare-hostname destination | `bootstrap-site --apply` |
+| `POST /access/service_tokens` with `duration: "forever"`; `DELETE` of one | `bootstrap-site --apply` |
+| `POST /access/policies` with `decision: "non_identity"` | `bootstrap-site --apply` |
+| `PUT /access/apps/{id}` adding a second policy | `bootstrap-site --apply` |
+| `security -i` writing the real keychain (run only on a throwaway keychain file) | `bootstrap-site --apply` |
+| `POST /d1/database`, `POST /r2/buckets` for a `-preprod` name | `bootstrap --env preprod --apply` |
+| `gh` creating the `preprod` environment and setting its secrets and variables | `bootstrap --env preprod --apply` |
+| `PUT /workers/scripts/{name}/secrets` | `bootstrap --env preprod --apply` |
+| `POST /workers/scripts/{name}/deployments` | `rollback --apply` |
+| every `wrangler d1` command with `--remote` (export, execute, migrations apply) | `migrate`, `seed` |
+| `uses: akshaydev17-portfolio-apps/my-skills-package/actions/<x>@<ref>` from another repo | an app's workflow (this repo's CI runs one by local path) |
+
+**Not verified.**
+
+- Whether the setup token has "Access: Service Tokens" permission. It was never read here. If
+  it lacks it, the `bootstrap-site` plan shows a `✗` naming the permission.
+- What a `forever` token looks like when listed (whether it has an `expires_at`).
+  `check-access` treats `duration: "forever"`, or no `expires_at`, as never expiring.
+- Whether a version made by setting a secret is also deployed at once. If it is, a Worker
+  reads as untagged after a secret is set, until its next tagged deploy.
+- `wrangler d1` with `--remote` against a Python Worker's config.
+- What `wrangler d1 execute --remote --json` prints when D1 refuses a query. The shape the tool
+  reads (a generic `error.text`, D1's reason in `error.notes[].text`) is taken from wrangler
+  4.152.0's source and was never produced for real. Only the wording of an error message
+  depends on it.
+- A `PRAGMA foreign_key_check` answer with a violation in it: D1 enforces foreign keys, and
+  the lab would not produce one. The row shape read is the one SQLite documents.
+- That each app's own `access_check.py` and `check-access --env production` agree: the three
+  rules were written from those scripts' intent and pass on the live layout, but were not
+  compared with the scripts case by case.

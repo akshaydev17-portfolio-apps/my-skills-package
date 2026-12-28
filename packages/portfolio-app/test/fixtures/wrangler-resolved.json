@@ -1,0 +1,66 @@
+{
+  "note": "Wrangler's own reading of fixtures t1 and t2 for the environment preprod, recorded on 2026-12-28 with no remote call. It is what check-env exists for: in t1 the environment states nothing, and the resolved Worker keeps the LIVE routes and the LIVE cron, while every binding and var is gone. The fixtures hold only made-up values.",
+  "wrangler": "4.152.0",
+  "how": "require('wrangler').unstable_readConfig({ config: <file>, env: 'preprod' }), then the fields below",
+  "resolved": {
+    "t1": {
+      "name": "demo-frontend-preprod",
+      "routes": [
+        {
+          "pattern": "example.com/demo*",
+          "zone_name": "example.com"
+        }
+      ],
+      "triggers": {
+        "crons": [
+          "* * * * *"
+        ]
+      },
+      "workers_dev": false,
+      "preview_urls": null,
+      "services": [],
+      "d1_databases": [],
+      "r2_buckets": [],
+      "send_email": [],
+      "vars": {}
+    },
+    "t2": {
+      "name": "demo-frontend-preprod",
+      "routes": [
+        {
+          "pattern": "preprod.example.com/demo*",
+          "zone_name": "example.com"
+        }
+      ],
+      "triggers": {
+        "crons": []
+      },
+      "workers_dev": false,
+      "preview_urls": false,
+      "services": [
+        {
+          "binding": "SHELL",
+          "service": "site-shell-preprod"
+        }
+      ],
+      "d1_databases": [
+        {
+          "binding": "DB",
+          "database_name": "demo-preprod",
+          "database_id": "22222222-2222-2222-2222-222222222222",
+          "migrations_dir": "migrations"
+        }
+      ],
+      "r2_buckets": [
+        {
+          "binding": "DOCS",
+          "bucket_name": "demo-docs-preprod"
+        }
+      ],
+      "send_email": [],
+      "vars": {
+        "FLAG": "preprod"
+      }
+    }
+  }
+}
