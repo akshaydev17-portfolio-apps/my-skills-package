@@ -204,7 +204,7 @@ test("rows that no order can satisfy one by one load in one transaction, and fai
   const r = await cli(notHeld, ["seed", "--env", "preprod"]);
   assert.equal(r.code, 1);
   assert.match(r.out, /importing the copy into "demo-preprod" failed/);
-  assert.match(r.out, /FOREIGN KEY constraint failed/, "wrangler's own words are shown");
+  assert.match(r.out, /FOREIGN KEY constraint failed/, "wrangler's reason is shown");
   assert.match(r.out, /"demo-preprod" was emptied again/);
   assert.deepEqual(appTables(notHeld.twin), [], "a half-loaded copy is not left behind");
 });

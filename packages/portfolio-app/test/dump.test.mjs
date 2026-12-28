@@ -1,10 +1,10 @@
 // The order a `wrangler d1 export` dump is put in before it is imported (lib/dump.mjs), and
-// what of wrangler's own words may be printed (publicWords). Pure functions over text; whether
+// what of wrangler's own words may be printed (errorReason). Pure functions over text; whether
 // the reordered SQL loads is preprod-seed-copy.test.mjs.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { masked, publicWords } from "../skills/portfolio-app/scripts/lib/data.mjs";
+import { errorReason, masked } from "../skills/portfolio-app/scripts/lib/data.mjs";
 import { dependenciesFirst, orderDump, referencedTables, splitSql } from "../skills/portfolio-app/scripts/lib/dump.mjs";
 import { fixtureText } from "./preprod-helpers.mjs";
 
@@ -121,15 +121,29 @@ test("dependenciesFirst is the given order unless something waits, and still end
   assert.deepEqual(dependenciesFirst(["a"], waitsOn({ a: ["a"] })), ["a"], "an item never waits on itself");
 });
 
-test("publicWords masks the token and the account id, cuts quoted row values, and keeps the reason", () => {
+test("dependenciesFirst: what only waits on a cycle comes after it, be it a single item or another cycle", () => {
+  const waitsOn = (edges) => (item, other) => (edges[item] ?? []).includes(other);
+  assert.deepEqual(dependenciesFirst(["c", "a", "b"], waitsOn({ c: ["a"], a: ["b"], b: ["a"] })), ["a", "c", "b"]);
+  assert.deepEqual(dependenciesFirst(["c", "a", "b"], waitsOn({ c: ["c", "a"], a: ["b"], b: ["a"] })), ["a", "c", "b"], "waiting on itself does not put an item in a cycle");
+  assert.deepEqual(dependenciesFirst(["c", "d", "a", "b"], waitsOn({ c: ["d", "a"], d: ["c"], a: ["b"], b: ["a"] })), ["a", "b", "c", "d"]);
+});
+
+test("errorReason keeps the reason with its code, and nothing of a statement, the token or the account id", () => {
   const ctx = { env: { CLOUDFLARE_API_TOKEN: "tok-secret-value", CLOUDFLARE_ACCOUNT_ID: "an-account-name" } };
-  assert.equal(publicWords(ctx, "\u001b[31m✘ \u001b[41;31m[\u001b[41;97mERROR\u001b[41;31m]\u001b[0m \u001b[1mno such table: main.country: SQLITE_ERROR\u001b[0m\n\n\n"), "✘ [ERROR] no such table: main.country: SQLITE_ERROR");
-  assert.equal(publicWords(ctx, "tok-secret-value at an-account-name, /accounts/0123456789abcdef0123456789ABCDEF/d1"), "*** at ***, /accounts/***/d1");
-  assert.equal(publicWords(ctx, `FOREIGN KEY constraint failed: INSERT INTO "people" ("name") values('Ada', 'ada@example.com');\n  next line`),
-    'FOREIGN KEY constraint failed: INSERT INTO "people" ("name") VALUES (row values withheld)\nnext line');
-  assert.equal(publicWords({}, "x".repeat(400)), `${"x".repeat(300)}…`);
-  assert.equal(publicWords({}, Array.from({ length: 15 }, (_, i) => `line ${i + 1}`).join("\n")).split("\n").at(-1), "… (3 more line(s))");
-  assert.equal(publicWords({}, ""), "");
-  assert.equal(publicWords({}, "the default values of the config"), "the default values of the config", "the word alone is not a row");
+  const reason = "[ERROR] no such table: main.country: SQLITE_ERROR";
+  assert.equal(errorReason(ctx, `\u001b[31m✘ \u001b[41;31m[\u001b[41;97mERROR\u001b[41;31m]\u001b[0m \u001b[1mno such table: main.country: SQLITE_ERROR\u001b[0m\n\n\n🪵  Logs were written to "/home/x/wrangler.log"`), reason);
+  assert.equal(errorReason(ctx, `▲ [WARNING] something else\n✘ ${reason} in INSERT INTO country`), reason);
+  assert.equal(errorReason(ctx, "✘ [ERROR] A request to the Cloudflare API (/accounts/0123456789abcdef0123456789ABCDEF/d1) failed.\n\n  no such table: main.country: SQLITE_ERROR [code: 7500]\n"), reason);
+  assert.equal(errorReason(ctx, "✘ [ERROR] A request to the Cloudflare API (/x) failed.\n\n  Authentication error [code: 10000]\n"), "[ERROR] Authentication error [code: 10000]");
+  assert.equal(errorReason(ctx, "[ERROR] tok-secret-value of an-account-name at /accounts/0123456789abcdef0123456789ABCDEF/d1: SQLITE_AUTH"), "[ERROR] *** of *** at /accounts/***/d1: SQLITE_AUTH");
+  assert.equal(errorReason(ctx, `[ERROR] near "Ada": syntax error at offset 31: SQLITE_ERROR`), `[ERROR] near "…": syntax error at offset 31: SQLITE_ERROR`);
+
+  const row = `INSERT INTO "p" ("n") VALUES('Ada\nada@example.com 555-1234');`;
+  assert.equal(errorReason(ctx, row), "");
+  assert.equal(errorReason(ctx, `✘ ${reason}\n${row}\n[ERROR] ada@example.com: SQLITE_ERROR`), reason, "a value may run over lines, so nothing after the first VALUES ( is read");
+  assert.equal(errorReason(ctx, `✘ [ERROR] UNIQUE constraint failed: ${row}: SQLITE_CONSTRAINT`), "");
+  assert.equal(errorReason(ctx, `[ERROR] unrecognized token: "'Ada\nada@example.com": SQLITE_ERROR`), "");
+  assert.equal(errorReason(ctx, "[ERROR] fetch failed\nada@example.com: SQLITE_ERROR"), "", "a line without its own code is no reason");
+  assert.equal(errorReason({}, ""), "");
   assert.equal(masked(ctx, "\u001b[1mINSERT INTO country (code) VALUES ('IN')\u001b[0m by tok-secret-value"), "INSERT INTO country (code) VALUES ('IN') by ***", "a migration's own SQL is masked, not cut");
 });

@@ -83,7 +83,8 @@ function wranglerStub(dbs, { files, failImport = false, failAfterSeed = false, f
       }
       // An import that fails may quote the statement it failed on: that is a row of real data.
       if (failImport) {
-        return { code: 1, stdout: "", stderr: `\u001b[31m✘ \u001b[41;31m[\u001b[41;97mERROR\u001b[41;31m]\u001b[0m UNIQUE constraint failed: people.id: INSERT INTO "people" ("v") VALUES('${ROW}')\n\n  POST /accounts/${ACCOUNT}/d1/database/22222222-2222-2222-2222-222222222222/import, Bearer ${opts.env.CLOUDFLARE_API_TOKEN}\n` };
+        const reason = failImport === "no reason" ? "import stopped" : "UNIQUE constraint failed: people.id: SQLITE_CONSTRAINT";
+        return { code: 1, stdout: "", stderr: `\u001b[31m✘ \u001b[41;31m[\u001b[41;97mERROR\u001b[41;31m]\u001b[0m ${reason}\n\n  INSERT INTO "people" ("v") VALUES('Ada\n${ROW}')\n\n  POST /accounts/${ACCOUNT}/d1/database/22222222-2222-2222-2222-222222222222/import, Bearer ${opts.env.CLOUDFLARE_API_TOKEN}\n` };
       }
       Object.assign(db, loadDump(readFileSync(file, "utf8")), { afterSeed: undefined });
       return { code: 0, stdout: lab.executeFile.stdout, stderr: "" };
@@ -216,7 +217,7 @@ test("migrate on an empty database, one with no migrations table, seeds the twin
   assert.deepEqual(sc.dbs.demo.migrations, ["0001_init.sql", "0002_notes.sql"]);
 });
 
-test("a refused query reports D1's own reason, in migrate and in seed, with the account id masked", async () => {
+test("a refused query reports D1's own reason with the account id masked, except where seed handles rows", async () => {
   const sc = scene({ stub: { failQuery: /^PRAGMA foreign_key_check$/ } });
   const migrated = await cli(sc, ["migrate", "--env", "production"]);
   assert.equal(migrated.code, 1);
@@ -225,7 +226,8 @@ test("a refused query reports D1's own reason, in migrate and in seed, with the 
   const seeding = scene({ stub: { failQuery: /count\(\*\)/ } });
   const seeded = await cli(seeding, ["seed", "--env", "preprod"]);
   assert.equal(seeded.code, 1);
-  assert.match(seeded.out, /wrangler d1 execute on "demo-preprod" failed: A request to the Cloudflare API .* failed\. D1 says no: SQLITE_ERROR/);
+  assert.match(seeded.out, /wrangler d1 execute on "demo-preprod" failed \(wrangler's output is withheld, .* on your own machine/);
+  assert.ok(!seeded.out.includes("D1 says no"));
   assert.match(seeded.out, /"demo-preprod" was emptied again/);
   assert.deepEqual(seeding.dbs["demo-preprod"].tables, {}, "a copy that could not be checked is not kept");
   assert.ok(!seeded.out.includes(ACCOUNT));
@@ -306,7 +308,7 @@ test("when after-seed.sql fails, the twin is emptied, and the next migrate seeds
   const r = await cli(sc, ["seed", "--env", "preprod"]);
   assert.equal(r.code, 1);
   assert.match(r.out, /preprod\/after-seed\.sql failed on "demo-preprod" \(exit 1\); "demo-preprod" was emptied again, so it holds no uncleared copy of prod/);
-  assert.match(r.out, /^  wrangler said \(row values withheld\):\n    ✘ \[ERROR\] no such column: nickname: SQLITE_ERROR$/m, "the app's own SQL is at fault, and what wrangler said about it is shown");
+  assert.match(r.out, /^  wrangler's reason:\n    \[ERROR\] no such column: nickname: SQLITE_ERROR$/m, "the app's own SQL is at fault, and wrangler's reason is shown");
   assert.deepEqual(sc.dbs["demo-preprod"], { ...sc.dbs["demo-preprod"], tables: {}, views: [], migrations: null });
   assert.deepEqual(sc.dbs.demo.tables, { people: 3, d1_migrations: 1 }, "prod is untouched");
   const next = await cli(sc, ["migrate", "--env", "preprod"]);
@@ -341,18 +343,25 @@ test("seed replaces the twin with a copy of prod, runs after-seed.sql, prints co
   assert.ok(!dump.startsWith(sc.cloneDir), "and it was never inside the checkout");
 });
 
-test("when the import fails, what wrangler said is shown without the row it quotes, the token or the account id, and the dump is still deleted", async () => {
+test("when the import fails, only its reason is shown, not the row it quotes over two lines, and the dump is still deleted", async () => {
   const sc = scene({ stub: { failImport: true } });
   const r = await cli(sc, ["seed", "--env", "preprod"]);
   assert.equal(r.code, 1);
   assert.equal(r.out, [
     'portfolio-app: importing the copy into "demo-preprod" failed (exit 1); "demo-preprod" was emptied again, so it holds no uncleared copy of prod',
-    "  wrangler said (row values withheld):",
-    '    ✘ [ERROR] UNIQUE constraint failed: people.id: INSERT INTO "people" ("v") VALUES (row values withheld)',
-    "    POST /accounts/***/d1/database/22222222-2222-2222-2222-222222222222/import, Bearer ***",
+    "  wrangler's reason:",
+    "    [ERROR] UNIQUE constraint failed: people.id: SQLITE_CONSTRAINT",
   ].join("\n"));
   assert.ok(!r.out.includes(ROW) && !r.out.includes(DEPLOY_TOKEN) && !r.out.includes(ACCOUNT));
   assert.ok(!existsSync(sc.ran[0].args[sc.ran[0].args.indexOf("--output") + 1]));
+});
+
+test("when a failed import gives no reason that can be recognised, nothing of wrangler's output is shown", async () => {
+  const sc = scene({ stub: { failImport: "no reason" } });
+  const r = await cli(sc, ["seed", "--env", "preprod"]);
+  assert.equal(r.code, 1);
+  assert.match(r.out, /was emptied again, so it holds no uncleared copy of prod\n  wrangler's output is withheld, since it can quote rows: to see it, [^\n]*$/);
+  assert.ok(!r.out.includes("import stopped") && !r.out.includes(ROW) && !r.out.includes("people"));
 });
 
 test("seed refuses a target that is not the derived twin with an id of its own", () => {

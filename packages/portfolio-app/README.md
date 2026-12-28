@@ -711,13 +711,32 @@ deploy that has a migration pending. An app whose prod database is still empty h
 
 `seed` refuses any target that is not the derived twin of its source
 with a database id of its own. The dump holds real rows and a deploy log may be public, so
-`seed` prints table names and counts only and keeps the dump outside the checkout. When a
-wrangler command fails, `seed` prints what wrangler said, at most 12 lines of it, with the
-deploy token and the account id masked and everything from `VALUES (` on cut from each line,
-since a statement quoted in an error is a row of real data. Table and column names still show,
-and so can a word of a statement D1 could not parse. Until this was printed, a failed import
-said only that it had failed. `migrate` masks the token and the account id in what it prints
-of a failed migration and cuts nothing: that SQL is the app's own.
+`seed` prints table names and counts only and keeps the dump outside the checkout. When
+the export, the import or `after-seed.sql` fails, `seed` prints one thing of wrangler's output:
+the error reason with its SQLite or D1 code, such as
+`[ERROR] no such table: main.country: SQLITE_ERROR`. It never prints statement text: everything
+from the first `VALUES (` to the end of the output is dropped before the reason is looked for,
+and whatever the reason has in quotes is shown as `"…"` (SQLite quotes the statement there, as in
+`near "…": syntax error`). The deploy token and the account id are masked. Table and column names
+in a reason still show. If there is no such reason, `seed` prints only that the output is
+withheld, and so it does whenever a query that drops, counts or checks the copy fails.
+
+To see the whole output, repeat the step on your own machine, in an empty directory outside any
+checkout that holds a copy of the app's `wrangler.jsonc`, and delete the directory afterwards: it
+holds real rows. `<tool>` is the absolute path of this skill's `scripts` directory.
+
+```sh
+npx wrangler@4.152.0 d1 export <live database> --remote --output dump.sql
+node --input-type=module -e 'import { readFileSync, writeFileSync } from "node:fs";
+  import { orderDump } from "<tool>/lib/dump.mjs";
+  writeFileSync("dump.sql", orderDump(readFileSync("dump.sql", "utf8")).sql);'
+npx wrangler@4.152.0 d1 execute <live database> --local --file dump.sql
+npx wrangler@4.152.0 d1 execute <live database> --local --file <checkout>/preprod/after-seed.sql
+```
+
+`--local` keeps the last two away from Cloudflare, so they show an error in the SQL, not one that
+only the remote service gives. `migrate` prints the end of a failed migration's output with the
+token and the account id masked and nothing dropped: that SQL is the app's own.
 
 ### `verify-deploy`, `status`, `release-gate`, `rollback`: which commit is running
 
@@ -1188,8 +1207,8 @@ services accept them.
     table references itself (`supersedes`);
   - whether the `PRAGMA defer_foreign_keys = on` that leads the statement dropping the twin's
     tables holds for the drops after it. Without it, only tables in a cycle fail to drop;
-  - what wrangler prints when a remote import fails, and whether it quotes a statement in a
-    form the `VALUES` cut does not catch;
+  - what wrangler prints when a remote import fails. A reason in another form than the two
+    `seed` reads (on the `[ERROR]` line, or under it for a refused API call) is withheld;
   - `ANALYZE sqlite_schema` and rows for `sqlite_stat1`, which the export writes for a database
     that was ever analyzed (`PRAGMA optimize` does it): a local import takes them.
 - That a copied value equals the source's. The check counts tables and rows and runs the

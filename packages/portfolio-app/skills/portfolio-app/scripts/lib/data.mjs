@@ -25,10 +25,11 @@
 // The dump carries prod's migrations table, so afterwards the twin is at exactly prod's
 // schema level (wrangler 4.152.0, local databases; test/fixtures/wrangler-d1-lab.json).
 // The dump holds real rows and may pass through a public CI log, so seed prints table and
-// row counts only. When wrangler fails, what it said is printed, because a failure nobody can
-// read cannot be fixed: with the token and account id masked, and the VALUES list of any
-// statement it quotes cut out (`publicWords`). A failed migration's output is the app's own
-// SQL, so it is masked and not cut.
+// row counts only. When the export, the import or after-seed.sql fails, the one thing printed of
+// wrangler's output is the error reason with its SQLite or D1 code (`errorReason`), because a
+// failure nobody can read cannot be fixed; without such a reason, and when a query that drops,
+// counts or checks the copy fails, only that the output is withheld. A failed migration's output
+// is the app's own SQL, so it is printed, with the token and account id masked.
 // If the import, the check or after-seed.sql fails, the twin is emptied again: it never keeps
 // prod's rows uncleared, and the next migrate finds every migration pending and seeds afresh.
 //
@@ -67,9 +68,6 @@ export function parseWranglerJson(stdout) {
   return JSON.parse(stdout.slice(start));
 }
 
-const MAX_LINES = 12;
-const MAX_LINE = 300;
-
 /** Text wrangler printed, without its colour codes, the deploy token or the account id. */
 export function masked({ env = {} }, text) {
   let words = String(text).replace(/\u001b\[[0-9;]*m/g, "");
@@ -77,30 +75,37 @@ export function masked({ env = {} }, text) {
   return words.replace(/\/accounts\/[0-9a-f]{32}/gi, "/accounts/***");
 }
 
+const WITHHELD = "wrangler's output is withheld, since it can quote rows: to see it, repeat the step on a local database on your own machine (the README's `seed` section says how)";
+
 /**
- * `masked`, for the steps that handle prod's rows: everything from `VALUES (` on is cut from
- * each line as well, since a statement quoted in an error is a row of real data. At most 12
- * lines of 300 characters. What can still show: table and column names, and a word of a
- * statement D1 could not parse.
+ * The reason lines of a failed wrangler command that handled prod's rows, and nothing else it
+ * printed: `[ERROR]`, what follows it on that line, up to a SQLite code (`SQLITE_…`) or a D1 one
+ * (`[code: …]`). For a refused API call wrangler puts the reason under its `[ERROR]` line; it is
+ * read from there. Everything from the first `VALUES (` to the end of the text is dropped before
+ * the search, and what a reason has in quotes is replaced by `"…"`, since SQLite quotes the
+ * statement there. The token and account id are masked. Empty when there is no such line.
  */
-export function publicWords(ctx, text) {
-  const lines = masked(ctx, text).split("\n")
-    .map((line) => line.trim().replace(/\bVALUES\s*\(.*$/i, "VALUES (row values withheld)")).filter(Boolean)
-    .map((line) => (line.length > MAX_LINE ? `${line.slice(0, MAX_LINE)}…` : line));
-  return lines.length > MAX_LINES ? [...lines.slice(0, MAX_LINES), `… (${lines.length - MAX_LINES} more line(s))`].join("\n") : lines.join("\n");
+export function errorReason(ctx, text) {
+  const words = masked(ctx, text).replace(/\bVALUES\s*\([^]*$/i, "").replace(/["'].*["']/g, '"…"');
+  const reasons = words.matchAll(/\[ERROR\][^\S\n]*(?:A request to the Cloudflare API \([^)\n]*\) failed\.\s*)?([^\n]*?(?:\bSQLITE_[A-Z_]+|\[code: \d+\]))/g);
+  return [...reasons].map(([, reason]) => `[ERROR] ${reason}`).join("\n");
 }
 
-/** A failed wrangler command as an Error: what failed, its exit code, and what wrangler said, indented under it. */
+/** A failed wrangler command as an Error: what failed, its exit code, and as `said` the reason, or that the output is withheld. */
 function wranglerFailed(ctx, what, res) {
-  const said = publicWords(ctx, res.stderr.trim() || res.stdout.trim());
+  const reason = errorReason(ctx, res.stderr.trim() || res.stdout.trim());
+  const said = reason ? `wrangler's reason:\n${reason.replace(/^/gm, "    ")}` : WITHHELD;
   return Object.assign(new Error(`${what} (exit ${res.code})`), { said });
 }
 
-/** The error's message with what wrangler said under it, when it carries that. */
-const withSaid = (message, err) => (err.said ? `${message}\n  wrangler said (row values withheld):\n${err.said.replace(/^/gm, "    ")}` : message);
+/** The error's message with its `said` under it, when it carries that. */
+const withSaid = (message, err) => (err.said ? `${message}\n  ${err.said}` : message);
 
-/** Runs SQL and returns the rows of all its statements, in order. */
-function query(ctx, configPath, environment, database, sql) {
+/**
+ * Runs SQL and returns the rows of all its statements, in order. `quiet` withholds wrangler's own
+ * words from the error, for the steps that handle real rows.
+ */
+function query(ctx, configPath, environment, database, sql, { quiet = false } = {}) {
   const res = wrangler(ctx, configPath, environment, ["d1", "execute", database, "--json", "--command", sql]);
   let parsed = null;
   try {
@@ -111,7 +116,7 @@ function query(ctx, configPath, environment, database, sql) {
   if (res.code !== 0 || !Array.isArray(parsed)) {
     const error = parsed?.error;
     const said = [error?.text, ...(error?.notes ?? []).map((note) => note.text)].filter(Boolean).join(" ") || res.stderr.trim() || `exit ${res.code}`;
-    throw new Error(`wrangler d1 execute on "${database}" failed: ${publicWords(ctx, said).replace(/\n/g, " ")}`);
+    throw new Error(`wrangler d1 execute on "${database}" failed${quiet ? ` (${WITHHELD})` : `: ${masked(ctx, said)}`}`);
   }
   return parsed.flatMap((set) => set.results ?? []);
 }
@@ -121,16 +126,16 @@ function query(ctx, configPath, environment, database, sql) {
  * the two prefixes the export leaves out. Compared as text: in LIKE, `_` stands for any
  * character, so `_cf_%` would also hide a table named `acf_fields`.
  */
-function listObjects(ctx, configPath, environment, database) {
+function listObjects(ctx, configPath, environment, database, opts) {
   return query(ctx, configPath, environment, database,
-    "SELECT type, name, sql FROM sqlite_master WHERE type IN ('table', 'view') AND substr(name, 1, 7) <> 'sqlite_' AND substr(name, 1, 4) <> '_cf_' ORDER BY type, name");
+    "SELECT type, name, sql FROM sqlite_master WHERE type IN ('table', 'view') AND substr(name, 1, 7) <> 'sqlite_' AND substr(name, 1, 4) <> '_cf_' ORDER BY type, name", opts);
 }
 
 /** `{ table: rows }` for every table. */
-export function tableCounts(ctx, configPath, environment, database) {
-  const tables = listObjects(ctx, configPath, environment, database).filter((o) => o.type === "table").map((o) => o.name);
+export function tableCounts(ctx, configPath, environment, database, opts) {
+  const tables = listObjects(ctx, configPath, environment, database, opts).filter((o) => o.type === "table").map((o) => o.name);
   if (tables.length === 0) return {};
-  const rows = query(ctx, configPath, environment, database, countSql(tables));
+  const rows = query(ctx, configPath, environment, database, countSql(tables), opts);
   return Object.fromEntries(rows.map((r) => [r.name, r.n]));
 }
 
@@ -186,12 +191,12 @@ async function verifiedPairs(ctx, config) {
  * table that references it. Tables that reference each other in a cycle need the PRAGMA.
  */
 function emptyDatabase(ctx, configPath, database) {
-  const objects = listObjects(ctx, configPath, PREPROD, database);
+  const objects = listObjects(ctx, configPath, PREPROD, database, { quiet: true });
   if (objects.length === 0) return;
   const parents = new Map(objects.map((o) => [o, o.type === "table" ? referencedTables(o.sql ?? "") : new Set()]));
   const tables = dependenciesFirst(objects.filter((o) => o.type === "table"), (table, other) => parents.get(other).has(fold(table.name)));
   const drops = [...tables, ...objects.filter((o) => o.type === "view")].map((o) => `DROP ${o.type === "view" ? "VIEW" : "TABLE"} IF EXISTS ${ident(o.name)}`);
-  query(ctx, configPath, PREPROD, database, ["PRAGMA defer_foreign_keys = on", ...drops].join("; "));
+  query(ctx, configPath, PREPROD, database, ["PRAGMA defer_foreign_keys = on", ...drops].join("; "), { quiet: true });
 }
 
 /**
@@ -199,7 +204,7 @@ function emptyDatabase(ctx, configPath, database) {
  * with as many rows as it inserts. Returns the twin's `{ table: rows }`.
  */
 function checkCopy(ctx, configPath, database, expected) {
-  const copied = tableCounts(ctx, configPath, PREPROD, database);
+  const copied = tableCounts(ctx, configPath, PREPROD, database, { quiet: true });
   const tables = Object.keys(copied).length;
   if (tables !== expected.tables) throw new Error(`the copy in "${database}" has ${tables} table(s), the export has ${expected.tables}`);
   const wrong = [...new Set([...Object.keys(expected.rows), ...Object.keys(copied)])].sort().filter((t) => copied[t] !== (expected.rows[t] ?? 0));
@@ -228,11 +233,11 @@ function seedDatabase(ctx, configPath, { source, target }, cloneDir) {
       const imported = wrangler(ctx, configPath, PREPROD, ["d1", "execute", target.name, "--yes", "--file", dump]);
       if (imported.code !== 0) throw wranglerFailed(ctx, `importing the copy into "${target.name}" failed`, imported);
       counts = checkCopy(ctx, configPath, target.name, expected);
-      checkForeignKeys(ctx, configPath, PREPROD, target.name, (tables) => `in the copy (in ${tables})`);
+      checkForeignKeys(ctx, configPath, PREPROD, target.name, (tables) => `in the copy (in ${tables})`, { quiet: true });
       if (existsSync(afterSeed)) {
         const cleared = wrangler(ctx, configPath, PREPROD, ["d1", "execute", target.name, "--yes", "--file", afterSeed]);
         if (cleared.code !== 0) throw wranglerFailed(ctx, `${AFTER_SEED_FILE} failed on "${target.name}"`, cleared);
-        counts = tableCounts(ctx, configPath, PREPROD, target.name);
+        counts = tableCounts(ctx, configPath, PREPROD, target.name, { quiet: true });
       }
     } catch (err) {
       try {
@@ -251,8 +256,8 @@ function seedDatabase(ctx, configPath, { source, target }, cloneDir) {
 }
 
 /** Fails on any row of `PRAGMA foreign_key_check`; `state` says what is true of the migrations by then. */
-function checkForeignKeys(ctx, configPath, environment, database, state) {
-  const violations = query(ctx, configPath, environment, database, "PRAGMA foreign_key_check");
+function checkForeignKeys(ctx, configPath, environment, database, state, opts) {
+  const violations = query(ctx, configPath, environment, database, "PRAGMA foreign_key_check", opts);
   if (violations.length === 0) return;
   const tables = [...new Set(violations.map((v) => v.table))].join(", ");
   throw new Error(`"${database}" has ${violations.length} foreign-key violation(s) ${state(tables)}`);
@@ -313,7 +318,7 @@ export async function migrateConfig(ctx, loaded, { environment, cloneDir, done }
     }
     const before = tableCounts(ctx, loaded.path, environment, database.name);
     const res = wrangler(ctx, loaded.path, environment, ["d1", "migrations", "apply", database.name]);
-    if (res.code !== 0) throw new Error(`wrangler d1 migrations apply on "${database.name}" failed (exit ${res.code}):\n${masked(ctx, (res.stderr.trim() || res.stdout.trim()).split("\n").slice(-MAX_LINES).join("\n"))}`);
+    if (res.code !== 0) throw new Error(`wrangler d1 migrations apply on "${database.name}" failed (exit ${res.code}):\n${masked(ctx, (res.stderr.trim() || res.stdout.trim()).split("\n").slice(-12).join("\n"))}`);
     checkForeignKeys(ctx, loaded.path, environment, database.name,
       (tables) => `after the migration (in ${tables}); it was applied and is NOT rolled back — restore to the bookmark above, or fix forward`);
     const after = tableCounts(ctx, loaded.path, environment, database.name);

@@ -92,13 +92,20 @@ export const fold = (name) => name.replace(/[A-Z]/g, (c) => c.toLowerCase());
 
 /**
  * `items` ordered so that each comes after every other item it `waitsOn(item, other)`, and
- * otherwise as given. Where items wait on each other in a cycle, the first of them goes next.
+ * otherwise as given. When every item left waits, the first one in a cycle that waits on nothing
+ * outside that cycle goes next, so an item that only waits on a cycle still comes after it.
  */
 export function dependenciesFirst(items, waitsOn) {
   const pending = [...items];
   const ordered = [];
+  const reachedFrom = (item) => {
+    const reached = new Set([item]);
+    for (const at of reached) for (const other of pending) if (waitsOn(at, other)) reached.add(other);
+    return reached;
+  };
   while (pending.length > 0) {
-    const next = pending.find((item) => !pending.some((other) => other !== item && waitsOn(item, other))) ?? pending[0];
+    const next = pending.find((item) => !pending.some((other) => other !== item && waitsOn(item, other)))
+      ?? pending.find((item) => [...reachedFrom(item)].every((other) => reachedFrom(other).has(item)));
     pending.splice(pending.indexOf(next), 1);
     ordered.push(next);
   }
