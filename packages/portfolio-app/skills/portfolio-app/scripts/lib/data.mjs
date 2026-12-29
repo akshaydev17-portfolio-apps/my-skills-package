@@ -15,7 +15,7 @@
 //      as the seed does (a column declared as not an address is held to its shape instead),
 //      and prove the contact columns; also when a migration
 //      failed, since one before it may have been applied (unless the seed did not find a
-//      declared column: then a failed migration empties the database at once)
+//      declared contact column: then a failed migration empties the database at once)
 //   5. `PRAGMA foreign_key_check` must come back empty; it runs when nothing was pending too,
 //      so re-running a step that failed on it fails again
 //   6. print which tables' row counts the migration changed: their names, never a count
@@ -35,7 +35,7 @@
 // may delete rows.
 // The contact columns come first of all, so the copy holds other people's addresses for as
 // short a time as a separate step allows. A seed copies prod's schema, and the declaration is
-// the repo's: a declared column the copy does not have fails a seed on its own. Only migrate
+// the repo's: a declared contact column the copy does not have fails a seed on its own. Only migrate
 // goes on, since it applies the pending migrations and then replaces and proves that column in
 // the same run; if anything fails before that, it empties the twin. For those two steps seed
 // prints one yes/no line per column and nothing else: no count, no value. For the check it

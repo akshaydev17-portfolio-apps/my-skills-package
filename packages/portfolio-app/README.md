@@ -1006,7 +1006,7 @@ wrong id pasted into `env.preprod` stops there, not at a dropped table.
    after the migrations, redacts the free-text columns and scans every other column for an email
    address, also when a migration failed, since one before it may have been applied; if any of these fails, the database
    is emptied. A failed migration empties it without that proof when the seed did not find a
-   declared column;
+   declared contact column;
 5. runs `PRAGMA foreign_key_check` and fails if it returns a row, saying that the migration
    was applied and is not rolled back. The check runs when nothing was pending too, so
    re-running a failed job does not pass over the violation;
@@ -1338,7 +1338,8 @@ follows from that rule:
 | a declared contact column | not scanned: it has the strict proof |
 | a column declared as not an address | read in the same pass, and held to its [shape](#the-shape-not-an-address) in place of the two patterns: every value of it would be a finding to them |
 
-The log gets the one line above for all these columns: not which free-text column held an
+The log gets the one line above for all these columns, and one more for each column declared as
+not an address ([The shape](#the-shape-not-an-address)): not which free-text column held an
 address, and not how many, on a public repo or a private one. The tool cannot tell them apart in a way that lasts. GitHub gives a run
 no variable for it, and a private repository that is made public shows the logs of its earlier
 runs to everyone ("Actions history and logs will be visible to everyone", GitHub's page on
@@ -1581,7 +1582,7 @@ holds real addresses under another name, and the tool cannot tell the three apar
   well, anything that fails before that proof (a query, the
   migration, a check) empties the twin, and no Time Travel bookmark is printed: restoring to it
   would bring the unreplaced addresses back. Fix the migration and run `migrate` again, which
-  seeds afresh. The twin is emptied too for a declared column that was
+  seeds afresh. The twin is emptied too for a declared contact column that was
   found neither by the seed nor after the migrations: a misspelt declaration never passes.
 
 **After the migrations there are the redaction, the scan and two proofs.** `migrate --env preprod` runs them straight after the
