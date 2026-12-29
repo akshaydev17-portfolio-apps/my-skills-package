@@ -126,7 +126,7 @@ test("a version is higher than every version the environment has recorded, and a
   assert.equal(live.record().releases[1].version_at, "2027-01-14T09:00:00Z", "the version's day is the day it was first recorded");
 });
 
-test("once an environment has a version, a release with notes needs one; one without notes does not, and before any version nothing changes", async () => {
+test("once an environment has a version, every release needs one, with notes or without; before any version nothing changes", async () => {
   const world = flagsWorld();
   const live = side(world, "production");
   // Before any version: a note with no version, as always.
@@ -135,15 +135,16 @@ test("once an environment has a version, a release with notes needs one; one wit
   await ok(live.release(SHA_B, ["--version", "v1.0.0", "--note", "From B."], { now: DAY_2 }));
   live.runs(SHA_C);
   const before = live.values();
-  await refused(live.release(SHA_C, ["--note", "From C."]), 1, /✗ live has recorded its releases by version since v1\.0\.0, so a release with notes needs one: --version vX\.Y\.Z, higher than v1\.0\.0/);
+  for (const extra of [["--note", "From C."], [], ["--flag", "bill-search"]]) {
+    await refused(live.release(SHA_C, extra), 1, /✗ live has recorded its releases by version since v1\.0\.0, so a release needs one: --version vX\.Y\.Z, higher than v1\.0\.0/);
+  }
   assert.equal(live.values(), before);
-  const bare = await ok(live.release(SHA_C, [], { now: DAY_3 }));
-  assert.doesNotMatch(bare.out, /version:/);
-  assert.equal(live.record().releases[2].version, undefined);
-  assert.equal(live.record().live, SHA_C);
-  // It can be given its version afterwards, with its notes.
-  await ok(live.release(SHA_C, ["--version", "v1.1.0", "--note", "From C."], { now: DAY_3 + 60_000 }));
-  assert.deepEqual((await read(live)).map(([heading]) => heading), ["v1.1.0 · 2 February 2027", "v1.0.0 · 14 January 2027", "30 December 2026"]);
+  // A feature that goes on with the release is under the release's version.
+  await ok(live.release(SHA_C, ["--version", "v1.1.0", "--flag", "bill-search"], { now: DAY_3 }));
+  assert.deepEqual(await read(live), [["v1.1.0 · 2 February 2027", [SEARCH]], ["v1.0.0 · 14 January 2027", ["From B."]], ["Before v1.0.0", ["An old line."]]]);
+  // It has its version now, so recording it again needs none.
+  await ok(live.release(SHA_C, ["--note", "From C."], { now: DAY_3 + 60_000 }));
+  assert.deepEqual((await read(live))[0], ["v1.1.0 · 2 February 2027", ["From C.", SEARCH]]);
 });
 
 test("pre-prod records a version before live does, each store keeps its own, and one commit is one version in both", async () => {
@@ -381,7 +382,7 @@ test("a line from before versions is withdrawn like any other note, and the bloc
   assert.deepEqual((await read(live)).at(-1), ["Before v1.0.0", ["MP pages open for every seat, by name."]]);
   await ok(live.withdraw("MP pages open for every seat, by name."));
   assert.deepEqual(await read(live), [["v1.0.0 · 30 December 2026", ["Added a release notes page."]]]);
-  assert.equal("before" in live.doc(), false);
+  assert.deepEqual(live.doc().before, { version: "v1.0.0", notes: [] });
 });
 
 // --- 5. a store from before versions ---------------------------------------------------------
@@ -423,11 +424,13 @@ test("a store that holds notes from before versions is served as it was: each li
   assert.deepEqual(live.doc().entries, old.notes.entries);
 });
 
-test("a store with both: versions first, the old dated lines under their days, the lines from before versions last", async () => {
+test("the first version takes every line with no version into the block before it, with no date block left and nothing recorded again by hand", async () => {
   const world = flagsWorld();
   const live = side(world, "production");
   oldStore(world);
-  await ok(live.before(["The atlas opened with three states."], undefined, { now: DAY_1 }));
+  // The last of these is an old release's note too: it is shown once, where it was recorded for the block.
+  await ok(live.before(["The atlas opened with three states.", "Every state's bills are listed."], undefined, { now: DAY_1 }));
+  const BEFORE = ["The atlas opened with three states.", "Every state's bills are listed.", SEARCH, "MP pages open for every seat."];
   live.runs(SHA_B);
   await ok(live.release(SHA_B, ["--version", "v1.0.0", "--note", "Added a release notes page."], { now: DAY_2 }));
   live.runs(SHA_C);
@@ -437,28 +440,25 @@ test("a store with both: versions first, the old dated lines under their days, t
     entries: [
       { version: "v1.1.0", date: "2027-02-02", note: "From C." },
       { version: "v1.0.0", date: "2027-01-14", note: "Added a release notes page." },
-      { date: "2026-12-22", note: SEARCH },
-      { date: "2026-12-20", note: "MP pages open for every seat." },
-      { date: "2026-12-10", note: "Every state's bills are listed." },
     ],
-    before: { version: "v1.0.0", notes: ["The atlas opened with three states."] },
+    before: { version: "v1.0.0", notes: BEFORE },
     updated: "2027-02-02T09:00:00Z",
   });
   assert.deepEqual(await read(live), [
     ["v1.1.0 · 2 February 2027", ["From C."]],
     ["v1.0.0 · 14 January 2027", ["Added a release notes page."]],
-    ["22 December 2026", [SEARCH]],
-    ["20 December 2026", ["MP pages open for every seat."]],
-    ["10 December 2026", ["Every state's bills are listed."]],
-    ["Before v1.0.0", ["The atlas opened with three states."]],
+    ["Before v1.0.0", BEFORE],
   ]);
-  // The old releases keep their place in the record, with no version; the old feature line has none either.
+  // A feature's old line still goes with its switch, and an old note can still be withdrawn.
+  await ok(run(world, ["flags", "off", "--env", "production", "--flag", "bill-search", "--by", "first-mate", "--word", "off"], { now: DAY_3 + 60_000 }));
+  await ok(live.withdraw("MP pages open for every seat."));
+  assert.deepEqual((await read(live)).at(-1), ["Before v1.0.0", BEFORE.slice(0, 2)]);
+  // The old releases keep their place in the record, with no version.
   assert.deepEqual(live.record().releases.map((r) => r.version ?? null), [null, null, "v1.0.0", "v1.1.0"]);
-  assert.equal(live.doc().entries.find((e) => e.flag === "bill-search").version, undefined);
   assert.equal(JSON.stringify(await live.page()).includes("A line taken back."), false);
 
   // Rolled back past the first version, to a release that has none: v1.0.0 was released and its
-  // tag stays, so what came before it is still headed by it, after the old days.
+  // tag stays, so what came before it is still headed by it.
   const past = flagsWorld();
   const back = side(past, "production");
   oldStore(past);
@@ -467,12 +467,12 @@ test("a store with both: versions first, the old dated lines under their days, t
   await ok(back.release(SHA_B, ["--version", "v1.0.0", "--note", "Added a release notes page."], { now: DAY_2 }));
   back.runs(SHA_A);
   await ok(back.rolledBack(SHA_A, BROKEN, { now: DAY_3 }));
-  assert.deepEqual(await read(back), [
-    ["22 December 2026", [SEARCH]],
-    ["20 December 2026", ["MP pages open for every seat."]],
-    ["10 December 2026", ["Every state's bills are listed."]],
-    ["Before v1.0.0", ["The atlas opened with three states."]],
-  ]);
+  const OLD = ["The atlas opened with three states.", SEARCH, "MP pages open for every seat.", "Every state's bills are listed."];
+  assert.deepEqual(await read(back), [["Before v1.0.0", OLD]]);
+  // A switch turned on while that release is live has no version to be under: its line joins the block.
+  await ok(back.on(["mp-attendance"], { now: DAY_3 + 60_000 }));
+  await served(back);
+  assert.deepEqual(await read(back), [["Before v1.0.0", [OLD[0], ATTENDANCE, ...OLD.slice(1)]]]);
 
   // An old release given its version later takes its old notes into that version's block.
   const again = flagsWorld();
@@ -481,9 +481,89 @@ test("a store with both: versions first, the old dated lines under their days, t
   await ok(there.release(SHA_A, ["--version", "v1.0.0", "--note", "Added a release notes page."], { now: DAY_2 }));
   assert.deepEqual(await read(there), [
     ["v1.0.0 · 14 January 2027", ["Added a release notes page.", "MP pages open for every seat."]],
-    ["22 December 2026", [SEARCH]],
-    ["10 December 2026", ["Every state's bills are listed."]],
+    ["Before v1.0.0", [SEARCH, "Every state's bills are listed."]],
   ]);
+});
+
+// --- a preview that moves --------------------------------------------------------------------
+
+const PAGE = "Added a release notes page.";
+
+test("pre-prod's newest version moves to a newer commit while live has not recorded it: the older commit's notes under it go, and it keeps its place", async () => {
+  const world = flagsWorld();
+  const preprod = side(world, "preprod");
+  preprod.runs(SHA_A);
+  // A was recorded before it had a version, with a note of its own from then.
+  await ok(preprod.release(SHA_A, ["--note", "An old line."], { now: DAY_1 }));
+  await ok(preprod.release(SHA_A, ["--version", "v1.0.0", "--note", PAGE, "--note", "Only true of A."], { now: DAY_2 }));
+  await ok(preprod.on(["bill-search"], { now: DAY_2 + 60_000 }));
+  preprod.runs(SHA_B);
+  const moved = await ok(preprod.release(SHA_B, ["--version", "v1.0.0", "--note", PAGE], { now: DAY_3 }));
+  assert.match(moved.out, /version: v1\.0\.0 \(moved from a{40}, whose notes under it are withdrawn/);
+  assert.match(moved.out, /no longer served: Added a release notes page\.\n {2}no longer served: Only true of A\./);
+  assert.deepEqual(logEntries(world, PREPROD_STORE).at(-1).withdrawn, [PAGE, "Only true of A."]);
+  await served(preprod);
+  assert.deepEqual(await read(preprod), [["v1.0.0 · 2 February 2027", [PAGE, SEARCH]], ["Before v1.0.0", ["An old line."]]]);
+
+  const [a, b] = preprod.record().releases;
+  assert.deepEqual([a.sha, a.version, a.version_at, b.sha, b.version, b.version_at], [SHA_A, undefined, undefined, SHA_B, "v1.0.0", "2027-02-02T09:00:00Z"]);
+  assert.deepEqual(a.notes.map((n) => n.withdrawn?.why ?? null), [`v1.0.0 moved to ${SHA_B}`, `v1.0.0 moved to ${SHA_B}`, null]);
+  // Pre-prod back on A: its withdrawn notes do not come back, under any heading.
+  preprod.runs(SHA_A);
+  await ok(preprod.rolledBack(SHA_A, [], { now: DAY_3 + 60_000 }));
+  assert.deepEqual(await read(preprod), [["Before v1.0.0", [SEARCH, "An old line."]]]);
+  // The version moves only to a newer commit.
+  await refused(preprod.release(SHA_A, ["--version", "v1.0.0"]), 1, /✗ v1\.0\.0 is not higher than v1\.0\.0, the last version recorded in pre-prod/);
+});
+
+test("notes a rollback had withdrawn stay withdrawn when their version moves away", async () => {
+  const world = flagsWorld();
+  const preprod = side(world, "preprod");
+  preprod.runs(SHA_A);
+  await ok(preprod.release(SHA_A, ["--version", "v1.0.0", "--note", "From A."], { now: DAY_1 }));
+  preprod.runs(SHA_B);
+  await ok(preprod.release(SHA_B, ["--version", "v1.1.0", "--note", "From B."], { now: DAY_2 }));
+  preprod.runs(SHA_A);
+  await ok(preprod.rolledBack(SHA_A, [], { now: DAY_2 + 60_000 }));
+  preprod.runs(SHA_C);
+  await ok(preprod.release(SHA_C, ["--version", "v1.1.0", "--note", "From C."], { now: DAY_3 }));
+  preprod.runs(SHA_B);
+  await ok(preprod.rolledBack(SHA_B, [], { now: DAY_3 + 60_000 }));
+  assert.deepEqual(await read(preprod), [["v1.0.0 · 30 December 2026", ["From A."]]]);
+});
+
+test("a version does not move on pre-prod once live recorded it, nor a lower one, nor when live's record cannot be read, and on live it never moves", async () => {
+  const world = flagsWorld();
+  const preprod = side(world, "preprod");
+  const live = side(world, "production");
+  preprod.runs(SHA_A);
+  await ok(preprod.release(SHA_A, ["--version", "v1.0.0", "--note", PAGE], { now: DAY_1 }));
+  preprod.runs(SHA_B);
+  const refusesB = async (version, message) => {
+    const before = preprod.values();
+    await refused(preprod.release(SHA_B, ["--version", version, "--note", "From B."]), 1, message);
+    assert.equal(preprod.values(), before, "a refusal writes nothing");
+  };
+
+  // Live's record is not a release record: whether live holds the version is not known.
+  world.site.kv.values[LIVE_STORE].releases = JSON.stringify({ changed: "by hand" });
+  await refusesB("v1.0.0", /✗ v1\.0\.0 is recorded in pre-prod on a{40}, and it moves to another commit only while live has not recorded it: live's release record could not be read/);
+  delete world.site.kv.values[LIVE_STORE].releases;
+
+  await ok(live.release(SHA_A, ["--version", "v1.0.0", "--note", PAGE], { now: DAY_2 }));
+  await refusesB("v1.0.0", /✗ live has recorded a{40} as v1\.0\.0, so it no longer moves to another commit in pre-prod: this release needs a version higher than v1\.0\.0/);
+
+  // The next version is previewed on B. It may move; the one below it may not.
+  await ok(preprod.release(SHA_B, ["--version", "v1.1.0", "--note", "From B."], { now: DAY_2 }));
+  preprod.runs(SHA_C);
+  const before = preprod.values();
+  await refused(preprod.release(SHA_C, ["--version", "v1.0.0"]), 1, /✗ v1\.0\.0 is not higher than v1\.1\.0, the last version recorded in pre-prod/);
+  assert.equal(preprod.values(), before);
+  await ok(preprod.release(SHA_C, ["--version", "v1.1.0", "--note", "From C."], { now: DAY_3 }));
+  assert.deepEqual(await read(preprod), [["v1.1.0 · 2 February 2027", ["From C."]], ["v1.0.0 · 30 December 2026", [PAGE]]]);
+
+  live.runs(SHA_C);
+  await refused(live.release(SHA_C, ["--version", "v1.0.0"]), 1, /✗ v1\.0\.0 is not higher than v1\.0\.0, the last version recorded in live/);
 });
 
 // --- a feature's line ------------------------------------------------------------------------

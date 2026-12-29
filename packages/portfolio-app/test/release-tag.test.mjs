@@ -15,7 +15,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { main } from "../skills/portfolio-app/scripts/portfolio-app.mjs";
 import { worker, workerVersion } from "./preprod-helpers.mjs";
-import { DECLARED, LIVE_STORE, REPO, cli, flagsJson, flagsWorld, isWrite, stored, wranglerText, writeConfig } from "./flags-helpers.mjs";
+import { createFlagsProvider } from "../skills/portfolio-app/reader/flags-provider.mjs";
+import { DECLARED, LIVE_STORE, PREPROD_STORE, REPO, cli, flagsJson, flagsWorld, isWrite, stored, wranglerText, writeConfig } from "./flags-helpers.mjs";
 
 const IDENTITY = { GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.invalid" };
 const ENV = { ...process.env, ...IDENTITY, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null" };
@@ -123,6 +124,51 @@ test("release-tag creates the tag at the released commit once pre-prod has recor
   const again = await tag(world, repo, repo.third, "v1.0.0");
   assert.equal(again.code, 0, again.out);
   assert.match(again.out, /✓ recorded as v1\.0\.0 in live and in pre-prod$/m);
+});
+
+/** What a visitor reads on an environment's page: `[heading, notes]` for each block. */
+async function page(world, storeId) {
+  const provider = createFlagsProvider({ declared: JSON.parse(flagsJson(DECLARED)), memoMs: 0, store: { get: async (key) => stored(world, storeId, key) } });
+  return (await provider.releaseNoteBlocks()).map((b) => [b.heading, b.notes]);
+}
+
+test("a first version previewed on one commit is released, tagged and recorded on the commit with the fix", async () => {
+  const repo = repository();
+  const [a, b] = [repo.second, repo.third];
+  const world = appOn(repo.first);
+  const earlier = ["Every state's bills are listed.", "The map loads faster."];
+  const before = async (environment) => {
+    const r = await tool(world, repo, ["flags", "before-notes", "--env", environment, ...earlier.flatMap((line) => ["--note", line]), "--by", "first-mate", ...(environment === "production" ? ["--word", "release it"] : [])]);
+    assert.equal(r.code, 0, r.out);
+  };
+
+  // The preview at A, which the owner reads and wants fixed.
+  runs(world, "preprod", a);
+  await before("preprod");
+  await record(world, repo, "preprod", a, "v1.0.0", ["--note", "Added a page."]);
+  assert.deepEqual(await page(world, PREPROD_STORE), [["v1.0.0 · 20 January 2027", ["Added a page."]], ["Before v1.0.0", earlier]]);
+  // The fix is B, still v1.0.0.
+  runs(world, "preprod", b);
+  await record(world, repo, "preprod", b, "v1.0.0", ["--note", "Added a release notes page."]);
+  assert.deepEqual(await page(world, PREPROD_STORE), [["v1.0.0 · 20 January 2027", ["Added a release notes page."]], ["Before v1.0.0", earlier]]);
+
+  // A gave the version up: were live to run it, it would get no tag.
+  runs(world, "production", a);
+  const old = await tag(world, repo, a, "v1.0.0");
+  assert.equal(old.code, 1, old.out);
+  assert.match(old.out, /✗ no release record holds/);
+  assert.deepEqual(originTags(repo), {});
+
+  // The release of B: the tag, made in the release job, then live's record.
+  runs(world, "production", b);
+  const done = await tag(world, repo, b, "v1.0.0");
+  assert.equal(done.code, 0, done.out);
+  assert.deepEqual(originTags(repo), { "v1.0.0": b });
+  await before("production");
+  await record(world, repo, "production", b, "v1.0.0", ["--note", "Added a release notes page."]);
+  assert.deepEqual(await page(world, LIVE_STORE), [["v1.0.0 · 20 January 2027", ["Added a release notes page."]], ["Before v1.0.0", earlier]]);
+  assert.equal((await tag(world, repo, b, "v1.0.0")).code, 0);
+  assert.deepEqual(originTags(repo), { "v1.0.0": b });
 });
 
 test("release-tag from the fleet's machine, after live alone recorded the version, creates the tag", async () => {

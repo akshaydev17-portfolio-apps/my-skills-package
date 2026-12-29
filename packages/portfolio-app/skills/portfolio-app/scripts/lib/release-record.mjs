@@ -10,22 +10,14 @@
 //
 // The first `version` is the document's format. A release's `version` is its own, "v1.0.0", with
 // `version_at`, when this environment first recorded it; a release recorded before the app had
-// versions has neither. `before` holds the lines that belong to no release and no date: what
-// changed before the first version. It is absent until one is recorded.
+// versions has neither, and so has a pre-prod release whose version moved to a newer commit.
+// `before` holds the lines that belong to no release and no date: what changed before the first
+// version. It is absent until one is recorded.
 //
 // "Earlier" and "later" are this list's order, never git's.
 
+import { compareVersions, isVersion } from "../../reader/flags-provider.mjs";
 import { RELEASES_KEY, readKey } from "./flags-store.mjs";
-
-/** A release's version: `v`, three plain numbers, two dots, and nothing else. */
-export const VERSION = /^v(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})$/;
-export const isVersion = (text) => typeof text === "string" && VERSION.test(text);
-const parts = (version) => VERSION.exec(version).slice(1).map(Number);
-/** Below zero when `a` is the lower version, above when it is the higher. Numbers are compared as numbers: v1.10.0 is above v1.9.0. */
-export function compareVersions(a, b) {
-  const [x, y] = [parts(a), parts(b)];
-  return x[0] - y[0] || x[1] - y[1] || x[2] - y[2];
-}
 
 export const emptyRecord = () => ({ version: 1, live: null, releases: [] });
 
@@ -41,7 +33,9 @@ const versionsOf = (record) => record.releases.map((r) => r.version).filter(isVe
 
 /** The version `sha` was recorded with, or null. */
 export const versionOf = (record, sha) => record.releases.find((r) => r.sha === sha)?.version ?? null;
-/** The highest version the record holds, live or rolled back, or null. A version is never given twice: its tag cannot be moved. */
+/** The commit recorded with `version`, or null. */
+export const holderOf = (record, version) => record.releases.find((r) => r.version === version)?.sha ?? null;
+/** The highest version the record holds, live or rolled back, or null. */
 export const lastVersion = (record) => versionsOf(record).at(-1) ?? null;
 /** The first version this environment ever recorded, or null while it has none. The lines from before versions are headed with it. */
 export const firstVersion = (record) => versionsOf(record)[0] ?? null;
@@ -61,13 +55,14 @@ export function recordProblem(record, { sha, rollback, where }) {
  * null when it can:
  *   - a release keeps the version it was first recorded with;
  *   - a new version is higher than every version the record holds, the rolled-back ones included;
- *   - once the record holds a version, a release that brings notes has one too.
+ *   - once the record holds a version, every release recorded has one.
+ * The one exception to the second is a preview that moves: see movesFrom.
  */
-export function versionProblem(record, { sha, version, notes = [], where }) {
+export function versionProblem(record, { sha, version, where }) {
   const own = versionOf(record, sha);
   const last = lastVersion(record);
   if (version === undefined) {
-    if (!own && last && notes.length > 0) return `${where} has recorded its releases by version since ${firstVersion(record)}, so a release with notes needs one: --version vX.Y.Z, higher than ${last}`;
+    if (!own && last) return `${where} has recorded its releases by version since ${firstVersion(record)}, so a release needs one: --version vX.Y.Z, higher than ${last}`;
     return null;
   }
   if (own) return own === version ? null : `${sha} is recorded in ${where} as ${own}, and a release keeps the version it was recorded with`;
@@ -76,15 +71,42 @@ export function versionProblem(record, { sha, version, notes = [], where }) {
 }
 
 /**
+ * The commit pre-prod's newest version would move from if `sha` were recorded under it, or null
+ * when that is not what recording it does. Pre-prod's page is a preview: until live records the
+ * version, a newer commit may take it over. Whether live has is for the caller to ask.
+ */
+export function movesFrom(record, { sha, version }) {
+  if (version === undefined || version !== lastVersion(record) || versionOf(record, sha)) return null;
+  const from = holderOf(record, version);
+  const position = positionOf(record, sha);
+  return position === -1 || position > positionOf(record, from) ? from : null;
+}
+
+/**
+ * `release` without its version. The notes recorded under it are withdrawn for good, those a
+ * rollback had withdrawn included; notes from before it had the version stay. Each note that was
+ * served until now is added to `withdrawn`.
+ */
+function withoutVersion({ version: _version, version_at: since, ...release }, { withdrawn, ...how }) {
+  return { ...release, notes: release.notes.map((n) => {
+    if (n.at < since || n.withdrawn?.with === "note") return n;
+    if (!n.withdrawn) withdrawn.push(n.note);
+    return { ...n, withdrawn: { ...how, with: "note" } };
+  }) };
+}
+
+/**
  * The record once `sha` is live: `{ record, withdrawn, restored }`, the last two the notes that
  * stop and start being served. The notes of every later release are withdrawn. `sha`'s own notes
  * are served again if a rollback had withdrawn them, and `notes` are added to them. `version` is
- * given to a release that has none yet (versionProblem says when it may be).
+ * given to a release that has none yet (versionProblem and movesFrom say when it may be), and
+ * taken from the release that held it.
  */
 export function goLive(record, { sha, notes = [], version, why, at, entry }) {
   const withdrawn = [];
   const restored = [];
-  const releases = positionOf(record, sha) === -1 ? [...record.releases, { sha, at, notes: [] }] : record.releases;
+  const held = record.releases.map((r) => (version && r.version === version && r.sha !== sha ? withoutVersion(r, { withdrawn, at, why: `${version} moved to ${sha}`, entry }) : r));
+  const releases = positionOf(record, sha) === -1 ? [...held, { sha, at, notes: [] }] : held;
   const position = releases.findIndex((r) => r.sha === sha);
   const next = releases.map((release, i) => {
     if (i < position) return release;

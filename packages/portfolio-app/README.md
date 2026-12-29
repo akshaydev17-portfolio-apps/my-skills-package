@@ -1950,7 +1950,7 @@ version cut after `v6.0.0`
 ([The release record and the release-notes page](#the-release-record-and-the-release-notes-page)).
 By RELEASING.md's rule that is a major version, because a command refuses what it did not refuse
 before: once an environment has recorded a release with a version, `flags release` there refuses
-a release that brings notes and no `--version`. The new action (`release-tag`), the new command
+a commit that has no version when no `--version` is given. The new action (`release-tag`), the new command
 (`flags before-notes`) and the new flag (`--version`) would by themselves be a minor. The
 version's number is set when it is cut: `v7.0.0` if no other major change is cut before it.
 
@@ -2121,7 +2121,7 @@ What a store holds:
 | key | what | who reads it |
 |---|---|---|
 | `state` | `{ "version": 1, "flags": { "<name>": { "on": true, "since": "<time>", "entry": "<log id>" } }, "updated": "<time>" }` | the Workers, through the reader; the tool |
-| `release-notes` | the document behind the release-notes page: each line with its day and, for a release that has a version, that version and its day; the lines from before versions, once a first version heads them | the Workers, through the reader; the tool |
+| `release-notes` | the document behind the release-notes page: each line with its day and, for a release that has a version, that version and its day; once there is a first version, that version and the lines from before versions | the Workers, through the reader; the tool |
 | `releases` | the release record: every release in the order it was first recorded, its version if it has one, its notes (a withdrawn one with when and why), which release is live, and the lines from before versions | the tool |
 | `log/<time>-<id>` | one entry for each flip, recorded check, release, rollback, withdrawn note and set of lines from before versions, written once | the tool |
 | `checks/<commit>` | pre-prod's store only: the checks recorded for that commit, each with when, by whom, which checks, the run's address and the switches that were on | the tool, before a switch goes on in live and in `flags report` |
@@ -2558,9 +2558,10 @@ that environment recorded it: `v1.0.0 · 30 December 2026`.
 | refused | why |
 |---|---|
 | a `--version` that is not `vX.Y.Z` (exit 2, before anything is read) | one form, so a version, its tag and its heading are the same text |
-| a version that is not higher than every version that environment has recorded, the versions of releases that were rolled back included | a version is given once, and its tag cannot be moved |
+| a version that is not higher than every version that environment has recorded, the versions of releases that were rolled back included | a version is given once, and its tag cannot be moved. On pre-prod alone, [a preview may move](#a-preview-that-moves) |
+| on pre-prod, the newest version on a newer commit, when live's record holds that version on any commit or cannot be read | live has released it, or may have |
 | another version for a commit that already has one | a release keeps the version it was first recorded with. Recorded again, with the same `--version` or with none, it is that version still |
-| notes and no `--version`, once that environment has recorded a version | every block of the page then has a version to head it. A release with no notes may still be recorded without one, and takes its version later, with its first notes |
+| a commit that has no version in the record and no `--version`, with notes or without, once that environment has recorded a version | a release also brings features' lines, so every release after the first version has one of its own to put them under |
 | a version for a commit that the other environment recorded under another version | one commit is one version, in pre-prod and in live. If the other environment's record cannot be read, the command says so on a `!` line and records |
 
 Until an environment records its first version, none of this applies: a release is recorded
@@ -2571,6 +2572,22 @@ The two environments keep separate records, so **pre-prod records a version befo
 commit, puts the block on pre-prod's page for the owner to read before the release. Each
 environment heads the block with the day it recorded the version itself, so pre-prod's page shows
 the day of the preview and live's the day the release was recorded.
+
+<a id="a-preview-that-moves"></a>
+**A preview that moves.** If the owner asks for a fix after reading pre-prod's page, the commit
+with the fix is recorded there under the same version:
+`flags release --env preprod --sha <the new commit> --version v1.0.0 --note "…"`. The newest
+version pre-prod has recorded moves to a newer commit in this way as long as live's record does
+not hold it on any commit. A lower version never moves, and on live no version ever does. In the
+same write:
+
+- the older commit keeps its place in pre-prod's record, without a version;
+- the notes recorded on it under that version are withdrawn, and the command prints them. **Give
+  again, with `--note`, every line that still holds**: the new commit starts with none;
+- the version's day becomes the day it was recorded on the new commit.
+
+If live's record cannot be read, the move is refused. Pre-prod sees only what live has
+*recorded*: once a release has run, record it on live before pre-prod records another commit.
 
 **The tag.** The app's release workflow creates the tag `vX.Y.Z` on the app's repository, at the
 released commit, as its last step:
@@ -2627,7 +2644,7 @@ this tool. Without `--apply` the command prints what it would do; the action alw
 - The notes of every later release are withdrawn, as before versions. A version with no line
   left has no block.
 - The release that went away keeps its version in the record, and its tag stays where it is: the
-  version is taken. The fix is a new commit and needs a higher version; `v1.1.0` rolled back is
+  version is taken. In live the fix is a new commit and needs a higher version; `v1.1.0` rolled back is
   followed by `v1.1.1` or `v1.2.0`, never by `v1.1.0` on another commit. If the same commit is
   released again, `flags release` records it as live again under its own version, with or
   without `--version`, and its notes are served again.
@@ -2652,6 +2669,10 @@ and when a rollback goes back to or past the first one.
   pre-prod it needs none.
 - The lines are shown in the order given. A later run adds its lines after the ones already
   there, and a line that is already recorded is skipped.
+- After them, in the same block, come the lines the environment holds with no version, by
+  themselves: the notes of releases recorded before the first version, and the line of a feature
+  that is under no version. They are newest first, and a text that is already in the block is
+  not shown twice.
 - It takes no `--sha`, `--version`, `--to` or `--flag`: the lines are tied to no commit.
 - Each environment has its own: lines recorded on pre-prod are not on live's page.
 - `flags log` lists the entry, and `flags withdraw-note` takes one line back, with a reason.
@@ -2675,18 +2696,18 @@ page may then differ.
 {
   "entries": [
     { "version": "v1.1.0", "date": "2027-01-14", "note": "MP pages now show attendance figures." },
-    { "version": "v1.0.0", "date": "2026-12-30", "note": "Added a release notes page." },
-    { "date": "2026-12-20", "note": "MP pages open for every seat." }
+    { "version": "v1.0.0", "date": "2026-12-30", "note": "Added a release notes page." }
   ],
-  "before": { "version": "v1.0.0", "notes": ["Every state's bills are listed."] },
+  "before": { "version": "v1.0.0", "notes": ["Every state's bills are listed.", "MP pages open for every seat."] },
   "updated": "2027-01-14T09:00:00Z"
 }
 ```
 
 A line of a release that has a version carries `version`, and its `date` is the day that
-environment recorded the version, whenever the line itself was added. A line with no `version`
-is one recorded before versions, and its `date` is the day it was recorded. `before` is there
-only when a first version exists and there are lines for it.
+environment recorded the version, whenever the line itself was added. Every line that has no
+version is in `before`, which is there only when a first version exists and there are lines for
+it. While the environment has no version, every line is in `entries` as `{ "date", "note" }`,
+with the day it was recorded.
 
 What is in it, and what never is:
 
@@ -2709,7 +2730,8 @@ What is in it, and what never is:
 when its switch goes on: the release that turned it on, or, for a switch turned on between
 releases, the one live then. The line stays there through later releases. After a rollback past
 that version, a feature that is still on is shown under the version that is live now. When the
-release recorded as live has no version, the line is under its own day, as before versions. One limit: on pre-prod
+release recorded as live has no version (a rollback to one from before versions), the line has none
+either, and is in the block `Before vX.Y.Z`. One limit: on pre-prod
 the recorded release can be older than the commit pre-prod runs, so a switch turned on there
 before `flags release --env preprod` is shown under the older version until that release is
 recorded and brings it on.
@@ -2734,24 +2756,23 @@ everywhere:
 const blocks = await provider.releaseNoteBlocks();
 // [ { kind: "version", heading: "v1.1.0 · 14 January 2027", version: "v1.1.0", date: "2027-01-14", notes: ["…"] },
 //   { kind: "version", heading: "v1.0.0 · 30 December 2026", version: "v1.0.0", date: "2026-12-30", notes: ["…"] },
-//   { kind: "date",    heading: "20 December 2026",          version: null,     date: "2026-12-20", notes: ["…"] },
 //   { kind: "before",  heading: "Before v1.0.0",             version: "v1.0.0", date: null,         notes: ["…"] } ]
 ```
 
 The page writes each `heading` and each note as text, in that order, and works out nothing
 itself. A version's heading is the version, a space, a middle dot (U+00B7), a space, and the day
-as `D Month YYYY`. Versions come highest first. A day from before versions is placed among them
-by its date, after every version recorded on that day or later. The block from before versions
-is last. `releaseNoteBlocks` is in the provider file, exported, and also a method of the
+as `D Month YYYY`. Versions come highest first, and the block from before versions is last. An
+environment that has no version yet has one block for each day instead, newest first
+(`kind: "date"`, headed `20 December 2026`), and never both kinds. `releaseNoteBlocks` is in the provider file, exported, and also a method of the
 provider; `releaseNotes()` still returns the document above, for a page that shows `updated`.
 An app takes both by copying the provider file, as it does the reader
 ([The reader](#the-reader-an-openfeature-provider)).
 
-**A store from before versions.** Notes recorded before this version are served exactly as they
-were, each as `{ "date", "note" }`, and drawn under their own day. Nothing has to be migrated,
-and a store may hold both: `test/flags-versions.test.mjs` has one. An app that wants its old
-dated lines in the block from before versions instead withdraws each (`flags withdraw-note`) and
-records it with `flags before-notes`. An app that still has the provider file of an earlier
+**A store from before versions.** Until the environment records its first version, its notes are
+served exactly as they were, each as `{ "date", "note" }`, and drawn under their own day. When
+the first version is recorded, those lines move into the block `Before vX.Y.Z` by themselves:
+nothing is migrated and nothing is recorded again. To put some of them first, in an order of
+your own, record them with `flags before-notes`, word for word: each is still shown once. An app that still has the provider file of an earlier
 version reads the new document without error: a version's lines are shown under the day each was
 recorded, and the lines from before versions are not shown (tried under Node on 2026-12-30 with
 the file as tagged `v6.0.0`).
@@ -2773,7 +2794,10 @@ portfolio-app flags notes --env preprod
 ```
 
 The owner reads pre-prod's page: `v1.0.0 · <today>` with its line, then `Before v1.0.0` with the
-others. On the owner's word for the release, which names the version:
+others. If the owner wants a fix first, run the second command again for the new commit pre-prod
+runs, with the same version and every line that still holds
+([a preview that moves](#a-preview-that-moves)); `before-notes` is not run again. On the owner's
+word for the release, which names the version:
 
 ```sh
 gh workflow run release.yml -f sha=<commit> -f version=v1.0.0     # the app's release workflow; the input names are the app's

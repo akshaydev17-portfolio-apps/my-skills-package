@@ -46,8 +46,9 @@ import {
   shownBy, sinceLastRelease, storedOn, writeEntry,
 } from "./lib/flags.mjs";
 import { checksKey, readChecks, requiredChecks, withCheck } from "./lib/flags-checks.mjs";
-import { addBefore, beforeLines, firstVersion, goLive, holdsNote, isVersion, readRecord, recordProblem, versionOf, versionProblem, withdrawNote } from "./lib/release-record.mjs";
+import { addBefore, beforeLines, emptyRecord, firstVersion, goLive, holderOf, holdsNote, movesFrom, readRecord, recordProblem, versionOf, versionProblem, withdrawNote } from "./lib/release-record.mjs";
 import { applyReleaseTag, planReleaseTag } from "./lib/release-tag.mjs";
+import { isVersion } from "../reader/flags-provider.mjs";
 import { applyFlagStore, formatFlagStorePlan, planFlagStore, usesFlags } from "./lib/flags-bootstrap.mjs";
 import { FLAGS_FILE, emptyDeclaration, isScanned, lineProblem, parseFlagsFile, scanReads, usageFindings } from "./lib/flags-file.mjs";
 import { NOTES_KEY, readKey } from "./lib/flags-store.mjs";
@@ -237,7 +238,10 @@ feature switches (one key-value store for each app and environment; the README h
       other. The release-notes page shows the notes under the version. --version is refused
       when it is not v and three numbers, when it is not higher than every version that
       environment has recorded, and when the commit was recorded under another; once an
-      environment has a version, a release with notes is refused without one.
+      environment has a version, a commit that has none is refused without --version. On
+      pre-prod the newest version may be recorded again on a newer commit while live has not
+      recorded it: it moves there, and the notes recorded under it on the older commit are
+      withdrawn, so give them again.
   portfolio-app flags rolled-back --env <env> --to <commit> --by <name>
                           [--word "<the owner's words>" | --broken "<what broke>" --seen <what showed it>]
                           [--flag <name>…]
@@ -248,8 +252,8 @@ feature switches (one key-value store for each app and environment; the README h
   portfolio-app flags before-notes --env <env> --note "<one line>"… --by <name> [--word "<the owner's words>"]
       Records lines for what changed before the app had versions: they belong to no release
       and no date. The page shows them last, under "Before vX.Y.Z", the first version that
-      environment recorded, and not at all until it has recorded one. In production it needs
-      --word.
+      environment recorded, and not at all until it has recorded one. Lines that were recorded
+      with no version follow them in that block by themselves. In production it needs --word.
   portfolio-app flags withdraw-note --env <env> --note "<the note, word for word>" --reason "<why>" --by <name>
       Takes one recorded note off the release-notes page, a line from before versions included.
       The record keeps it, with the reason.
@@ -1031,9 +1035,10 @@ async function flagsLiveCommand(values, deps, { rollback }) {
   else if (running.doubt) problems.push(running.doubt);
   const misplaced = recordProblem(record, { sha, rollback, where });
   if (misplaced) problems.push(misplaced);
-  const unversioned = rollback ? null : versionProblem(record, { sha, version, notes, where });
+  const movedFrom = ctx.environment === PREPROD ? movesFrom(record, { sha, version }) : null;
+  const unversioned = rollback || movedFrom ? null : versionProblem(record, { sha, version, where });
   if (unversioned) problems.push(unversioned);
-  else if (version) problems.push(...await otherEnvironmentVersion(ctx, deps, { sha, version }));
+  else if (version) problems.push(...await otherEnvironmentProblems(ctx, deps, { sha, version, movedFrom }));
   if (rollback && record.live === sha && names.length > 0) problems.push(`${sha} is already the release recorded as live in ${where}, so there is no rollback to record: turn the switch on with flags on --env ${ctx.environment} ${names.map((n) => `--flag ${n}`).join(" ")}`);
   let before;
   if (problems.length === 0 && record.live && record.live !== sha) {
@@ -1059,7 +1064,7 @@ async function flagsLiveCommand(values, deps, { rollback }) {
     return 0;
   }
   const recordedAs = versionOf(record, sha) ?? version ?? null;
-  if (recordedAs) deps.log(`  version: ${recordedAs}${versionOf(record, sha) ? " (as it was recorded)" : ""}`);
+  if (recordedAs) deps.log(`  version: ${recordedAs}${versionOf(record, sha) ? " (as it was recorded)" : movedFrom ? ` (moved from ${movedFrom}, whose notes under it are withdrawn: give again, with --note, the ones that still hold)` : ""}`);
   for (const note of notes) deps.log(`  note: ${note}`);
   for (const name of plan.already) deps.log(`  = ${name}: already on`);
   for (const change of plan.changes) deps.log(`  ${change.to === "on" ? "+" : "-"} ${describeChange(change)}`);
@@ -1085,18 +1090,23 @@ function versionArg(raw) {
 /**
  * One commit is one version, in both environments: the problems of recording `sha` as
  * `version` here when the other environment's record holds it under another. A record that
- * cannot be read stops nothing, and is said.
+ * cannot be read stops nothing, and is said. A version that moves on pre-prod (`movedFrom` is
+ * the commit it leaves) is different: live must be known not to hold it on any commit.
  */
-async function otherEnvironmentVersion(ctx, deps, { sha, version }) {
+async function otherEnvironmentProblems(ctx, deps, { sha, version, movedFrom }) {
   const environment = ctx.environment === PRODUCTION ? PREPROD : PRODUCTION;
-  let other;
+  let record;
   try {
     const store = await lookupStore(ctx.cf, { repo: ctx.repo, environment, configs: ctx.configs });
-    other = store ? versionOf(await readRecord(ctx.cf, store.id), sha) : null;
+    record = store ? await readRecord(ctx.cf, store.id) : emptyRecord();
   } catch (err) {
+    if (movedFrom) return [`${version} is recorded in pre-prod on ${movedFrom}, and it moves to another commit only while live has not recorded it: live's release record could not be read (${withoutAccount(err.message)})`];
     deps.log(`! ${envName(environment)}'s release record could not be read (${withoutAccount(err.message)}), so ${version} was not compared with the version recorded there for this commit`);
     return [];
   }
+  const released = movedFrom ? holderOf(record, version) : null;
+  if (released) return [`live has recorded ${released} as ${version}, so it no longer moves to another commit in pre-prod: this release needs a version higher than ${version}`];
+  const other = versionOf(record, sha);
   return other && other !== version ? [`${envName(environment)} recorded ${sha} as ${other}: one commit is one version, in both places, and its tag cannot be moved`] : [];
 }
 

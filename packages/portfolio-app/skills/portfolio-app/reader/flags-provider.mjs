@@ -40,8 +40,14 @@ export const MEMO_MS = 5000;
 
 const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 const own = (object, key) => isObject(object) && Object.prototype.hasOwnProperty.call(object, key);
-const isVersion = (v) => typeof v === "string" && VERSION.test(v);
 const isLine = (v) => typeof v === "string" && v !== "";
+export const isVersion = (v) => typeof v === "string" && VERSION.test(v);
+const versionParts = (version) => VERSION.exec(version).slice(1).map(Number);
+/** Below zero when `a` is the lower version, above when it is the higher. Numbers are compared as numbers: v1.10.0 is above v1.9.0. */
+export function compareVersions(a, b) {
+  const [x, y] = [versionParts(a), versionParts(b)];
+  return x[0] - y[0] || x[1] - y[1] || x[2] - y[2];
+}
 
 /**
  * Every declared switch, resolved: a Map of name to
@@ -98,26 +104,32 @@ export function retiredOn(declared) {
  * stored document can stand in for either. The name of a switch is never part of what is
  * returned.
  *
- * A line of a release that has a version carries it, and its `date` is then the day that
- * version was released: every line of one version has the same one. A line recorded before the
- * app had versions has no `version`, and its `date` is the day it was recorded. `before` is
- * `{ version, notes }`, the lines for what changed before the first version, which `version`
- * names; it is absent when there is none, and always absent until a first version exists.
+ * The document names the environment's first version in `before.version`. While it names none,
+ * the environment has no version: every line is `{ date, note }`, with the day it was recorded,
+ * and there is no `before`. Once it names one, no line is shown under a day of its own:
+ *   - a line of a release that has a version carries it, and its `date` is the day that version
+ *     was released, the same for every line of the version;
+ *   - every other line is in `before`, `{ version, notes }`: the lines recorded for it first, in
+ *     their order, then the lines that have no version, newest first, each text once. `before`
+ *     is absent when there is no such line.
  */
 export function publicReleaseNotes(doc, flags, kept = new Set()) {
   if (!isObject(doc) || !Array.isArray(doc.entries)) return { entries: [], updated: null };
+  const first = isObject(doc.before) && isVersion(doc.before.version) ? doc.before.version : null;
   const entries = [];
+  const unversioned = [];
   for (const entry of doc.entries) {
     if (!isObject(entry) || !isLine(entry.note) || typeof entry.date !== "string") continue;
     if (entry.kind === "feature") {
       if (!kept.has(entry.flag) && flags.get(entry.flag)?.on !== true) continue;
     } else if (entry.kind !== "change") continue;
-    entries.push(isVersion(entry.version) && typeof entry.released === "string"
-      ? { version: entry.version, date: entry.released, note: entry.note }
-      : { date: entry.date, note: entry.note });
+    if (!first) entries.push({ date: entry.date, note: entry.note });
+    else if (isVersion(entry.version) && typeof entry.released === "string") entries.push({ version: entry.version, date: entry.released, note: entry.note });
+    else unversioned.push(entry.note);
   }
-  const lines = isObject(doc.before) && isVersion(doc.before.version) && Array.isArray(doc.before.notes) ? doc.before.notes.filter(isLine) : [];
-  return { entries, ...(lines.length > 0 ? { before: { version: doc.before.version, notes: lines } } : {}), updated: typeof doc.updated === "string" ? doc.updated : null };
+  const recorded = first && Array.isArray(doc.before.notes) ? doc.before.notes.filter(isLine) : [];
+  const notes = [...new Set([...recorded, ...unversioned])];
+  return { entries, ...(notes.length > 0 ? { before: { version: first, notes } } : {}), updated: typeof doc.updated === "string" ? doc.updated : null };
 }
 
 const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
@@ -129,50 +141,37 @@ export function longDate(day) {
   return month && Number(m[3]) >= 1 && Number(m[3]) <= 31 ? `${Number(m[3])} ${month} ${m[1]}` : String(day);
 }
 
-const versionParts = (version) => VERSION.exec(version).slice(1).map(Number);
-const higher = (a, b) => {
-  const [x, y] = [versionParts(a), versionParts(b)];
-  return (x[0] - y[0] || x[1] - y[1] || x[2] - y[2]) > 0;
-};
-
 /**
  * The blocks of a release-notes page, in the order it shows them, from what `releaseNotes()`
  * returned (or `publicReleaseNotes`). Every app draws its page from these, so the grouping and
  * the headings are the same everywhere:
  *
  *   { kind: "version", heading: "v1.1.0 · 14 January 2027", version: "v1.1.0", date: "2027-01-14", notes: [...] }
- *   { kind: "date",    heading: "29 December 2026",          version: null,     date: "2026-12-29", notes: [...] }
  *   { kind: "before",  heading: "Before v1.0.0",             version: "v1.0.0", date: null,         notes: [...] }
  *
- * One block for each version, the highest version first. The lines recorded before the app had
- * versions are one block for each day, placed among the versions by day, newest first. The
- * block for what changed before the first version is last, and its heading names that version.
+ * One block for each version, the highest version first, then one block for everything that has
+ * no version, headed with the first version. An environment that has no version yet has one
+ * block for each day instead, newest first, and never both kinds:
+ *
+ *   { kind: "date",    heading: "29 December 2026",          version: null,     date: "2026-12-29", notes: [...] }
+ *
  * `heading` is plain text, not markup: the page escapes it like any other text. The dot in a
  * version's heading is a middle dot (U+00B7) with a space on each side.
  */
 export function releaseNoteBlocks(notes) {
   const entries = isObject(notes) && Array.isArray(notes.entries) ? notes.entries : [];
-  const versions = new Map();
-  const days = new Map();
+  const byHeading = new Map();
   for (const entry of entries) {
     if (!isObject(entry) || !isLine(entry.note) || typeof entry.date !== "string") continue;
     const version = isVersion(entry.version) ? entry.version : null;
-    const [blocks, key] = version ? [versions, version] : [days, entry.date];
-    if (!blocks.has(key)) {
+    const key = version ?? entry.date;
+    if (!byHeading.has(key)) {
       const date = longDate(entry.date);
-      blocks.set(key, { kind: version ? "version" : "date", heading: version ? `${version} \u00b7 ${date}` : date, version, date: entry.date, notes: [] });
+      byHeading.set(key, { kind: version ? "version" : "date", heading: version ? `${version} \u00b7 ${date}` : date, version, date: entry.date, notes: [] });
     }
-    blocks.get(key).notes.push(entry.note);
+    byHeading.get(key).notes.push(entry.note);
   }
-  const byVersion = [...versions.values()].sort((a, b) => (higher(b.version, a.version) ? 1 : -1));
-  const byDay = [...days.values()].sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0));
-  const blocks = [];
-  // A day's block goes after every version released on that day or later.
-  for (const block of byVersion) {
-    while (byDay.length > 0 && byDay[0].date > block.date) blocks.push(byDay.shift());
-    blocks.push(block);
-  }
-  blocks.push(...byDay);
+  const blocks = [...byHeading.values()].sort((a, b) => (a.version && b.version ? compareVersions(b.version, a.version) : b.date.localeCompare(a.date)));
   const before = isObject(notes) && isObject(notes.before) && isVersion(notes.before.version) && Array.isArray(notes.before.notes) ? notes.before.notes.filter(isLine) : [];
   if (before.length > 0) blocks.push({ kind: "before", heading: `Before ${notes.before.version}`, version: notes.before.version, date: null, notes: before });
   return blocks;

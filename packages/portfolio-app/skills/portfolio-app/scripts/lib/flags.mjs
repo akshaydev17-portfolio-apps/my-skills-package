@@ -256,13 +256,14 @@ export function nextState(state, changes, { at, entry }) {
  *     stored as on. It is not served meanwhile: see publicReleaseNotes;
  *   - the approved notes for changes that have no switch are the ones the release record
  *     serves: a withdrawn one is not in the document at all;
- *   - the lines from before versions, under `before`, once the record holds a first version to
- *     head them with. Until then they are in the record and not in this document.
+ *   - `before`, once the record holds a first version: that version, and the lines recorded for
+ *     what came before it. Until then those lines are in the record and not in this document.
  * A line is placed under a version by `version` and `released`, the day that version was
  * recorded. A release's notes are under its version. A feature's line is under the version of
  * the release recorded as live when the line was written: when its switch was turned on, or
  * when a release brought it on. It moves to the version now live when the one it was under is
- * rolled back past. A line with no version is shown under its own date.
+ * rolled back past. A line with no version is shown under its own date while there is no
+ * `before`, and in the block from before the first version once there is.
  * `declaration` is the flags.json of the commit the environment runs, or null when that could
  * not be read or is not sound: then, of the features, only the lines of switches that are off go.
  * `refresh` re-reads each feature line's words from the declaration (a release does that).
@@ -285,7 +286,7 @@ export function nextNotes(notes, { declaration, state, changes = [], record, at,
 
   const served = servedVersions(record);
   const current = liveVersion(record) ?? undefined;
-  /** `line` under `version`, or under its own date when there is none. */
+  /** `line` under `version`, or with no version when that one is not served. */
   const under = ({ version: _was, released: _then, ...line }, version) => (served.has(version) ? { ...line, version, released: served.get(version) } : line);
   const lines = stored.filter((e) => e.kind === "feature" && keepsLine(e.flag))
     .map((e) => (refresh && flags[e.flag] ? { ...e, note: flags[e.flag].release_note } : e))
@@ -296,7 +297,7 @@ export function nextNotes(notes, { declaration, state, changes = [], record, at,
   // Newest first; lines of one day keep the order they were written in.
   const entries = [...noteLines(record), ...features, ...lines].map((e, i) => [e, i]).sort(([a, i], [b, j]) => b.date.localeCompare(a.date) || i - j).map(([e]) => e);
   const first = firstVersion(record);
-  const before = first && beforeLines(record).length > 0 ? { version: first, notes: beforeLines(record) } : null;
+  const before = first ? { version: first, notes: beforeLines(record) } : null;
   const changed = !isObject(notes) || JSON.stringify([entries, before]) !== JSON.stringify([stored, notes.before ?? null]);
   return { doc: { version: 1, updated: changed ? at : notes.updated ?? at, entries, ...(before ? { before } : {}) }, changed };
 }
