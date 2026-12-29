@@ -1,6 +1,6 @@
 ---
 name: portfolio-app
-description: Bootstrap a new sub-app of the personal site (akshayprabhakant.com) — its Cloudflare Access app for the path, its D1 database id in backend/wrangler.jsonc, and its GitHub production environment secrets; or, for an app explicitly meant to be public, its D1 database, R2 bucket and Worker route `<prefix>*` with no Access step; or, for an app signed in by default with named public paths, a second Bypass-for-Everyone Access app on exactly those paths — and check that a path is behind Cloudflare Access. Use when asked to set up, bootstrap, onboard or wire a new sub-app or path of the site, put a path behind Access, set up a public sub-app, make some paths of a signed-in sub-app public (a public view, a landing page, static assets), create a sub-app's D1 database or R2 bucket, route a path to a sub-app's Worker, set a sub-app repo's deploy secrets, or add a login check that blocks deploys when a path is public. Also use for the site's pre-prod copy (preprod.akshayprabhakant.com): putting an app on pre-prod, writing or checking its `env.preprod`, its pre-prod D1 or R2 twins, seeding or migrating pre-prod, checking which commit is deployed, gating a release to prod, or rolling one back.
+description: Bootstrap a new sub-app of the personal site (akshayprabhakant.com) — its Cloudflare Access app for the path, its D1 database id in backend/wrangler.jsonc, and its GitHub production environment secrets; or, for an app explicitly meant to be public, its D1 database, R2 bucket and Worker route `<prefix>*` with no Access step; or, for an app signed in by default with named public paths, a second Bypass-for-Everyone Access app on exactly those paths — and check that a path is behind Cloudflare Access. Use when asked to set up, bootstrap, onboard or wire a new sub-app or path of the site, put a path behind Access, set up a public sub-app, make some paths of a signed-in sub-app public (a public view, a landing page, static assets), create a sub-app's D1 database or R2 bucket, route a path to a sub-app's Worker, set a sub-app repo's deploy secrets, or add a login check that blocks deploys when a path is public. Also use for the site's pre-prod copy (preprod.akshayprabhakant.com): putting an app on pre-prod, writing or checking its `env.preprod`, its pre-prod D1 or R2 twins, seeding or migrating pre-prod, checking which commit is deployed, gating a release to prod, or rolling one back. And for feature switches in any app: adding one to `flags.json`, creating an app's switch stores, turning a switch on or off in pre-prod or live, the ready-for-release view, recording a release, and the release notes an app's page serves.
 ---
 
 # Bootstrap a portfolio sub-app
@@ -109,8 +109,8 @@ All take `--env preprod` or `--env production` where both make sense. Only the f
 | command | what it does |
 |---|---|
 | `bootstrap-site --env preprod [--apply]` | Once for the site: the whole-host sign-in app, then the service token and its Service Auth policy on that app only. The token's secret goes to the keychain. |
-| `bootstrap --env preprod --repo <owner/name> --clone <dir> [--access-vars] [--apply]` | An app's twins: D1 and R2 found or created, the D1 id written into `env.preprod`, the GitHub `preprod` environment with the deploy credentials and the service token, the secrets of `preprod/secrets.json`. Creates no Access app. |
-| `check-env [--path /<prefix>…] [--allow-cron "<expr>"…]` | The config rules above. Reads files only. `--path` gives the live prefixes of a Worker whose routes are attached outside its config (a `--public` app). |
+| `bootstrap --env preprod --repo <owner/name> --clone <dir> [--access-vars] [--apply]` | An app's twins: D1 and R2 found or created, the D1 id written into `env.preprod`, the GitHub `preprod` environment with the deploy credentials and the service token, the secrets of `preprod/secrets.json`. It also restricts the GitHub environments `preprod` and `production` to jobs from `main`, and, for a repo with a `flags.json`, plans the pre-prod switch store. Creates no Access app. |
+| `check-env [--path /<prefix>…] [--allow-cron "<expr>"…] [--repo <owner/name>]` | The config rules above, and the rule for the `FLAGS` key-value binding (each environment its own store). Reads files only, unless `--repo` is given: then it also asks GitHub whether `preprod` and `production` take jobs from `main` only, and fails when either does not. The `check-env` action passes the repo by default. `--path` gives the live prefixes of a Worker whose routes are attached outside its config (a `--public` app). |
 | `check-access --env <env>` | The sign-in layout, asked of the API. `preprod`: one app over the whole host, no Bypass, nothing else on the host. `production`: one `--path /<path>` with `--protected-path`, `--public-path` or `--public` describing the app. |
 | `migrate --env <env>` | Pending D1 migrations: restore point, apply, foreign-key check (also when nothing is pending), row counts per table. In `preprod` a pending migration first refreshes the database from prod, so it runs on today's data. |
 | `seed --env preprod` | Replaces each pre-prod database with a copy of prod, checks the copy (tables, rows per table, foreign keys), then runs `preprod/after-seed.sql`; if any of that fails, the copy is emptied again. Prints counts only. When the export, the import or `after-seed.sql` fails it also prints wrangler's error reason with its SQLite or D1 code, never statement text, with the token and account id masked; without such a reason, or when a query that drops, counts or checks the copy fails, only that the output is withheld. |
@@ -131,7 +131,53 @@ All take `--env preprod` or `--env production` where both make sense. Only the f
 5. **Add the three workflows**, in the step order above. *Done when a pull request holds steps 4 and 5 together and CI runs `check-env` on it.*
 6. **After the first pre-prod deploy:** re-run step 2 with `--apply` if the plan lists secrets waiting for the Worker, and have the user set each `owner` secret with the `wrangler secret put` line the plan prints. If any secret was set, either way, re-run the pre-prod deploy of the same commit: setting a secret makes a new Worker version with no commit tag, and if Cloudflare serves it at once (not verified), `status`, `verify-deploy` and the release gate no longer see the commit. Then `verify --env preprod --path /<prefix>` from this machine and `status --env preprod`. *Done when both pass and every Worker shows the merged commit.*
 
-A release is `release.yml` with a commit; the gate decides. To undo one: `rollback --env production --to <the previous commit>`, plan first.
+**A release to live runs only on the owner's explicit word for that release** (the rule since 2026-12-29). The gate passing means a commit may be released; it never starts one. When pre-prod's commit is ready, print `flags report`, send it as the ready-for-release message, and stop. Run `release.yml` with the commit only after the owner says so, then record it with `flags release` (below).
+
+**A release that is broken in live is rolled back at once and reported after.** Broken means one of two things: someone could do or see this correctly before the change and cannot now; or something has become visible or been sent that must not be. Then `rollback --env production --to <the commit that was live before>`, plan first, apply, and tell the owner what was seen and what was done. Unfinished-looking, slow or disliked is not broken and waits for the owner's word.
+
+The GitHub environments `preprod` and `production` take jobs from the `main` branch only. `bootstrap --env preprod` sets it and `check-env --repo` fails without it.
+
+## Feature switches: merge unfinished work switched off
+
+An unfinished feature is merged to `main` behind a switch that is off, so `main` stays releasable. The owner judges it on pre-prod with the switch on there, and it goes on in live only on the owner's word, by name. The README's "Feature switches" section has the contract; this is the working order.
+
+| command | what it does |
+|---|---|
+| `flags check` | For the app's CI (action `flags-check`): refuses a malformed `flags.json`, an unknown dependency, a cycle, a reused name, a switch read but not declared, one declared but never read. No token. |
+| `bootstrap [--env preprod] --flags-only --repo <owner/name> --clone <dir> [--apply]` | Plans or creates the app's switch store for that environment (`<repo>-flags`, `<repo>-flags-preprod`) and says which token lacks `Workers KV Storage: Edit`. |
+| `flags status --env <env>` | Every switch: on or off, since when, what holds it off. Reads only. |
+| `flags on --env <env> --flag <name>… --by <name> [--word "…"]` | Turns switches on. Live needs `--word`, the owner's words, quoted. |
+| `flags off --env <env> --flag <name>… --by <name> [--word "…" \| --broken "…" --seen <…>] [--with-dependants]` | Turns switches off. Live needs `--word`, or `--broken` and `--seen` for something broken. |
+| `flags report` | What a release of pre-prod's commit would do to live: the text of the ready-for-release message. Reads only. |
+| `flags release --env <env> --sha <commit> --by <name> [--word "…"] [--note "…"]… [--flag <name>]…` | After a release ran: records the commit, the approved one-line notes and the switches turned on with it. |
+| `flags notes --env <env>` | What the app's release-notes page serves. |
+| `flags log --env <env> [--entry <id>]` | The flips and releases; one entry's after-report. |
+
+**Adding a switch to an app.**
+
+1. Add the entry to `flags.json` (name, `description` for the owner, `release_note` for visitors, `"default": "off"`, `depends_on`, `added`, `pr`) and wrap the new code in `await flags(env).getBooleanValue("<name>", false)`. The old side stays and keeps working. *Done when `flags check` exits 0 in the clone.*
+2. Merge it. Nothing changes anywhere: the switch is off. *Done when pre-prod runs the commit and `flags status --env preprod` lists the switch as OFF.*
+3. Turn it on in pre-prod: `flags on --env preprod --flag <name> --by <name>`. If the owner does not like it, turn it off, change it and repeat; or scratch it (the owner's word, then a pull request that removes the code and moves the entry to `retired`). *Done when the owner has seen it on pre-prod.*
+
+**Releasing, and turning a switch on in live.**
+
+1. `flags report`. Send its text, word for word, and stop. *Done when the owner has answered.*
+2. The owner's sentence may name the release and switches ("release it and turn on mp-attendance"). Run `release.yml` for the commit only if the sentence releases it. *Done when `verify-deploy --env production --sha <commit>` exits 0.*
+3. `flags release --env production --sha <commit> --by <name> --word "<the owner's sentence>" --note "<each approved line>" --flag <each switch the owner named>`. A switch the owner did not name is not passed. *Done when it prints "the release … is recorded" and `flags notes --env production` shows what the owner approved and nothing else.*
+
+**Something a switch turned on is broken in live.** `flags off --env production --flag <name> --by <name> --broken "<what broke>" --seen <the address or check output>`. It switches off what depends on it too and prints the after-report: send that to the owner at once. *Done when `flags status --env production` shows it OFF and the owner has the report.*
+
+### Never, with switches
+
+- Never pass `--word` with words the owner did not say, and never turn on in live a switch the owner did not name. A dependency is named by the owner like any other switch.
+- Never use `--broken` for something that is not broken by the two questions above.
+- Never remove a switch, or its entry from `flags.json`, without the owner's word. `flags report` lists candidates; it is the owner's call.
+- Never edit a store by any other means (the dashboard, `wrangler kv`): the log would not show it, and the release notes could keep a line they should have lost.
+- Never run a `flags` command that writes from a GitHub job that declares the `preprod` or `production` environment.
+- Never bind `FLAGS` in one environment to the other environment's store to make something work.
+- Never run `bootstrap --flags-only --apply` without the user's approval of the plan it will carry out.
+
+To undo a release that is not broken, the owner decides; the command is `rollback --env production --to <the previous commit>`, plan first.
 
 ### Never, on pre-prod
 

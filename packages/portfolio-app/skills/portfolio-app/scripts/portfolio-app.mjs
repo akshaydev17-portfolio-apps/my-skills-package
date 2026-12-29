@@ -9,13 +9,18 @@
 //   portfolio-app bootstrap-site | bootstrap --env preprod | check-env | check-access | migrate | seed
 //                 | verify-deploy | status | release-gate | rollback | verify --env preprod
 //
+// and, for feature switches (one key-value store for each app and environment):
+//
+//   portfolio-app flags check | status | on | off | report | release | notes | log
+//                 bootstrap [--env preprod] --flags-only
+//
 // This file only wires the real world (fetch, child processes, the filesystem) into the
 // library under ./lib, where every function takes its dependencies as arguments.
 
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, readFileSync, realpathSync } from "node:fs";
-import { resolve } from "node:path";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
@@ -34,6 +39,15 @@ import { configProblem, loadWorkerConfigs, workersOf } from "./lib/configs.mjs";
 import { migrateConfig, seedConfig } from "./lib/data.mjs";
 import { applyRollback, formatStatus, fullSha, planRollback, releaseGate, runningVersion, verifyDeploy } from "./lib/deploys.mjs";
 import { PREPROD, PRODUCTION, SERVICE_TOKEN_NAME, parseEnvironment, preprodHost } from "./lib/env.mjs";
+import {
+  declarationAt, envName, findStore, flipRequestProblems, formatAfterReport, formatEntry, formatReport, formatStatus as formatFlagStatus,
+  noteProblem, planFlip, readLog, readState, runningCommit, servedNotes, sinceLastRelease, storedOn, writeFlip,
+} from "./lib/flags.mjs";
+import { applyFlagStore, formatFlagStorePlan, planFlagStore, usesFlags } from "./lib/flags-bootstrap.mjs";
+import { FLAGS_FILE, emptyDeclaration, isScanned, parseFlagsFile, scanReads, usageFindings } from "./lib/flags-file.mjs";
+import { NOTES_KEY, readKey } from "./lib/flags-store.mjs";
+import { cloneRepo } from "./lib/local.mjs";
+import { RELEASE_BRANCH, applyBranchRestriction, checkBranchRestriction, planBranchRestriction } from "./lib/branch-policy.mjs";
 import { applyPreprodBootstrap, formatPreprodPlan, planPreprodBootstrap } from "./lib/preprod.mjs";
 import { applySite, formatSitePlan, planSite } from "./lib/site.mjs";
 
@@ -82,14 +96,19 @@ pre-prod (preprod.<domain>, every app behind one sign-in app; the README has the
                           [--access-vars] [--config <file>] [--apply]
       An app's pre-prod twins: D1 <db>-preprod (its id written into env.preprod), R2
       <bucket>-preprod, the GitHub "preprod" environment with the deploy credentials and the
-      service token, and the Worker secrets listed in preprod/secrets.json. No Access app is
-      created: the whole-host one must exist. --access-vars sets ACCESS_AUD and
+      service token, and the Worker secrets listed in preprod/secrets.json. It also restricts
+      the GitHub environments "preprod" and "production" to jobs from the main branch. No
+      Access app is created: the whole-host one must exist. --access-vars sets ACCESS_AUD and
       ACCESS_TEAM_DOMAIN in "preprod" only.
   portfolio-app check-env [--domain <host>] [--clone <dir>] [--wrangler <path>…] [--path /<prefix>…]
                           [--allow-cron "<expr>"…] [--allowed-destination <email>…]
+                          [--repo <owner/name>] [--files-only]
       Refuses a Worker config whose env.preprod could touch a live resource. Needs no
-      token. --path names the live route prefixes of a Worker whose routes are attached
-      outside its config. --allow-cron names a cron that runs in pre-prod too.
+      Cloudflare token. --path names the live route prefixes of a Worker whose routes are
+      attached outside its config. --allow-cron names a cron that runs in pre-prod too.
+      With --repo it also asks GitHub (through gh) whether the environments "preprod" and
+      "production" take jobs from the main branch only, and refuses when either does not;
+      --files-only skips that. The check-env action names the job's own repo by default.
   portfolio-app check-access --env preprod [--domain <host>]
   portfolio-app check-access --env production --path /<path> [--protected-path <path>…]
                           [--public-path <destination>…] [--public] [--domain <host>]
@@ -117,6 +136,42 @@ pre-prod (preprod.<domain>, every app behind one sign-in app; the README has the
   The commands a deploy job runs take the deploy token from CLOUDFLARE_API_TOKEN and the
   account from CLOUDFLARE_ACCOUNT_ID, or from the keychain and the config when those are
   not set. Only bootstrap and bootstrap-site read the setup token.
+
+feature switches (one key-value store for each app and environment; the README has the whole contract):
+  portfolio-app flags check [--clone <dir>] [--declaration-only] [--reader-call <function>…]
+      For an app's CI. Refuses a flags.json with a malformed entry, an unknown dependency, a
+      dependency cycle or a name used before; a switch the code reads but the file does not
+      declare; and a declared switch nothing reads. The code is searched as text, in the
+      tracked source files, for getBooleanValue("<name>", …) and its kin. Needs no token.
+  portfolio-app bootstrap [--env preprod] --flags-only --repo <owner/name> [--clone <dir>]
+                          [--wrangler <path>…] [--apply]
+      Plans (default) or creates the app's switch store for that environment, <repo>-flags
+      or <repo>-flags-preprod, and says which token lacks "Workers KV Storage: Edit" if one
+      does. bootstrap without --flags-only does the same step for a repo with a flags.json.
+  portfolio-app flags status --env <env> [--repo <owner/name>] [--clone <dir>] [--wrangler <path>…]
+      Every switch of that environment: on or off, since when, what holds it off. Reads only.
+  portfolio-app flags on --env <env> --flag <name>… --by <name> [--word "<the owner's words>"]
+  portfolio-app flags off --env <env> --flag <name>… --by <name>
+                          [--word "<the owner's words>" | --broken "<what broke>" --seen <what showed it>]
+                          [--with-dependants]
+      Turns switches, in one write. A switch goes on only if the commit that environment
+      runs declares it and everything it depends on is on or named with it. In production,
+      on needs --word; off needs --word, or --broken and --seen for something broken, which
+      also switches off whatever depends on it and prints the report the owner is owed.
+      Pre-prod needs neither. Every flip is added to the store's log.
+  portfolio-app flags report [--repo <owner/name>] [--clone <dir>] [--wrangler <path>…]
+      What a release of pre-prod's commit would do to live, as text for a message: each
+      feature, its state in both places, what stays off, the candidates for removal. Reads only.
+  portfolio-app flags release --env <env> --sha <commit> --by <name> [--word "<the owner's words>"]
+                          [--note "<one line>"…] [--flag <name>…]
+      Records a release after it ran: the commit, the approved one-line notes for changes
+      that have no switch, and the switches turned on with it (each named). In production
+      it needs --word.
+  portfolio-app flags notes --env <env>
+      Prints what the app's release-notes page serves: released features and approved notes.
+  portfolio-app flags log --env <env> [--entry <id>]
+      The newest flips and releases; with --entry, one of them (and its after-report).
+  The flags commands other than check read the deploy token, as status does.
 
 exit codes: 0 ok · 1 verify failed or a step failed · 2 usage error or plan conflict`;
 
@@ -239,7 +294,15 @@ async function checkEnvCommand(values, { run, log }) {
     allowedDestinations: listed.length > 0 ? listed : settings.allowedEmails,
   });
   log(formatCheckEnv(result, settings));
-  return result.ok ? 0 : 1;
+  // With the repo named, the two GitHub environments must take jobs from main only.
+  if (!values.repo || values["files-only"]) {
+    if (!values["files-only"]) log(`· the GitHub environments were not read (pass --repo <owner/name> to also require that "${PREPROD}" and "${PRODUCTION}" take jobs from ${RELEASE_BRANCH} only)`);
+    return result.ok ? 0 : 1;
+  }
+  const branches = checkBranchRestriction(run, repoArg(values.repo, "check-env"));
+  for (const line of branches.lines) log(`${line.ok ? "✓" : "✗"} ${line.reason}`);
+  if (result.ok && !branches.ok) log("the configs pass, but the GitHub environments are NOT restricted — refusing");
+  return result.ok && branches.ok ? 0 : 1;
 }
 
 async function checkAccessCommand(values, deps) {
@@ -378,6 +441,302 @@ async function rollbackCommand(values, deps) {
   return 0;
 }
 
+/** The flags.json in the clone as it is on disk, or the empty declaration when there is none. */
+function declarationOnDisk(cloneDir) {
+  const path = join(cloneDir, FLAGS_FILE);
+  return existsSync(path) ? { ...parseFlagsFile(readFileSync(path, "utf8")), missing: false } : { declaration: emptyDeclaration(), problems: [], missing: true };
+}
+
+async function flagsCheckCommand(values, { run, log }) {
+  const cloneDir = resolve(values.clone ?? ".");
+  const found = declarationOnDisk(cloneDir);
+  log(`portfolio-app flags check — ${found.missing ? `no ${FLAGS_FILE} in ${cloneDir}` : join(cloneDir, FLAGS_FILE)}`);
+  const problems = [...found.problems];
+  const notes = [];
+  let scanned = null;
+  if (!values["declaration-only"]) {
+    const listed = run("git", ["-C", cloneDir, "ls-files"]);
+    if (listed.code !== 0) problems.push(`the tracked files of ${cloneDir} could not be listed, so which switches the code reads is unknown (run it in a checkout, or pass --declaration-only)`);
+    else {
+      const files = [];
+      for (const file of listed.stdout.split("\n").filter((f) => f && isScanned(f))) {
+        const path = join(cloneDir, file);
+        if (existsSync(path) && statSync(path).isFile() && statSync(path).size <= 2 * 1024 * 1024) files.push({ path: file, text: readFileSync(path, "utf8") });
+      }
+      scanned = files.length;
+      const usage = usageFindings(found.declaration, scanReads(files, { readerCalls: values["reader-call"] ?? [] }));
+      problems.push(...usage.problems);
+      notes.push(...usage.notes);
+    }
+  }
+  for (const problem of problems) log(`✗ ${problem}`);
+  for (const note of notes) log(`· ${note}`);
+  const count = Object.keys(found.declaration.flags).length;
+  if (problems.length === 0) {
+    log(`✓ ${count} switch${count === 1 ? "" : "es"} declared, ${found.declaration.retired.length} retired${scanned === null ? "; the code was not searched" : `; every one is read and every read is declared (${scanned} source file${scanned === 1 ? "" : "s"} searched)`}`);
+  }
+  log(problems.length === 0 ? "the switches are declared soundly" : "the switches are NOT declared soundly — refusing");
+  return problems.length === 0 ? 0 : 1;
+}
+
+/** What every flags command that talks to a store starts from. */
+async function flagsContext(values, deps, command) {
+  if (values.env === undefined) throw new UsageError(`flags ${command} needs --env ${PREPROD} or --env ${PRODUCTION}`);
+  const environment = environmentArg(values);
+  const { cloneDir, configs } = workerConfigs(values, deps.run);
+  const repo = flagsRepo(values, deps.run, cloneDir, `flags ${command}`);
+  const cf = deployCf(values, deps);
+  const store = await findStore(cf, { repo, environment, configs });
+  return { environment, cloneDir, configs, repo, cf, store };
+}
+
+function flagsRepo(values, run, cloneDir, command) {
+  if (values.repo) return repoArg(values.repo, command);
+  const repo = cloneRepo(run, cloneDir);
+  if (!repo) throw new UsageError(`${command} needs --repo <owner/name> (the clone at ${cloneDir} has no GitHub origin to read it from)`);
+  return repo;
+}
+
+/**
+ * The commit `environment` runs and the flags.json of that commit. When either cannot be
+ * read, `declaration` is the clone's file and `from` is "clone": enough to show states and
+ * to switch off, never to turn on.
+ */
+async function runningDeclaration({ cf, configs, environment, cloneDir }, run) {
+  const commit = await runningCommit(cf, workersOf(configs, environment).map((w) => w.worker));
+  if (commit.sha) {
+    try {
+      return { commit, ...declarationAt(run, cloneDir, commit.sha), from: "commit" };
+    } catch (err) {
+      return { commit, ...declarationOnDisk(cloneDir), from: "clone", unread: err.message };
+    }
+  }
+  return { commit, ...declarationOnDisk(cloneDir), from: "clone", unread: commit.problem };
+}
+
+async function flagsStatusCommand(values, deps) {
+  const ctx = await flagsContext(values, deps, "status");
+  const running = await runningDeclaration(ctx, deps.run);
+  const state = await readState(ctx.cf, ctx.store.id);
+  for (const line of formatFlagStatus({ repo: ctx.repo, environment: ctx.environment, store: ctx.store, commit: running.commit, declaration: running.declaration, declarationFrom: running.from, state, now: (deps.now ?? Date.now)() })) deps.log(line);
+  for (const problem of running.problems) deps.log(`✗ ${FLAGS_FILE}: ${problem}`);
+  return 0;
+}
+
+/** `--by`, `--word`, `--broken`, `--seen` as one request, or a usage error saying what is missing. */
+function flipRequest(values, deps, environment, to) {
+  const request = { environment, to, word: values.word, broken: values.broken, seen: values.seen, by: values.by ?? deps.env?.PORTFOLIO_APP_OPERATOR };
+  const problems = flipRequestProblems(request);
+  if (problems.length > 0) throw new UsageError(problems.join("; "));
+  return request;
+}
+
+const writer = (ctx, deps) => ({ cf: ctx.cf, randomBytes: deps.randomBytes ?? randomBytes, now: deps.now ?? Date.now });
+
+/** Prints what was written, then reads the state back and says if the store answers otherwise. */
+async function reportWrite(ctx, deps, written) {
+  const { entry } = written;
+  deps.log(`  recorded as ${entry.id} by ${entry.by}${entry.word ? `, on the owner's word: "${entry.word}"` : ""}; ${envName(ctx.environment)} was running ${entry.commit ?? "an unknown commit"}`);
+  if (entry.changes.length === 0) return 0;
+  const back = await readState(ctx.cf, ctx.store.id);
+  if (JSON.stringify(storedOn(back)) !== JSON.stringify(entry.on_after)) {
+    deps.log(`✗ the store answered with other switches on (${storedOn(back).join(", ") || "none"}) than were written (${entry.on_after.join(", ") || "none"}): run "flags status" before relying on it`);
+    return 1;
+  }
+  deps.log(`  on in ${envName(ctx.environment)} now: ${entry.on_after.join(", ") || "none"}. A Worker serves the change within about a minute (it caches what it read).`);
+  return 0;
+}
+
+async function flagsFlipCommand(to, values, deps) {
+  if (values.env === undefined) throw new UsageError(`flags ${to} needs --env ${PREPROD} or --env ${PRODUCTION}`);
+  const request = flipRequest(values, deps, environmentArg(values), to);
+  const names = values.flag ?? [];
+  if (names.length === 0) throw new UsageError(`flags ${to} needs --flag <name> (repeat it for more than one)`);
+  const ctx = await flagsContext(values, deps, to);
+  const running = await runningDeclaration(ctx, deps.run);
+  const state = await readState(ctx.cf, ctx.store.id);
+  const emergency = request.broken !== undefined;
+  deps.log(`portfolio-app flags ${to} --env ${ctx.environment} — ${ctx.repo} (store "${ctx.store.title}")${emergency ? " — EMERGENCY switch-off" : ""}`);
+  const usable = to === "on" && (running.from !== "commit" || running.problems.length > 0) ? null : running.declaration;
+  const plan = planFlip({ declaration: usable, state, names, to, environment: ctx.environment, emergency, withDependants: values["with-dependants"] });
+  if (to === "on" && running.from !== "commit") plan.problems.unshift(`what ${envName(ctx.environment)} is running could not be read: ${running.unread}`);
+  else if (to === "on" && running.problems.length > 0) plan.problems.unshift(`the ${FLAGS_FILE} of the commit ${envName(ctx.environment)} runs does not pass "flags check": ${running.problems[0]}`);
+  for (const problem of [...new Set(plan.problems)]) deps.log(`✗ ${problem}`);
+  if (plan.problems.length > 0) {
+    deps.log("nothing was changed — refusing");
+    return 1;
+  }
+  for (const name of plan.already) deps.log(`  = ${name}: already ${to}`);
+  for (const change of plan.changes) deps.log(`  ${to === "on" ? "+" : "-"} ${change.name}: ${change.from} → ${change.to}${change.because ? ` (it depends on ${change.because})` : ""}`);
+  if (plan.changes.length === 0) {
+    deps.log("nothing to change; nothing was written");
+    return 0;
+  }
+  const notes = await readKey(ctx.cf, ctx.store.id, NOTES_KEY);
+  const written = await writeFlip(writer(ctx, deps), { store: ctx.store, environment: ctx.environment, state, notes, declaration: running.declaration, changes: plan.changes, request, commit: running.commit });
+  const code = await reportWrite(ctx, deps, written);
+  if (emergency && ctx.environment === PRODUCTION) for (const line of ["", ...formatAfterReport(written.entry, { repo: ctx.repo })]) deps.log(line);
+  deps.log(code === 0 ? "done" : "written, but not confirmed");
+  return code;
+}
+
+async function flagsReleaseCommand(values, deps) {
+  if (values.env === undefined) throw new UsageError(`flags release needs --env ${PREPROD} or --env ${PRODUCTION}`);
+  const request = flipRequest(values, deps, environmentArg(values), "on");
+  const sha = shaArg(values.sha, "--sha");
+  const notes = values.note ?? [];
+  for (const note of notes) {
+    const problem = noteProblem(note);
+    if (problem) throw new UsageError(`--note "${note}" ${problem}`);
+  }
+  const ctx = await flagsContext(values, deps, "release");
+  const where = envName(ctx.environment);
+  const running = await runningDeclaration(ctx, deps.run);
+  deps.log(`portfolio-app flags release --env ${ctx.environment} --sha ${sha} — ${ctx.repo} (store "${ctx.store.title}")`);
+  const problems = [];
+  if (running.commit.sha !== sha) problems.push(`${where} is not running ${sha}: ${running.commit.sha ? `it is running ${running.commit.sha}` : running.commit.problem}. Record a release after it has finished.`);
+  else if (running.from !== "commit") problems.push(`the ${FLAGS_FILE} of ${sha} could not be read: ${running.unread}`);
+  else if (running.problems.length > 0) problems.push(`the ${FLAGS_FILE} of ${sha} does not pass "flags check": ${running.problems[0]}`);
+  const state = await readState(ctx.cf, ctx.store.id);
+  const names = values.flag ?? [];
+  const plan = problems.length === 0 && names.length > 0
+    ? planFlip({ declaration: running.declaration, state, names, to: "on", environment: ctx.environment })
+    : { changes: [], already: [], problems: [] };
+  problems.push(...plan.problems);
+  for (const problem of [...new Set(problems)]) deps.log(`✗ ${problem}`);
+  if (problems.length > 0) {
+    deps.log("nothing was recorded — refusing");
+    return 1;
+  }
+  for (const note of notes) deps.log(`  note: ${note}`);
+  for (const name of plan.already) deps.log(`  = ${name}: already on`);
+  for (const change of plan.changes) deps.log(`  + ${change.name}: off → on`);
+  const stored = await readKey(ctx.cf, ctx.store.id, NOTES_KEY);
+  const written = await writeFlip(writer(ctx, deps), { store: ctx.store, environment: ctx.environment, state, notes: stored, declaration: running.declaration, changes: plan.changes, request, commit: running.commit, release: { sha, notes } });
+  const code = await reportWrite(ctx, deps, written);
+  deps.log(code === 0 ? `the release of ${sha} to ${where} is recorded` : "written, but not confirmed");
+  return code;
+}
+
+async function flagsNotesCommand(values, deps) {
+  const ctx = await flagsContext(values, deps, "notes");
+  const running = await runningDeclaration(ctx, deps.run);
+  const state = await readState(ctx.cf, ctx.store.id);
+  const served = servedNotes(await readKey(ctx.cf, ctx.store.id, NOTES_KEY), { declaration: running.declaration, state });
+  deps.log(JSON.stringify(served, null, 2));
+  return 0;
+}
+
+async function flagsLogCommand(values, deps) {
+  const ctx = await flagsContext(values, deps, "log");
+  if (values.entry !== undefined) {
+    if (!/^[0-9TZ:-]+-[0-9a-f]{8}$/.test(values.entry)) throw new UsageError(`--entry is an id as "flags log" prints it`);
+    const entry = await readKey(ctx.cf, ctx.store.id, `log/${values.entry}`);
+    if (entry === null) {
+      deps.log(`no log entry ${values.entry} in ${envName(ctx.environment)}`);
+      return 1;
+    }
+    for (const line of formatEntry(entry)) deps.log(line);
+    if (entry.kind === "emergency-off" && entry.environment === PRODUCTION) for (const line of ["", ...formatAfterReport(entry, { repo: ctx.repo })]) deps.log(line);
+    return 0;
+  }
+  const entries = await readLog(ctx.cf, ctx.store.id);
+  deps.log(`${ctx.repo}: the newest flips and releases in ${envName(ctx.environment)} (store "${ctx.store.title}")`);
+  if (entries.length === 0) deps.log("  none yet");
+  for (const entry of entries) for (const line of formatEntry(entry)) deps.log(`  ${line}`);
+  return 0;
+}
+
+async function flagsReportCommand(values, deps) {
+  const { cloneDir, configs } = workerConfigs(values, deps.run);
+  const repo = flagsRepo(values, deps.run, cloneDir, "flags report");
+  const cf = deployCf(values, deps);
+  const side = async (environment) => {
+    const ctx = { cf, configs, environment, cloneDir, store: await findStore(cf, { repo, environment, configs }) };
+    const running = await runningDeclaration(ctx, deps.run);
+    return { store: ctx.store, commit: running.commit, declaration: running.declaration, state: await readState(cf, ctx.store.id) };
+  };
+  const preprod = await side(PREPROD);
+  const live = await side(PRODUCTION);
+  let merged = null;
+  let gate = null;
+  if (preprod.commit.sha && live.commit.sha && preprod.commit.sha !== live.commit.sha) {
+    const listed = deps.run("git", ["-C", cloneDir, "log", "--first-parent", "--format=%s", `${live.commit.sha}..${preprod.commit.sha}`]);
+    if (listed.code === 0) merged = listed.stdout.split("\n").filter(Boolean);
+    try {
+      const { ok, checks } = await releaseGate({ cf, run: deps.run }, { repo, sha: preprod.commit.sha, workers: workersOf(configs, PREPROD).map((w) => w.worker) });
+      gate = { ok, reasons: checks.filter((c) => !c.ok).map((c) => c.reason) };
+    } catch (err) {
+      gate = { ok: false, reasons: [`it could not be read: ${err.message}`] };
+    }
+  }
+  let sinceRelease = null;
+  try {
+    sinceRelease = sinceLastRelease(await readLog(cf, live.store.id, { limit: 50 }));
+  } catch {
+    // The view says the log could not be read.
+  }
+  let host = null;
+  try {
+    host = preprodHost(siteSettings(values, deps.run).domain);
+  } catch {
+    // Without the site's hostname the view gives paths to look at, not addresses.
+  }
+  for (const line of formatReport({ repo, preprod, live, merged, gate, sinceRelease, host, now: (deps.now ?? Date.now)() })) deps.log(line);
+  return 0;
+}
+
+const FLAGS_COMMANDS = {
+  check: flagsCheckCommand,
+  status: flagsStatusCommand,
+  on: (values, deps) => flagsFlipCommand("on", values, deps),
+  off: (values, deps) => flagsFlipCommand("off", values, deps),
+  report: flagsReportCommand,
+  release: flagsReleaseCommand,
+  notes: flagsNotesCommand,
+  log: flagsLogCommand,
+};
+
+/**
+ * The switch-store step of a bootstrap, planned and printed: `{ actions, conflict }`, or null
+ * when this bootstrap has no such step (the repo declares no switches). `only` is
+ * `bootstrap --flags-only`, which always has it.
+ */
+async function planFlagStoreStep(values, deps, { environment, repo, cloneDir, setupCf, only }) {
+  if (!only && !usesFlags(cloneDir)) return null;
+  let configs;
+  try {
+    configs = loadWorkerConfigs(deps.run, cloneDir, [].concat(values.wrangler ?? []));
+  } catch (err) {
+    throw new UsageError(err.message);
+  }
+  const problem = configProblem(configs);
+  if (problem) throw new UsageError(problem.message);
+  let deployToken = null;
+  const actions = await planFlagStore({ cf: setupCf, deployCf: () => (deployToken ??= deployCf(values, deps)) }, { repo, environment, configs });
+  const conflict = actions.some((a) => a.state === "conflict");
+  deps.log(formatFlagStorePlan(actions, { repo, environment, apply: values.apply && !conflict, only }));
+  return { actions, conflict };
+}
+
+async function bootstrapFlagsOnlyCommand(values, deps) {
+  const repo = repoArg(values.repo, "bootstrap --flags-only");
+  for (const flag of ["public", "public-path", "d1", "path", "access-vars"]) {
+    const given = Array.isArray(values[flag]) ? values[flag].length > 0 : Boolean(values[flag]);
+    if (given) throw new UsageError(`--${flag} does not go with --flags-only, which sets up the switch store and nothing else`);
+  }
+  const environment = environmentArg(values);
+  const config = loadConfig(values.config ?? defaultConfigPath(), deps.run);
+  const setupCf = { fetch: deps.fetch, accountId: config.accountId, token: keychainRead(deps.run, SETUP_TOKEN_ACCOUNT) };
+  const step = await planFlagStoreStep(values, deps, { environment, repo, cloneDir: resolve(values.clone ?? "."), setupCf, only: true });
+  if (step.conflict) return 2;
+  if (!values.apply) return 0;
+  deps.log("applying:");
+  await applyFlagStore({ cf: setupCf, log: deps.log }, step.actions);
+  deps.log("done");
+  return 0;
+}
+
 async function bootstrapSiteCommand(values, { fetch, run, log }) {
   environmentArg(values, { only: PREPROD });
   const config = loadConfig(values.config ?? defaultConfigPath(), run);
@@ -407,12 +766,20 @@ async function bootstrapPreprodCommand(values, deps) {
   const lazyDeployCf = () => (deployToken ??= deployCf(values, deps));
   const opts = { repo, cloneDir, wranglers: values.wrangler ?? [], accessVars: values["access-vars"], config };
   const actions = await planPreprodBootstrap({ cf, deployCf: lazyDeployCf, run }, opts);
+  // Both environments hold the deploy credentials, so both take jobs from main only.
+  const creating = actions.some((a) => a.kind === "gh-environment" && a.state === "create") ? [PREPROD] : [];
+  const branches = planBranchRestriction(run, repo, { creating });
   const hasConflict = actions.some((a) => a.state === "conflict");
   log(formatPreprodPlan(actions, { repo, apply: values.apply && !hasConflict }));
-  if (hasConflict) return 2;
+  log(`Branch restriction (GitHub environments of ${repo})`);
+  for (const a of branches) log(`  ${{ ok: "✓", create: "+", warn: "!" }[a.state]} ${a.summary}`);
+  const store = await planFlagStoreStep(values, deps, { environment: PREPROD, repo, cloneDir, setupCf: cf, only: false });
+  if (hasConflict || store?.conflict) return 2;
   if (!values.apply) return 0;
   log("applying:");
   await applyPreprodBootstrap({ cf, deployCf: lazyDeployCf, run, randomBytes: deps.randomBytes ?? randomBytes, log }, actions, opts);
+  applyBranchRestriction({ run, log }, branches, repo);
+  if (store) await applyFlagStore({ cf, log }, store.actions);
   log("done");
   return 0;
 }
@@ -453,7 +820,8 @@ async function verifyCommand(values, { fetch, run, log }) {
   return ok ? 0 : 1;
 }
 
-async function bootstrapCommand(values, { fetch, run, log }) {
+async function bootstrapCommand(values, deps) {
+  const { fetch, run, log } = deps;
   if (!values.repo || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(values.repo)) {
     throw new UsageError("bootstrap needs --repo <owner/name>");
   }
@@ -477,11 +845,14 @@ async function bootstrapCommand(values, { fetch, run, log }) {
   const actions = await planBootstrap({ cf, run, fetch }, opts);
   const hasConflict = actions.some((a) => a.state === "conflict");
   log(formatPlan(actions, { ...opts, apply: values.apply && !hasConflict }));
-  if (hasConflict) return 2;
+  // A repo that declares switches also gets its live switch store; any other repo gets what it always got.
+  const store = await planFlagStoreStep(values, deps, { environment: PRODUCTION, repo: values.repo, cloneDir, setupCf: cf, only: false });
+  if (hasConflict || store?.conflict) return 2;
   if (!values.apply) return 0;
 
   log("applying:");
   await applyBootstrap({ cf, run, fetch, sleep, log }, actions, opts);
+  if (store) await applyFlagStore({ cf, log }, store.actions);
   log("done");
   return 0;
 }
@@ -506,6 +877,18 @@ export const OPTIONS = {
   "protected-path": { type: "string", multiple: true },
   sha: { type: "string" },
   to: { type: "string" },
+  flag: { type: "string", multiple: true },
+  by: { type: "string" },
+  word: { type: "string" },
+  broken: { type: "string" },
+  seen: { type: "string" },
+  "with-dependants": { type: "boolean", default: false },
+  note: { type: "string", multiple: true },
+  entry: { type: "string" },
+  "declaration-only": { type: "boolean", default: false },
+  "reader-call": { type: "string", multiple: true },
+  "flags-only": { type: "boolean", default: false },
+  "files-only": { type: "boolean", default: false },
 };
 
 /**
@@ -532,13 +915,15 @@ const COMMANDS = {
  * verify: it requests pages signed out, and Cloudflare has answered GitHub's runners with a
  * bare 403 there, so from CI the question goes to the API instead (check-access).
  */
-export const ACTION_COMMANDS = ["check-env", "check-access", "migrate", "seed", "verify-deploy", "status", "release-gate", "rollback"];
+export const ACTION_COMMANDS = ["check-env", "check-access", "migrate", "seed", "verify-deploy", "status", "release-gate", "rollback", "flags-check"];
+/** An action whose command is two words on the command line. */
+const ACTION_ARGV = { "flags-check": ["flags", "check"] };
 
 export async function main(argv, deps) {
   const [command, ...rest] = argv;
   try {
     const { values } = parseArgs({
-      args: command === "action" ? rest.slice(1) : rest,
+      args: command === "action" || command === "flags" ? rest.slice(rest[0]?.startsWith("-") ? 0 : 1) : rest,
       options: {
         ...OPTIONS,
         help: { type: "boolean", short: "h", default: false },
@@ -558,16 +943,23 @@ export async function main(argv, deps) {
       } catch (err) {
         throw new UsageError(err.message);
       }
-      return await main([wrapped, ...flags], deps);
+      return await main([...(ACTION_ARGV[wrapped] ?? [wrapped]), ...flags], deps);
+    }
+    if (command === "flags") {
+      const [sub] = rest;
+      if (!Object.hasOwn(FLAGS_COMMANDS, sub ?? "")) throw new UsageError(`flags needs one of: ${Object.keys(FLAGS_COMMANDS).join(", ")}`);
+      return await FLAGS_COMMANDS[sub](values, deps);
     }
     // bootstrap and verify without --env are the live site's commands, as they always were.
     const environment = values.env === undefined ? null : environmentArg(values);
     if (command === "verify") return environment === PREPROD ? await verifyHostCommand(values, deps) : await verifyCommand(single(values), deps);
+    if (command === "bootstrap" && values["flags-only"]) return await bootstrapFlagsOnlyCommand(values, deps);
     if (command === "bootstrap") return environment === PREPROD ? await bootstrapPreprodCommand(values, deps) : await bootstrapCommand(single(values), deps);
     if (command in COMMANDS) return await COMMANDS[command](values, deps);
     throw new UsageError(`unknown command "${command}"`);
   } catch (err) {
-    deps.error(`portfolio-app: ${err.message}`);
+    // An API error names the path it failed on, and the path of an account call holds the account id.
+    deps.error(`portfolio-app: ${String(err.message).replace(/\/accounts\/[0-9a-f]{32}/g, "/accounts/<account>")}`);
     if (err instanceof UsageError || err.code?.startsWith("ERR_PARSE_ARGS")) {
       deps.error(USAGE);
       return 2;

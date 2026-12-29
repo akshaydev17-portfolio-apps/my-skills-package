@@ -54,10 +54,14 @@ test("the plan for election-atlas names only -preprod resources and writes nothi
 
   // Every resource the plan names is a pre-prod one; the only other quoted names are the
   // whole-host sign-in app and the service token.
-  const names = quotedNames(r.out).filter((n) => !["preprod (all apps)", "preprod-checks"].includes(n));
+  // The one place a pre-prod plan names production is the branch restriction of the two GitHub environments.
+  const [resources, branches] = r.out.split("Branch restriction");
+  const names = quotedNames(resources).filter((n) => !["preprod (all apps)", "preprod-checks"].includes(n));
   assert.ok(names.length >= 3);
   for (const name of names) assert.ok(name.endsWith("-preprod"), `"${name}" is not a pre-prod name`);
-  assert.doesNotMatch(r.out, /production/);
+  assert.doesNotMatch(resources, /production/);
+  assert.match(branches, /\+ restrict environment "preprod" to jobs from main/);
+  assert.match(branches, /! environment "production" does not exist yet/);
   assert.ok(!r.out.includes(LIVE_ID), "the live database id is not part of a pre-prod plan");
 
   assert.deepEqual(r.http.calls.filter(isWrite.http), []);
@@ -78,7 +82,9 @@ test("apply creates the twins and the preprod environment, and touches nothing n
   assert.deepEqual(Object.keys(world.local.github.environments), ["preprod"]);
   assert.deepEqual(world.local.github.environments.preprod.secrets, ["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID"]);
   assert.equal(world.local.github.environments.preprod.values.CLOUDFLARE_API_TOKEN, DEPLOY_TOKEN, "GitHub is given the narrow deploy token");
-  for (const call of r.proc.calls) assert.ok(!call.args.includes("production"), `no gh call names production: ${call.args.join(" ")}`);
+  for (const call of r.proc.calls.filter(isWrite.process)) assert.ok(!call.args.some((a) => /production/.test(a)), `nothing named production is written: ${call.args.join(" ")}`);
+  assert.deepEqual(world.local.github.environments.preprod.branchPolicy, { protected_branches: false, custom_branch_policies: true });
+  assert.deepEqual(world.local.github.environments.preprod.branches.map((b) => `${b.type} ${b.name}`), ["branch main"], "the new environment takes jobs from main only");
   assert.deepEqual(r.http.calls.filter((c) => c.method === "POST").map((c) => c.body.name), ["election-atlas-preprod", "election-atlas-docs-preprod"]);
   assert.ok(!r.http.calls.some((c) => /\/access\//.test(c.url) && c.method !== "GET"), "no Access app or policy is created or changed");
 

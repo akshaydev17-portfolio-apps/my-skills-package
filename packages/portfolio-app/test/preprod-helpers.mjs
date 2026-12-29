@@ -167,11 +167,32 @@ export function preprodRun(state) {
       const flag = (name) => args[args.indexOf(name) + 1];
       const environment = (name) => gh.environments[name];
       const envApi = /^repos\/[^/]+\/[^/]+\/environments\/([^/]+)$/;
+      // An environment's branch restriction, in the shapes `gh api` gave on 2026-12-29:
+      // `branchPolicy` is its deployment_branch_policy, `branches` its listed entries,
+      // `rules` any other protection rule types.
+      const policiesApi = /^repos\/[^/]+\/[^/]+\/environments\/([^/]+)\/deployment-branch-policies$/;
       if (args[0] === "api" && args[1] === "-X" && args[2] === "PUT" && envApi.test(args[3])) {
-        gh.environments[envApi.exec(args[3])[1]] ??= { secrets: [], variables: {}, values: {} };
+        const record = (gh.environments[envApi.exec(args[3])[1]] ??= { secrets: [], variables: {}, values: {} });
+        if (opts.input) record.branchPolicy = JSON.parse(opts.input).deployment_branch_policy ?? null;
         return ok("{}");
       }
-      if (args[0] === "api" && envApi.test(args[1])) return environment(envApi.exec(args[1])[1]) ? ok("{}") : fail("gh: Not Found (HTTP 404)");
+      if (args[0] === "api" && args[1] === "-X" && args[2] === "POST" && policiesApi.test(args[3])) {
+        const record = environment(policiesApi.exec(args[3])[1]);
+        if (!record?.branchPolicy?.custom_branch_policies) return fail("gh: Not Found (HTTP 404)");
+        record.branches = [...(record.branches ?? []), { id: (record.branches ?? []).length + 1, ...JSON.parse(opts.input) }];
+        return ok("{}");
+      }
+      if (args[0] === "api" && policiesApi.test(args[1])) {
+        const record = environment(policiesApi.exec(args[1])[1]);
+        return record ? ok(JSON.stringify({ total_count: (record.branches ?? []).length, branch_policies: record.branches ?? [] })) : fail("gh: Not Found (HTTP 404)");
+      }
+      if (args[0] === "api" && envApi.test(args[1])) {
+        const record = environment(envApi.exec(args[1])[1]);
+        if (!record) return fail("gh: Not Found (HTTP 404)");
+        if (record.unreadable) return fail("gh: Resource not accessible by integration (HTTP 403)");
+        const rules = [...(record.branchPolicy ? ["branch_policy"] : []), ...(record.rules ?? [])].map((type, i) => ({ id: i + 1, type }));
+        return ok(JSON.stringify({ name: envApi.exec(args[1])[1], deployment_branch_policy: record.branchPolicy ?? null, protection_rules: rules }));
+      }
       if (args[0] === "secret" && args[1] === "list") return ok(JSON.stringify((environment(flag("--env"))?.secrets ?? []).map((name) => ({ name }))));
       if (args[0] === "variable" && args[1] === "list") {
         return environment(flag("--env")) ? ok(JSON.stringify(Object.entries(environment(flag("--env")).variables).map(([name, value]) => ({ name, value })))) : fail("gh: HTTP 404: Not Found");

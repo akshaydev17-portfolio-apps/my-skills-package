@@ -19,6 +19,11 @@
 //
 // Rules C1-C8 are the design's (the README lists them). Two more guard what the names rest
 // on: `name` (an environment may rename its Worker, to the live one too) and `keys`.
+//
+// C9 is the rule for the one key-value binding an app may have: FLAGS, its switch store.
+// A switch turned on in pre-prod must never be read by the live Worker, nor the other way
+// round, so each environment binds its own store and nothing else: the pre-prod id is stated,
+// is a real id, and is not the live id of any config in the repo.
 
 import { PREPROD, PREPROD_SUFFIX, SHELL_WORKER, preprodHost, twinName } from "./env.mjs";
 import { D1_PLACEHOLDERS } from "./wrangler-config.mjs";
@@ -35,7 +40,10 @@ const HARMLESS_KEYS = [
 /** Keys wrangler copies into an environment and that decide where the Worker answers: each has a rule. */
 const INHERITED_KEYS = ["name", "account_id", "workers_dev", "preview_urls", "routes", "triggers"];
 /** The binding kinds with a rule, and the field that names each binding. */
-const BINDING_KINDS = { d1_databases: "binding", r2_buckets: "binding", services: "binding", send_email: "name" };
+const BINDING_KINDS = { d1_databases: "binding", r2_buckets: "binding", services: "binding", send_email: "name", kv_namespaces: "binding" };
+/** The one key-value binding with a rule, and what a store id looks like. */
+const FLAGS_BINDING = "FLAGS";
+const KV_ID = /^[0-9a-f]{32}$/;
 const VALUE_KINDS = ["vars", "define"];
 const KNOWN_KEYS = new Set([...HARMLESS_KEYS, ...INHERITED_KEYS, ...Object.keys(BINDING_KINDS), ...VALUE_KINDS, "env"]);
 /** The same lists, for the test that holds them against wrangler's own schema. */
@@ -89,7 +97,7 @@ function strings(value) {
  * `opts.liveDatabaseIds`      the live D1 ids of the repo's other configs, which are as
  *                             forbidden in pre-prod as this config's own
  */
-export function checkWorkerConfig(config, { domain, livePaths = [], allowCrons = [], allowedDestinations = null, liveDatabaseIds = [] } = {}) {
+export function checkWorkerConfig(config, { domain, livePaths = [], allowCrons = [], allowedDestinations = null, liveDatabaseIds = [], liveStoreIds = [] } = {}) {
   const refusals = [];
   const notes = [];
   const refuse = (rule, message) => refusals.push({ rule, message });
@@ -222,8 +230,23 @@ export function checkWorkerConfig(config, { domain, livePaths = [], allowCrons =
       } else if (kind === "services") {
         if (entry.service !== twinName(twinOf.service)) refuse("C5", `${where} binds service "${entry.service}"; it must be "${twinName(twinOf.service)}"`);
         if ("environment" in entry) refuse("C5", `${where} states an "environment"; the pre-prod service is a Worker of its own, named by "service"`);
+      } else if (kind === "kv_namespaces") {
+        if (typeof entry.id !== "string" || !KV_ID.test(entry.id)) refuse("C9", `${where} has no store id (32 hex characters); bootstrap --env ${PREPROD} --flags-only makes the pre-prod store and gives its id`);
+        else if ([...liveEntries.map((e) => e?.id), ...liveStoreIds].includes(entry.id)) refuse("C9", `${where} has the LIVE store's id ${entry.id}: a switch turned on in pre-prod would be on in live`);
       }
     }
+  }
+
+  // C9: the one key-value binding is FLAGS, once, by a real id, in both places.
+  for (const [where, entries] of [["top-level", list(config.kv_namespaces)], [`env.${PREPROD}`, list(env.kv_namespaces)]]) {
+    for (const entry of entries) {
+      if (entry?.binding !== FLAGS_BINDING) refuse("C9", `${where} kv_namespaces binds "${entry?.binding}": the only key-value binding with a rule is ${FLAGS_BINDING}, the app's switch store`);
+      else if ("preview_id" in entry) refuse("C9", `${where} kv_namespaces "${FLAGS_BINDING}" states a "preview_id"; a store has one id for each environment and no other`);
+    }
+    if (entries.filter((e) => e?.binding === FLAGS_BINDING).length > 1) refuse("C9", `${where} kv_namespaces binds ${FLAGS_BINDING} more than once`);
+  }
+  for (const entry of list(config.kv_namespaces)) {
+    if (entry?.binding === FLAGS_BINDING && (typeof entry.id !== "string" || !KV_ID.test(entry.id))) refuse("C9", `top-level kv_namespaces "${FLAGS_BINDING}" has no store id (32 hex characters); bootstrap --flags-only makes the live store and gives its id`);
   }
   for (const kind of VALUE_KINDS) {
     if (kind in config && !isObject(config[kind])) refuse("C5", `top-level ${kind} is not an object`);
@@ -264,9 +287,18 @@ export function checkWorkerConfig(config, { domain, livePaths = [], allowCrons =
  */
 export function checkEnv(configs, opts) {
   const liveDatabaseIds = configs.flatMap(({ config }) => list(config?.d1_databases).map((e) => e?.database_id));
+  const storeIds = (pick) => configs.flatMap(({ config }) => list(pick(config)?.kv_namespaces).filter((e) => e?.binding === FLAGS_BINDING && typeof e.id === "string").map((e) => e.id));
+  const liveStoreIds = storeIds((config) => config);
   const results = configs.map(({ file, config, problem }) => (problem
     ? { file, worker: null, twin: null, refusals: [{ rule: "keys", message: problem }], notes: [] }
-    : { file, ...checkWorkerConfig(config, { ...opts, liveDatabaseIds }) }));
+    : { file, ...checkWorkerConfig(config, { ...opts, liveDatabaseIds, liveStoreIds }) }));
+  // One app has one store for each environment: every Worker of the repo that reads switches reads the same one.
+  for (const [where, ids] of [["live", new Set(liveStoreIds)], ["pre-prod", new Set(storeIds((config) => config?.env?.[PREPROD]))]]) {
+    if (ids.size > 1) {
+      results.push({ file: "kv_namespaces", worker: null, twin: null, notes: [],
+        refusals: [{ rule: "C9", message: `the repo's configs bind ${FLAGS_BINDING} to ${ids.size} different ${where} stores (${[...ids].join(", ")}); an app has one switch store for each environment` }] });
+    }
+  }
   const livePaths = opts.livePaths ?? [];
   if (livePaths.length > 0 && configs.every(({ config }) => list(config?.routes).length > 0)) {
     results.push({ file: "--path", worker: null, twin: null, notes: [],

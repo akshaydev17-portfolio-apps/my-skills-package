@@ -178,7 +178,7 @@ test("name: an environment may not rename its Worker", () => {
 });
 
 test("keys: a key without a rule is refused, at the top level and in the environment", () => {
-  assert.deepEqual(rules(check(t2With((env, top) => { top.kv_namespaces = [{ binding: "KV", id: "x" }]; }))), ["keys"]);
+  assert.deepEqual(rules(check(t2With((env, top) => { top.queues = { producers: [{ binding: "Q", queue: "x" }] }; }))), ["keys"]);
   assert.deepEqual(rules(check(t2With((env) => { env.queues = { producers: [] }; }))), ["keys"]);
   assert.deepEqual(rules(check(t2With((env, top) => { top.addresses = ["a@example.com"]; }))), ["keys"], "top level only, and it would follow a pre-prod deploy");
   assert.deepEqual(rules(check(t2With((env) => { env.route = "preprod.example.com/demo*"; }))), ["C2", "keys"]);
@@ -192,7 +192,7 @@ test("the key lists cover wrangler's schema: every key is harmless, has a rule, 
   const refused = new Set([
     "route", "durable_objects", "migrations", "exports", "first_party_worker", "logfwdr", "k2",
     "pages_build_output_dir", "site", "wasm_modules", "text_blobs", "data_blobs", "addresses",
-    "secrets", "workflows", "cloudchamber", "containers", "kv_namespaces", "queues", "connect", "vectorize",
+    "secrets", "workflows", "cloudchamber", "containers", "queues", "connect", "vectorize",
     "ai_search_namespaces", "ai_search", "agent_memory", "hyperdrive", "analytics_engine_datasets", "browser",
     "analytics", "ai", "images", "media", "otlp", "stream", "unsafe", "mtls_certificates", "tail_consumers",
     "streaming_tail_consumers", "dispatch_namespaces", "pipelines", "secrets_store_secrets", "artifacts",
