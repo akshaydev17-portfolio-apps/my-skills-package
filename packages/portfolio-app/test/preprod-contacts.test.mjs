@@ -746,7 +746,6 @@ test("which columns are scanned follows what SQLite stores, not what a column de
     "text in a column declared BLOB": [{ b: "'ada@example.com'" }, "loose\\.b"],
     "a column of a STRICT table that takes any value": [{ a: "'ada@example.com'" }, "strict_one\\.a"],
     "a table WITHOUT ROWID": [{ who: "'ada@example.com'" }, "no_rowid\\.who"],
-    "a generated column, which table_info does not list": [{ host: "'example.com'" }, "halves\\.joined"],
     "several at once, each named": [{ n: "'ada@example.com'", who: "'ada@example.com'" }, "loose\\.n, no_rowid\\.who"],
   };
   for (const [what, [values, label]] of Object.entries(cases)) {
@@ -759,6 +758,42 @@ test("which columns are scanned follows what SQLite stores, not what a column de
   const passed = await seed(blob);
   assert.equal(passed.code, 0, passed.out);
   assert.deepEqual(rows(blob.twin, "SELECT CAST(b AS TEXT) AS b, typeof(b) AS stored FROM loose"), [{ b: "ada@example.com", stored: "blob" }]);
+});
+
+test("a generated column that holds an address fails the seed, and nothing tells the app to declare it: the columns it is computed from are cleaned", async () => {
+  const CLEAN = 'a generated column cannot be changed: clean the columns it is computed from \\(declare them, or change them in preprod/after-seed\\.sql\\)';
+  const values = { n: "41", b: "X'00FF'", a: "'plain'", who: "'nobody'", host: "'example.com'" };
+  const refused = async (sc, command, message) => {
+    const r = await command(sc);
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, new RegExp(`${message}; "demo-preprod" was emptied again, so it holds no uncleared copy of prod$`));
+    assert.deepEqual(rows(sc.twin, APP_TABLES), [], "the copy is not kept");
+    assertSaysNoValue(r.out);
+    return r;
+  };
+  const finding = `in "demo-preprod" a value of halves\\.joined is shaped like an email address that is neither the owner's nor a placeholder, and ${CLEAN}`;
+  const undeclared = await refused(scene({ dump: typed(values) }), seed, finding);
+  assert.doesNotMatch(undeclared.out, /declare each|freeText/);
+  const beside = await refused(scene({ dump: typed({ ...values, who: "'ada@example.com'" }) }), seed, finding);
+  assert.match(beside.out, /does not name no_rowid\.who, and in "demo-preprod"/, "a column that can be declared is named beside it, with its own advice");
+
+  const JOINED = { table: "halves", column: "Joined" };
+  const entries = [{ ...JOINED, id: "local" }, { ...JOINED, freeText: "two halves of an address" }];
+  const names = `preprod/contact-columns\\.json names halves\\.Joined, and ${CLEAN}, and take the entry out`;
+  for (const entry of entries) {
+    for (const dump of [typed(values), typed(values).replace("host) VIRTUAL", "host) STORED")]) {
+      const sc = scene({ dump, declared: declare(USERS, INVITES, entry) });
+      await refused(sc, seed, names);
+      assert.deepEqual(sc.files.map((f) => f.name), ["dump.sql"], "refused before any UPDATE is sent");
+    }
+    const added = scene({ declared: declare(USERS, INVITES, entry), extraFiles: { "migrations/0003_halves.sql": `${TYPES[3]}\nINSERT INTO halves (local, host) VALUES ('ada', 'example.com');\n` } });
+    await refused(added, migrate, names);
+  }
+
+  const cleaned = scene({ dump: typed(values), extraFiles: { "preprod/after-seed.sql": "UPDATE halves SET host = 'nowhere';\n" } });
+  const viaFile = await seed(cleaned);
+  assert.equal(viaFile.code, 0, viaFile.out);
+  assert.match(viaFile.out, SCANNED, "the advice holds");
 });
 
 test("a virtual table is scanned where its text is stored, in the tables it keeps beside it", async (t) => {

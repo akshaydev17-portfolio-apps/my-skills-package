@@ -865,7 +865,7 @@ An entry is one of two kinds, and a column has at most one entry:
 | entry | what the seed does with the column |
 |---|---|
 | `table`, `column`, `id` | a **contact column**: it stores an address. Every value but the owner's is replaced, and that is proved. `id` is the column of the same table the placeholder is built from: the row's primary key. It must be unique wherever `column` is, and must be neither a contact column nor a free-text column itself |
-| `table`, `column`, `freeText` | a column of **free text**, in which a person may have written an address: a note, a chat message. Every address inside the text but the owner's is [replaced in place](#the-redaction-free-text) by `redacted@preprod.invalid`, and the [scan](#the-scan-every-other-column) then looks at the column like any other. `freeText` is the reason, in words, on one line; an entry without one is refused. Not for a column that is `UNIQUE`, where two rows would get the same placeholder, nor for a generated column, which cannot be written: clean the columns it is made from |
+| `table`, `column`, `freeText` | a column of **free text**, in which a person may have written an address: a note, a chat message. Every address inside the text but the owner's is [replaced in place](#the-redaction-free-text) by `redacted@preprod.invalid`, and the [scan](#the-scan-every-other-column) then looks at the column like any other. `freeText` is the reason, in words, on one line; an entry without one is refused. Not for a column that is `UNIQUE`, where two rows would get the same placeholder, nor for a [generated column](#the-scan-every-other-column) |
 
 An app that stores no address writes the empty list, `{ "election-atlas": [] }`. A database with
 no entry is refused by `check-env`, `seed` and `migrate --env preprod`; an entry that is neither
@@ -961,7 +961,10 @@ inside longer text, so `{"email":"<the owner's>"}` in a settings column needs no
 the patterns run, each occurrence of the owner's address and each `@preprod.invalid` is taken
 out of the value. An occurrence with more of an address around it belongs to someone else and
 is a finding: more before the owner's (`xowner@…`), or more after either
-(`…@example.com.au`, `…@preprod.invalid.example.com`). In the scan, then, a placeholder is any
+(`…@example.com.au`, `…@preprod.invalid.example.com`). Straight after a JSON escape (`\n`, `\t`,
+`\u00e9`) the owner's own address counts as somebody else's too, since the escape's last
+character reads as part of the address: an undeclared column that holds it there fails the
+seed. In the scan, then, a placeholder is any
 address at `preprod.invalid`, whatever stands before the `@`; only in a contact column can the
 tool tie `user-<id>` to its row, and that strict proof is unchanged. The domain is reserved, so
 no person has an address there.
@@ -977,7 +980,7 @@ follows from that rule:
 | what | how the scan treats it |
 |---|---|
 | a table `WITHOUT ROWID` | scanned like any other; the scan uses no rowid |
-| a generated column | scanned: it is a column, and one that joins two other columns around an `@` holds an address neither of them does |
+| a generated column | scanned: it is a column, and one that joins two other columns around an `@` holds an address neither of them does. It cannot be changed, so it cannot be declared either: an entry of either kind that names one fails the seed before anything is replaced, and so does one whose column a migration makes a generated one. When it holds an address, the message says to clean the columns it is computed from: declare them, or change them in `preprod/after-seed.sql` |
 | a value stored as a `BLOB` | not looked at, whatever its bytes spell: it is not text |
 | a view | not scanned: it stores nothing, and what it shows is in a table that is |
 | a virtual table (FTS5) | scanned where its text is stored: in the ordinary tables it keeps beside it, under their own names (`notes_fts_content.c0`). A seed never meets one, since D1 refuses to export a database that has one; a migration can make one |
@@ -1040,8 +1043,9 @@ text stays:
 | `https://ada@files.example.com/a` | `https://redacted@preprod.invalid/a` |
 | `https://example.com/@ada/post` | the same |
 
-The owner's address stays, in any case of letters, unless more of an address is around it; so do
-placeholders. JSON stays valid JSON, an address straight after an escape such as `\n` or `\u00e9`
+The owner's address stays, in any case of letters, unless more of an address is around it or it
+stands straight after a JSON escape (the limits below); a placeholder stays unless more of an
+address follows it. JSON stays valid JSON, an address straight after an escape such as `\n` or `\u00e9`
 included. Only a row the scan would find is written, so a second run writes nothing. A
 value the scan still finds afterwards becomes the placeholder whole: one that as a whole is an
 address in another script, for example.
@@ -1054,6 +1058,13 @@ free-text columns) walks each value with a recursive query, one `@` at a time. I
 - **It takes more than addresses.** In a value the scan finds, every `@` with an address
   character before it and a letter or digit after it is replaced, with the run of address
   characters around it: `logo@2x.png` and `react@18.2.0` become the placeholder too.
+- **The owner's address straight after a JSON escape is lost.** After `\n`, `\t` or `\u00e9` it
+  counts as somebody else's, as in the scan, and becomes the placeholder. The tool cannot tell
+  it from an address that begins with the escape's last character.
+- **One long value with many `@` is slow.** The cost of a value grows with the number of `@` in it
+  times its length ([measured](#redaction-cost)). Only values the scan finds are walked. A run past
+  a time limit of a remote D1 would fail the seed and empty the twin; what that limit is was not
+  verified.
 - **It fires the app's triggers on the twin**, as any `UPDATE` does; only the rewrite of the contact
   columns puts triggers aside. A trigger that stamps a row stamps the redacted ones. One that writes the old
   text somewhere else does not get an address past the seed: the scan runs after the redaction
@@ -1130,7 +1141,8 @@ A free-text entry follows the same order, but one whose column the copy lacks fa
   and two characters after the `@`, or one that is encoded or split over two columns that no
   generated column joins. It reads names and numbers as what they are: a person's name or phone
   number is not an address, and the rule is about addresses. What it does not see is not
-  redacted in a free-text column either.
+  redacted in a free-text column either. It also takes the owner's address straight after a JSON
+  escape for somebody else's.
 - In a free-text column, what only looks like an address (`logo@2x.png`, `react@18.2.0`) becomes
   the placeholder too, and the app's triggers fire for each row that is redacted.
 - A value that only looks like an address fails a seed until its column is declared, and that
@@ -2466,7 +2478,10 @@ afterwards, a second run wrote nothing, values the scan had not found were uncha
 address was kept and every JSON document was still valid. Without the `"` in the scan's
 whole-value rule, 2,907 of the JSON documents were read as one address and replaced whole; with
 it, none. 20,000 rows of 124 MB of text, 2,000 of them to change, took 2.6 seconds in SQLite;
-5,000 rows of 31 MB took 2 seconds through wrangler locally. The statement is about 5,000 bytes
+5,000 rows of 31 MB took 2 seconds through wrangler locally. <a id="redaction-cost"></a>Those are
+many small values. For one value the cost grows with the number of `@` in it times its length: in
+local SQLite, 100 KB with about 2,000 `@` took 0.25 seconds, 1 MB with about 10,000 took 12, and
+1.8 MB with about 20,000 took 46. The statement is about 5,000 bytes
 for each column, and compiles with 20 columns under an expression depth of 100 and 25,000
 operations; the tool puts at most eight in one. The same local D1 gave the limit of the scan's
 statement: 74 columns ran, 75 and 100 were refused.
@@ -2564,7 +2579,7 @@ services accept them.
     not, the proof still decides: it is a query, and the values it returns are compared by the
     tool;
   - that `wrangler d1 execute --remote --json` answers several statements with one result set
-    each, in the order asked, with an empty one for `PRAGMA table_info` of a table that does not
+    each, in the order asked, with an empty one for `PRAGMA table_xinfo` of a table that does not
     exist. The tool refuses when the number of answers is not the number of questions; an answer
     in another order would show as a declared column reported missing;
   - that GitHub gives the step the `preprod` environment's `PREPROD_OWNER_EMAIL` through the

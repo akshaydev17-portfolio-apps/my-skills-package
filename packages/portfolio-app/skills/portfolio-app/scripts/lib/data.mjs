@@ -264,14 +264,36 @@ const FIX_DECLARATION = "correct the entry if its name is misspelt or the column
 /** The tables `entries` name, each once. */
 const tablesOf = (entries) => [...new Map(entries.map((e) => [foldName(e.table), e.table])).values()];
 
-/** Reads the tables of `entries` and returns `has(entry, column)`: whether the entry's table is there with that column. */
+/** Whether a row of `PRAGMA table_xinfo` is a generated column, virtual or stored. */
+const isGenerated = ({ hidden }) => hidden === 2 || hidden === 3;
+
+/** What to do about an address in a generated column, whether an entry names the column or not. */
+const CLEAN_SOURCES = `a generated column cannot be changed: clean the columns it is computed from (declare them, or change them in ${AFTER_SEED_FILE})`;
+
+/**
+ * Reads the tables of `entries` and returns `has(entry, column)`: whether the entry's table is
+ * there with that column, one that can be written; and `generated(entry, column)`: whether it is
+ * there with that column as a generated one.
+ */
 function readColumns(ctx, configPath, database, entries) {
   const tables = tablesOf(entries);
-  if (tables.length === 0) return () => false;
-  const schema = querySets(ctx, configPath, PREPROD, database, tables.map((table) => `PRAGMA table_info(${ident(table)})`).join("; "), { quiet: true });
+  if (tables.length === 0) return { has: () => false, generated: () => false };
+  const schema = querySets(ctx, configPath, PREPROD, database, tables.map((table) => `PRAGMA table_xinfo(${ident(table)})`).join("; "), { quiet: true });
   if (schema.length !== tables.length) throw new Error(`reading the tables of the contact columns of "${database}" gave ${schema.length} answer(s) to ${tables.length} question(s)`);
-  const columnsOf = new Map(tables.map((table, i) => [foldName(table), new Set(schema[i].map((column) => foldName(column.name)))]));
-  return (entry, column) => columnsOf.get(foldName(entry.table)).has(foldName(column));
+  const columnsOf = new Map(tables.map((table, i) => [foldName(table), new Map(schema[i].map((column) => [foldName(column.name), column]))]));
+  const find = (entry, column) => columnsOf.get(foldName(entry.table)).get(foldName(column));
+  return {
+    has: (entry, column) => find(entry, column)?.hidden === 0,
+    generated: (entry, column) => isGenerated(find(entry, column) ?? {}),
+  };
+}
+
+/** Throws when an entry declared for `source`, of either kind, names a generated column of the pre-prod database: no UPDATE can clean it. */
+function refuseGenerated(ctx, configPath, database, source) {
+  const entries = [...entriesFor(ctx.contacts.listed, source), ...freeTextFor(ctx.contacts.listed, source)];
+  const { generated } = readColumns(ctx, configPath, database, entries);
+  const computed = entries.filter((entry) => generated(entry, entry.column));
+  if (computed.length > 0) throw new Error(`${CONTACTS_FILE} names ${labels(computed)}, and ${CLEAN_SOURCES}, and take the entry out`);
 }
 
 /**
@@ -290,7 +312,7 @@ function readColumns(ctx, configPath, database, entries) {
  * dropped for the rewrite and made again, word for word, in the same file.
  */
 function replaceContacts(ctx, configPath, database, entries) {
-  const has = readColumns(ctx, configPath, database, entries);
+  const { has } = readColumns(ctx, configPath, database, entries);
   const lagging = entries.filter((entry) => !has(entry, entry.column));
   const present = entries.filter((entry) => has(entry, entry.column));
   const noId = present.filter((entry) => !has(entry, entry.id));
@@ -363,6 +385,7 @@ function redactAndScan(ctx, configPath, database, source) {
   const schema = tables.length === 0 ? [] : querySets(ctx, configPath, PREPROD, database, tables.map((table) => `PRAGMA table_xinfo(${ident(table)})`).join("; "), { quiet: true });
   // A table always has a column: an empty answer is a question that was not answered, and its table would go unscanned.
   if (schema.length !== tables.length || schema.some((columns) => columns.length === 0)) throw new Error(`reading the columns of "${database}" for the scan did not answer for every table`);
+  const computed = new Set(tables.flatMap((table, i) => schema[i].filter(isGenerated).map((column) => columnKey({ table, column: column.name }))));
   const columnsOf = tables.map((table, i) => ({ table, columns: schema[i].map((column) => column.name) }));
   // A declared contact column was replaced and proved just now, strictly; the scan is for the rest.
   const plan = columnsOf.map(({ table, columns }) => ({ table, columns: columns.filter((column) => !replaced.has(columnKey({ table, column }))) })).filter(({ columns }) => columns.length > 0);
@@ -393,9 +416,14 @@ function redactAndScan(ctx, configPath, database, source) {
 
   const whose = owner ? "neither the owner's nor a placeholder" : `not a placeholder (the owner's address did not reach this run, so the owner's own counts as anyone's: ${OWNER_EMAIL_HOW})`;
   const stray = found.filter((column) => !declaredText.has(columnKey(column)));
-  if (stray.length > 0) {
-    throw new Error(`${CONTACTS_FILE} does not name ${labels(stray)}, and in "${database}" a value there is shaped like an email address that is ${whose}: declare each in ${CONTACTS_FILE}, as a contact column ({ "table", "column", "id" }) so that the whole value is replaced, or, when it is free text in which people may have written an address, as { "table", "column", "freeText": "<the reason>" } so that the addresses inside it are`);
+  const strayComputed = stray.filter((column) => computed.has(columnKey(column)));
+  const strayPlain = stray.filter((column) => !computed.has(columnKey(column)));
+  const problems = [];
+  if (strayPlain.length > 0) {
+    problems.push(`${CONTACTS_FILE} does not name ${labels(strayPlain)}, and in "${database}" a value there is shaped like an email address that is ${whose}: declare each in ${CONTACTS_FILE}, as a contact column ({ "table", "column", "id" }) so that the whole value is replaced, or, when it is free text in which people may have written an address, as { "table", "column", "freeText": "<the reason>" } so that the addresses inside it are`);
   }
+  if (strayComputed.length > 0) problems.push(`in "${database}" a value of ${labels(strayComputed)} is shaped like an email address that is ${whose}, and ${CLEAN_SOURCES}`);
+  if (problems.length > 0) throw new Error(problems.join("; "));
   if (found.length > 0) throw new Error(`${labels(found)}: declared free text and redacted, and in "${database}" a value there is still shaped like an email address that is ${whose}: a trigger of the app may have written it back`);
   const stored = new Set(toRedact.flatMap(({ table, columns }) => columns.map((column) => columnKey({ table, column }))));
   return [
@@ -433,6 +461,7 @@ async function seedDatabase(ctx, configPath, { source, target }, cloneDir, { mig
     await orEmptied(ctx, configPath, target.name, () => {
       const imported = wrangler(ctx, configPath, PREPROD, ["d1", "execute", target.name, "--yes", "--file", dump]);
       if (imported.code !== 0) throw wranglerFailed(ctx, `importing the copy into "${target.name}" failed`, imported);
+      refuseGenerated(ctx, configPath, target.name, source.name);
       // First of all, so that the copy holds other people's addresses no longer than it must.
       contact = replaceContacts(ctx, configPath, target.name, entries);
       // A column the copy lacks may be new, renamed or misspelt; the addresses may be under another name.
@@ -476,10 +505,11 @@ async function seedDatabase(ctx, configPath, { source, target }, cloneDir, { mig
  * If this throws, the caller empties the database.
  */
 function contactsAfterMigration(ctx, configPath, { source, target }, missingAtSeed) {
+  refuseGenerated(ctx, configPath, target.name, source.name);
   const { present, lagging } = replaceContacts(ctx, configPath, target.name, missingAtSeed);
   if (lagging.length > 0) throw new Error(`${CONTACTS_FILE} names ${labels(lagging)}, which "${target.name}" had neither before nor after the migrations: ${FIX_DECLARATION}`);
   const provedAtSeed = entriesFor(ctx.contacts.listed, source.name).filter((entry) => !missingAtSeed.includes(entry));
-  const has = readColumns(ctx, configPath, target.name, provedAtSeed);
+  const { has } = readColumns(ctx, configPath, target.name, provedAtSeed);
   const still = provedAtSeed.filter((entry) => has(entry, entry.column));
   const scanned = redactAndScan(ctx, configPath, target.name, source.name);
   const proved = [...proveContacts(ctx, configPath, target.name, still, placeholderFormSql), ...proveContacts(ctx, configPath, target.name, present, proofSql)];
