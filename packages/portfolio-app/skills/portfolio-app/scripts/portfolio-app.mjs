@@ -35,7 +35,7 @@ import { argvFromInputs } from "./lib/action-inputs.mjs";
 import { checkProductionAccess, inspectHostAccess, tokenExpiry } from "./lib/check-access.mjs";
 import { checkEnv, formatCheckEnv } from "./lib/check-env.mjs";
 import { listAccessApps, listAccessPolicies, listServiceTokens, withoutAccount } from "./lib/cloudflare.mjs";
-import { configProblem, loadWorkerConfigs, workersOf } from "./lib/configs.mjs";
+import { bindingsOf, configProblem, loadWorkerConfigs, workersOf } from "./lib/configs.mjs";
 import { OWNER_EMAIL_SECRET, checkContactColumns, loadContacts, ownerAddress } from "./lib/contacts.mjs";
 import { migrateConfig, seedConfig } from "./lib/data.mjs";
 import { applyRollback, formatStatus, fullSha, planRollback, releaseGate, runningVersion, verifyDeploy } from "./lib/deploys.mjs";
@@ -51,7 +51,7 @@ import { applyReleaseTag, planReleaseTag } from "./lib/release-tag.mjs";
 import { isVersion } from "../reader/flags-provider.mjs";
 import { applyFlagStore, formatFlagStorePlan, planFlagStore, usesFlags } from "./lib/flags-bootstrap.mjs";
 import { FLAGS_FILE, emptyDeclaration, isScanned, lineProblem, parseFlagsFile, scanReads, usageFindings } from "./lib/flags-file.mjs";
-import { NOTES_KEY, readKey } from "./lib/flags-store.mjs";
+import { FLAGS_BINDING, NOTES_KEY, readKey } from "./lib/flags-store.mjs";
 import { cloneRepo } from "./lib/local.mjs";
 import { RELEASE_BRANCH, applyBranchRestriction, checkBranchRestriction, planBranchRestriction } from "./lib/branch-policy.mjs";
 import { applyPreprodBootstrap, formatPreprodPlan, planPreprodBootstrap } from "./lib/preprod.mjs";
@@ -171,9 +171,15 @@ pre-prod (preprod.<domain>, every app behind one sign-in app; the README has the
       Exits 0 only when Cloudflare says every Worker of the app is running that commit.
   portfolio-app status --env <env> [--clone <dir>] [--wrangler <path>…]
       Prints the commit each Worker is running. Reads only.
-  portfolio-app release-gate --repo <owner/name> --sha <commit> [--clone <dir>] [--wrangler <path>…]
-      Exits 0 only when the commit is on the default branch, GitHub's newest preprod
-      deployment of it succeeded, and every pre-prod Worker is running it now.
+  portfolio-app release-gate --repo <owner/name> --sha <commit> [--version vX.Y.Z] [--clone <dir>]
+                          [--wrangler <path>…]
+      Before a release, and before anything is deployed. Exits 0 only when the commit is on
+      the default branch, GitHub's newest preprod deployment of it succeeded, every pre-prod
+      Worker is running it now, and the version the release is started with is one live's
+      record of the release could take: pre-prod's release record holds the commit under
+      exactly that version, and live's holds it so or can take it. Without --version it
+      passes only while live's record holds no version. It is the check flags release and
+      release-tag make after the deploy, made before it. Reads only.
   portfolio-app release-tag --sha <commit> --version vX.Y.Z [--repo <owner/name>] [--clone <dir>]
                           [--wrangler <path>…] [--apply]
       For the last step of an app's release job. Plans (default) or creates (--apply) the tag
@@ -554,15 +560,56 @@ async function statusCommand(values, deps) {
   return 0;
 }
 
+/**
+ * `release-gate`: may this commit be released to live, under the version the release is started
+ * with? It runs before anything is deployed. It reads GitHub, what pre-prod runs and the two
+ * release records, and writes nothing.
+ */
 async function releaseGateCommand(values, deps) {
   const repo = repoArg(values.repo, "release-gate");
   const sha = shaArg(values.sha, "--sha");
+  const version = values.version === undefined ? undefined : versionArg(values.version);
   const { configs } = workerConfigs(values, deps.run);
-  const { ok, checks } = await releaseGate({ cf: deployCf(values, deps), run: deps.run },
-    { repo, sha, workers: workersOf(configs, PREPROD).map((w) => w.worker) });
+  const cf = deployCf(values, deps);
+  const { checks } = await releaseGate({ cf, run: deps.run }, { repo, sha, workers: workersOf(configs, PREPROD).map((w) => w.worker) });
+  const versioned = await versionGate({ cf, repo, configs }, { sha, version });
+  checks.push(...versioned.checks);
+  const ok = checks.every((c) => c.ok);
   for (const c of checks) deps.log(`${c.ok ? "✓" : "✗"} ${c.reason}`);
-  deps.log(ok ? `${sha} may be released to ${PRODUCTION}` : `${sha} may NOT be released — refusing`);
+  deps.log(ok ? `${sha} may be released to ${PRODUCTION}${versioned.as ? ` as ${versioned.as}` : ", without a version"}` : `${sha} may NOT be released — refusing`);
   return ok ? 0 : 1;
+}
+
+/**
+ * The release gate's rule about the version: `{ as, checks: [{ ok, reason }] }`, `as` being the
+ * version the release would be recorded under, or null. It asks releaseVersionRule about live,
+ * as `flags release --env production` does after the deploy, so what passes here is what can be
+ * recorded there. It reads live's release record and, for a version, pre-prod's.
+ *
+ * One case is decided without the record: no version is given, no Worker config binds the
+ * switch store in live, and the token is refused the list of stores. That is an app with no
+ * switches, whose token never needed the permission; it is taken to have no record.
+ */
+async function versionGate(ctx, { sha, version }) {
+  let live;
+  try {
+    const store = await lookupStore(ctx.cf, { repo: ctx.repo, environment: PRODUCTION, configs: ctx.configs });
+    live = store ? await readRecord(ctx.cf, store.id) : emptyRecord();
+  } catch (err) {
+    const bound = ctx.configs.some(({ config }) => (bindingsOf(config, PRODUCTION).kv_namespaces ?? []).some((entry) => entry?.binding === FLAGS_BINDING));
+    if (version === undefined && err.permission && !bound) {
+      return { as: null, checks: [{ ok: true, reason: `no version was given, and none is needed: no Worker config binds ${FLAGS_BINDING} in live and the deploy token may not read key-value stores, so the app is taken to have no switch store and no release record` }] };
+    }
+    return { as: null, checks: [{ ok: false, reason: `live's release record could not be read, so whether ${sha} may be released ${version ? `as ${version}` : "without a version"} is not known: ${withoutAccount(err.message)}` }] };
+  }
+  const { recordedAs, problems } = await releaseVersionRule(ctx, { environment: PRODUCTION, record: live, sha, version });
+  if (problems.length > 0) {
+    const start = version === undefined ? `. Start the release with the version pre-prod's record holds ${sha} under (flags notes --env ${PREPROD} shows it)` : "";
+    return { as: null, checks: problems.map((problem) => ({ ok: false, reason: `${problem}${start}` })) };
+  }
+  return { as: recordedAs, checks: [{ ok: true, reason: recordedAs
+    ? `pre-prod's release record holds ${sha} as ${recordedAs}, and live's holds it so or can take it`
+    : `no version was given, and none is needed: live's release record holds no version yet` }] };
 }
 
 /**
@@ -1028,8 +1075,7 @@ async function flagsLiveCommand(values, deps, { rollback }) {
   if (misplaced) problems.push(misplaced);
   const own = versionOf(record, sha);
   const recordedAs = version ?? own;
-  if (!rollback && recordedAs) problems.push(...await versionProblems(ctx, { sha, version: recordedAs, released: ctx.environment === PRODUCTION }));
-  else if (!rollback && lastVersion(record)) problems.push(`${where} records its releases by version, and ${sha} has none: give it one with --version vX.Y.Z`);
+  if (!rollback) problems.push(...(await releaseVersionRule(ctx, { environment: ctx.environment, record, sha, version })).problems);
   if (rollback && record.live === sha && names.length > 0) problems.push(`${sha} is already the release recorded as live in ${where}, so there is no rollback to record: turn the switch on with flags on --env ${ctx.environment} ${names.map((n) => `--flag ${n}`).join(" ")}`);
   let before;
   if (problems.length === 0 && record.live && record.live !== sha) {
@@ -1079,6 +1125,22 @@ async function flagsLiveCommand(values, deps, { rollback }) {
 function versionArg(raw) {
   if (!isVersion(raw)) throw new UsageError(`--version must be v and three numbers, as in v1.0.0, with nothing before or after: got ${JSON.stringify(raw)}`);
   return raw;
+}
+
+/**
+ * The rule about the version of a release of `sha` in `environment`, started with `version` or
+ * with none: `{ recordedAs, problems }`. `record` is that environment's own release record, and
+ * `recordedAs` the version the release is recorded under: the one given, or the one the record
+ * holds for `sha`, or null. With a version it is versionProblems; without one the release is
+ * refused once the record holds any version.
+ *
+ * It is the one place the rule is written. `flags release` asks it when a release is recorded
+ * and the release gate asks it, about live, before the release is deployed.
+ */
+async function releaseVersionRule(ctx, { environment, record, sha, version }) {
+  const recordedAs = version ?? versionOf(record, sha);
+  if (recordedAs) return { recordedAs, problems: await versionProblems(ctx, { sha, version: recordedAs, released: environment === PRODUCTION }) };
+  return { recordedAs, problems: lastVersion(record) ? [`${envName(environment)} records its releases by version, and ${sha} has none: give it one with --version vX.Y.Z`] : [] };
 }
 
 /**

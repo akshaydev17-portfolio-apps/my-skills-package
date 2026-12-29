@@ -1660,7 +1660,7 @@ Cloudflare, not taken from a job that says it deployed.
 ```sh
 portfolio-app verify-deploy --env <env> --sha <commit>
 portfolio-app status --env <env>
-portfolio-app release-gate --repo <owner/name> --sha <commit>
+portfolio-app release-gate --repo <owner/name> --sha <commit> [--version vX.Y.Z]
 portfolio-app rollback --env <env> --to <commit> [--apply]
 portfolio-app rollback --env production --to <commit> --broken "<what broke>" --seen <what showed it> --by <name> [--apply]
 ```
@@ -1669,11 +1669,61 @@ A Worker whose serving version has no tag reads as "no commit tag" and fails `ve
 and the gate. That is every Worker on the account until its repo deploys with `--tag`, and
 possibly a Worker after a secret is set on it (see the research notes).
 
-`release-gate` passes only when all three hold, each read at that moment: the commit is on the
+`release-gate` passes only when all four hold, each read at that moment: the commit is on the
 repo's default branch; GitHub's newest `preprod` deployment record for the commit ended in
-`success`; every pre-prod Worker of the app is running the commit. The second rule reads the
-newest record only, so a deploy workflow's jobs must run one after another (`needs:`): then a
-failed job is the newest record, or stops the later ones.
+`success`; every pre-prod Worker of the app is running the commit; and the version the release is
+started with is one the release can be recorded under ([below](#the-gates-version-rule)). The
+second rule reads the newest record only, so a deploy workflow's jobs must run one after another
+(`needs:`): then a failed job is the newest record, or stops the later ones.
+
+<a id="the-gates-version-rule"></a>
+**The version, asked before the deploy.** `--version` (the action's input `version`) is the
+version the release is started with. The rule is the one `flags release --env production` and
+`release-tag` enforce after the deploy
+([A release's version and its tag](#a-releases-version-and-its-tag)), asked by the gate before
+anything is deployed. The gate and `flags release` call the same function for it, so the gate
+passes no version that live's recording would then refuse:
+
+| the release is started | live's record | the gate |
+|---|---|---|
+| with a version | holds the commit under it, or can take it (the commit has no other version there, and the version is higher than every version live recorded) | passes only when pre-prod's record holds the commit under exactly that version now. Otherwise it refuses and prints the command that records it on pre-prod first: `flags release --env preprod --sha <commit> --version vX.Y.Z --by <name>` |
+| with a version | holds the commit under another, or holds one as high | refuses, with live's reason. Pre-prod's record is not read |
+| without a version | holds no version: an app that records none yet | passes, and says that none was needed. A release without a version is recorded as it always was |
+| without a version | holds a version, and holds the commit under one | asks the rule above for that version: the commit keeps it |
+| without a version | holds a version, and none for the commit | refuses: once an app is versioned every release has a version. Start the release with the one pre-prod's record holds the commit under |
+| with a version that is not `vX.Y.Z` | not read | exit 2, before any request |
+| either way | cannot be read, or pre-prod's cannot when a version is given | refuses, and names the record |
+
+An app's first version follows from the first and third rows: until live has recorded a version,
+a release started without one passes, also when pre-prod already shows a preview label for the
+commit. `flags release --env production` without `--version` accepts the same. So the release
+workflow of an app that shows its notes by version makes `version` a required input of its own.
+
+What the gate reads for this, and with what:
+
+- **The stores.** The key `releases` of the app's live switch store, `<repo>-flags`, and, when
+  there is a version to check, the same key of its pre-prod store, `<repo>-flags-preprod`
+  ([The stores](#the-stores)). It finds both by name in the account's list of key-value stores. It
+  reads no other key, no database and no Worker.
+- **The credential.** The deploy token the step already has: `cloudflare-api-token`, the
+  `CLOUDFLARE_API_TOKEN` secret of the `production` environment the job declares. That is the
+  same narrow token pre-prod's jobs hold, and its key-value permission is for the account, so it
+  reads pre-prod's store from a job that declares `production`. `release-tag` has made these same
+  three reads, with this token, in that job since the version that brought versions.
+- **No write, and no new permission.** Every request is a `GET`. An app with switches gave the
+  deploy token `Workers KV Storage: Edit` when it got its stores, which covers the reads. An app
+  with no switch store needs nothing added either: when no version is given, no Worker config
+  binds `FLAGS` in live and the token is refused the list of stores, the gate takes the app to
+  have no release record and passes that rule, saying so. With a version, or with a `FLAGS`
+  binding, a refused read refuses the release and names the permission.
+
+What it prints is the commit, the version, each rule with `✓` or `✗` and its reason, and the
+verdict. A refusal names the version a record holds for that commit when it is another one. It
+prints no count from a store and nothing an app's database holds: it reads no database.
+
+The gate reads at one moment and the recording comes later. A preview label moved on pre-prod
+between the two, or a release live recorded in between, is found by `release-tag` and
+`flags release`, which ask the rule again.
 
 GitHub makes such a record for any job that declares an environment, whatever the job does. So:
 
@@ -1846,7 +1896,9 @@ line. The job needs Node 20 or newer; `migrate` and `seed` also download wrangle
 reaches the tool as the environment variable `PREPROD_OWNER_EMAIL`, like the two credentials,
 and an app that declares no column, contact or free text, leaves it out (given all the same, it lets the scan
 tell the owner's address from another person's).
-`release-gate` needs `contents: read` and `deployments: read` on the job's token. `check-env`
+`release-gate` needs `contents: read` and `deployments: read` on the job's token, and takes the
+release's `version` ([the gate's version rule](#the-gates-version-rule)): an app that records no
+versions leaves it out, and the step goes before the deploy. `check-env`
 reads the repo's two environments with the job's token unless `files-only` is `"true"`.
 `flags-check` needs a checkout and no token. `rollback` takes `broken`, `seen` and `by` for a
 broken live release (all empty: the plain rollback). `flags-record-check` needs a checkout that
@@ -2156,6 +2208,43 @@ each such column:
 and the same for a second column that holds the label (quiz-app's table keyed by it). No input,
 no secret and no bootstrap run goes with it. On an older version the entry is refused as a
 misspelt contact column, so the entry and the new version go in together.
+
+#### Moving an app from version 7 to the next major version
+
+`release-gate` takes the version a release is started with and refuses, before the deploy, what
+`release-tag` and `flags release --env production` refused only after it
+([the gate's version rule](#the-gates-version-rule)). **By RELEASING.md's rule that is a major
+version**, for the gate's part: a command refuses what it did not refuse before. The new input
+(`version`) alone would be a minor. What `release-gate` passed on `v7.0.0` and now refuses:
+
+- a release started without a version, once live's record holds one;
+- a release whose live release record cannot be read: Cloudflare's key-value API does not
+  answer, a Worker config binds `FLAGS` in live to a store that is not `<repo>-flags`, or the
+  deploy token of an app whose Workers bind `FLAGS` may not read key-value stores.
+
+No app has recorded a version in live when this is written, so no release that passed is known
+to be refused. The version's number is set when it is cut.
+
+**An app that records no versions changes its `uses:` lines and nothing else.** Its gate makes
+one or two more reads (the list of key-value stores and, if the app has a live switch store, its
+`releases` key) and passes the new rule with "no version was given, and none is needed". No
+input is removed or renamed, no secret, permission or bootstrap run is added, and the deploy
+token is the one it has.
+
+An app that shows its notes by version adds, in the pull request that names the new version:
+
+```yaml
+- uses: akshaydev17-portfolio-apps/my-skills-package/actions/release-gate@<the new version>
+  with:
+    sha: ${{ inputs.sha }}
+    version: ${{ inputs.version }}     # the same input the release-tag step takes
+    cloudflare-api-token: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+    cloudflare-account-id: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+```
+
+in the gate step it already has, before the deploy. A check of its own that the version is well
+formed can go: the gate exits 2 on a malformed one before any request. `release-tag` stays as
+it is, last in the job.
 
 ## Feature switches
 
@@ -2741,7 +2830,9 @@ exactly the version live already holds for that same commit); pre-prod's own ear
 block it, so a preview may move to a newer commit and a commit may be given a different number,
 and the newest recording wins for what the page shows. The tag step and the production recording
 key on live only, with one cross-check: pre-prod must be showing that commit under that version
-at release time, so the owner released what he read.
+at release time, so the owner released what he read. [`release-gate --version`](#the-gates-version-rule)
+asks that same rule before the release is deployed, so a release started with a version pre-prod
+does not hold for the commit stops there, with live untouched.
 
 `flags release` refuses these, and writes nothing:
 
@@ -3001,8 +3092,10 @@ version pre-prod now shows for that commit:
 gh workflow run release.yml -f sha=<commit> -f version=v1.0.0     # the app's release workflow; the input names are the app's
 ```
 
-Its last step, `release-tag`, creates the tag `v1.0.0` at `<commit>`. Then live's record, with
-the owner's words:
+Its gate step, given the version, refuses before the deploy unless pre-prod's record holds
+`<commit>` as `v1.0.0`: then nothing has run, and the fix is the second command above for the
+commit and version the owner named, and the workflow again. Its last step, `release-tag`, creates
+the tag `v1.0.0` at `<commit>`. Then live's record, with the owner's words:
 
 ```sh
 portfolio-app flags before-notes --env production --by <name> --word "<the owner's words>" \
@@ -3015,6 +3108,8 @@ portfolio-app flags notes --env production
 `before-notes` goes first so that live's page gets both blocks in one write. Every later release
 is the two `flags release` lines and the workflow, with the next version.
 
+The rest of this section is for a release that deployed all the same: its workflow gave the gate
+no `version`, or pre-prod's label was moved after the gate read it.
 If pre-prod's record did not hold the commit under that version, the tag step refuses and the
 release itself has still run. Live's `flags release` refuses for the same reason. Record it on
 pre-prod first, which needs pre-prod to still run that commit: `flags release --env preprod --sha
@@ -3032,8 +3127,9 @@ first. No command records a version on live that pre-prod does not hold.
 
 Parts of the approved design that this version leaves out, so nobody relies on them:
 
-- **The release gate's fourth rule.** The design has `release-gate` also require a recorded
-  check of pre-prod's commit "as live will be". `release-gate` still has its three rules. The
+- **The release gate's rule about a recorded check.** The design has `release-gate` also require
+  a recorded check of pre-prod's commit "as live will be". `release-gate` has its three rules
+  about the commit and the one about the version, and not this one. The
   record that exists is held at the turn-on, not at the release: a release of code whose
   switches are all off needs none.
 - **The per-request override** by which a hosted check asks pre-prod for "as live will be", and
@@ -3068,6 +3164,15 @@ here reached GitHub or Cloudflare:
 - whether a tag pushed with the job's token starts any workflow of the app that listens for
   tags. GitHub documents that an event made with that token starts no workflow run; that was
   not read again for this change, and not tried;
+- the gate's version rule on a runner. The tests run it against the suite's in-memory stores,
+  filled by the real `flags release`, with a stand-in token and stubbed answers from GitHub: they
+  show which verdict follows from which two records, that it is the verdict live's recording then
+  gives, that only `GET`s are made, and which three paths are read. They do not show that the
+  `production` environment's real token may list the account's stores and read pre-prod's
+  (stated above from how the token is set up, and from `release-tag` needing the same reads; no
+  release has run that step either), nor what Cloudflare answers a token without the permission
+  (the stand-in answers 403, as the API reference says). The action's `version` input is shown to
+  reach the command through the stand-in runner, not through GitHub;
 - the stores as Cloudflare keeps them, and a deployed Worker serving the new document: the
   tests use the suite's in-memory store, and the provider under Node and behind the OpenFeature
   SDK;
