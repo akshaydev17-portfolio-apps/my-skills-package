@@ -993,7 +993,8 @@ holds the commit pre-prod runs, and is a step of the pre-prod deploy job
 itself, after its smoke check ([The recorded check](#the-recorded-check-before-a-switch-goes-on-in-live)).
 There is no action for `bootstrap`
 or `bootstrap-site`, which need the setup token, none for `verify`, and none for the commands
-that turn a switch, which must not run in a job that declares `preprod` or `production`.
+that turn a switch, which must not run in a job that declares `preprod` or `production`. The one
+action that changes a switch is `rollback` with `broken`, which can only switch off.
 
 `@v2.0.0` is a fixed tag: one version of the actions, on one commit. It cannot be moved or
 deleted: since 2026-12-29 a repository ruleset refuses both for every version tag, so a version
@@ -1181,7 +1182,7 @@ touches it, and the plan says so by name:
 - the **setup token** (keychain account `cloudflare-setup-token`) creates the store. Without the
   permission the plan shows a `✗`, exits 2 and creates nothing;
 - the **deploy token** (keychain account `cloudflare-deploy-token`, and the
-  `CLOUDFLARE_API_TOKEN` secret of the two GitHub environments) turns switches and deploys the
+  `CLOUDFLARE_API_TOKEN` secret of the two GitHub environments) turns switches, `rollback --broken` included, and deploys the
   Workers that bind the store. The plan shows a `!` when it cannot even list stores. A token
   that may read but not write passes the plan: that is found at the first flip, which then
   names the permission and the token again.
@@ -1200,10 +1201,12 @@ What a store holds:
 | `release-notes` | the document behind the release-notes page | the Workers, through the reader; the tool |
 | `releases` | the release record: every release in the order it was first recorded, its notes (a withdrawn one with when and why), and which release is live | the tool |
 | `log/<time>-<id>` | one entry for each flip, recorded check, release, rollback and withdrawn note, written once | the tool |
-| `checks/<commit>` | pre-prod's store only: the checks recorded for that commit, each with when, by whom, which checks, the run's address and the switches that were on | the tool, before a switch goes on in live |
+| `checks/<commit>` | pre-prod's store only: the checks recorded for that commit, each with when, by whom, which checks, the run's address and the switches that were on | the tool, before a switch goes on in live and in `flags report` |
 
 The store is not the app's database and not part of a Worker version. A database restore, a
-re-seed of pre-prod and a rollback of a Worker leave every switch and the whole log as they were.
+re-seed of pre-prod and a rollback of a Worker leave every switch and the whole log as they were;
+what [`rollback --broken`](#a-broken-live-release-rollback---broken) switches off is a write of
+its own, after the Workers are back.
 Nothing is ever deleted from a store: a retired switch's entry stays, so a rollback to code that
 still reads it finds it as it was.
 
@@ -1706,7 +1709,7 @@ and its value is never written to a file, a log line or the plan output.
 | service | account | token | used for |
 |---|---|---|---|
 | `portfolio-app` | `cloudflare-setup-token` | broad setup token; permissions below | Cloudflare API calls from this machine only |
-| `portfolio-app` | `cloudflare-deploy-token` | the narrow deploy token the sub-apps' CI deploys with | sent to GitHub as `CLOUDFLARE_API_TOKEN`; and, on this machine, the pre-prod commands that read, migrate, set a pre-prod Worker's secrets or roll back, and the `flags` commands. For an app with switches it also needs `Workers KV Storage: Edit`: the `flags` commands write the store with it, and it deploys Workers that bind the store |
+| `portfolio-app` | `cloudflare-deploy-token` | the narrow deploy token the sub-apps' CI deploys with | sent to GitHub as `CLOUDFLARE_API_TOKEN`; and, on this machine, the pre-prod commands that read, migrate, set a pre-prod Worker's secrets or roll back, and the `flags` commands. For an app with switches it also needs `Workers KV Storage: Edit`: the `flags` commands and `rollback --broken` write the store with it, and it deploys Workers that bind the store |
 | `portfolio-app` | `preprod-checks-client-id`, `preprod-checks-client-secret` | the pre-prod service token's two values | written by `bootstrap-site --env preprod --apply`; sent to a repo's `preprod` environment as `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET` |
 
 The setup token's permissions, as the Cloudflare dashboard names them. Some reads name a missing

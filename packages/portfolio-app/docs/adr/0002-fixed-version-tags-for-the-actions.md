@@ -64,8 +64,8 @@ That rule had three faults.
   Its cost: it is one version line for the whole repository, so no second set of actions here
   could have versions of its own in this form.
 - **`<name>/vX.Y.Z`, for each action or for the set.** Dependabot supports it and treats each
-  prefix as its own line. Rejected because the nine actions are one tool run from one checkout:
-  nine lines would let an app mix versions of a tool that is tested as one. One prefix for the
+  prefix as its own line. Rejected because the actions are one tool run from one checkout:
+  a line for each would let an app mix versions of a tool that is tested as one. One prefix for the
   set would work and buys nothing until a second set exists; a pin would read
   `actions/check-env@portfolio-app-actions/v2.0.0`.
 - **`<package>@X.Y.Z`, the form of the npm package tags.** Rejected: Dependabot does not read a
