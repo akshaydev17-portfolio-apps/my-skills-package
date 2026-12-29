@@ -124,7 +124,8 @@ test("without --env, bootstrap and verify behave as they did at the recorded com
     const account = `https://api.cloudflare.com/client/v4/accounts/${helpers.ACCOUNT}/workers`;
     const read = (path) => ({ method: "GET", url: `${account}/${path}`, deployToken: true });
     const reads = [read(`services/${worker}`), read(`workers/${worker}`), read(`scripts/${worker}/subdomain`)];
-    const lookFor = existed ? reads : [...reads, read("scripts")];
+    // A Worker that exists is also asked what it serves: a real deploy is left alone, the placeholder is not.
+    const lookFor = existed ? [...reads, read(`scripts/${worker}/deployments`), read(`scripts/${worker}/versions?per_page=100`)] : [...reads, read("scripts")];
     assert.equal(workers.step.outIndex, 3, `scenario "${name}": the Workers block comes right after the branch restriction`);
     assert.deepEqual(workers.step.planned, [WORKERS_HEADING, existed
       ? `  ✓ Worker "${worker}" exists (Cloudflare reports it on all three endpoints a deploy asks); it is left exactly as it is`
@@ -135,8 +136,7 @@ test("without --env, bootstrap and verify behave as they did at the recorded com
       assert.deepEqual(workers.step.http, lookFor, `scenario "${name}": a plan only asks`);
       assert.deepEqual(workers.step.applied, [], `scenario "${name}"`);
     } else if (existed) {
-      // The route step is about to name this Worker, so the step also asks whether it is still the placeholder. Reads only.
-      assert.deepEqual(workers.step.http, [...lookFor, read(`scripts/${worker}/deployments`)], `scenario "${name}": a Worker that exists gets no write`);
+      assert.deepEqual(workers.step.http, lookFor, `scenario "${name}": a Worker that exists gets no write`);
       assert.deepEqual(workers.step.applied, [], `scenario "${name}"`);
     } else {
       const upload = workers.step.http.find((c) => c.method === "PUT");

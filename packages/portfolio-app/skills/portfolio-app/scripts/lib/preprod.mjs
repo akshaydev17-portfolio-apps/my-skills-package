@@ -14,7 +14,8 @@
 //   Workers   creates each `<worker>-preprod` that Cloudflare does not report, as an inert
 //             placeholder, and waits until Cloudflare reports it, so that the app's first
 //             pre-prod deploy does not create it (workers.mjs has the why and the rules; a
-//             Worker that exists is never uploaded to)
+//             Worker that exists is never uploaded to, and one that still serves the
+//             placeholder is waited for again)
 //   GitHub    the `preprod` environment, the two deploy credentials, and the service token's
 //             two values when the keychain holds them; with --access-vars, ACCESS_AUD (the
 //             whole-host app's) and ACCESS_TEAM_DOMAIN, in `preprod` only; for an app that
@@ -292,8 +293,8 @@ export async function planPreprodBootstrap(deps, opts) {
     if (r2.length === 0) r2.push({ step: "r2", kind: "r2-bucket", state: "info", summary: "no r2_buckets binding — nothing to do" });
     readable = configs.filter((c) => c.config);
     workers = await planWorkers(deps, readable.filter((c) => typeof c.config.name === "string" && c.config.name !== "").map((c) => twinName(c.config.name)));
-    // With no deploy token there is nothing to ask a Worker's secrets of either; the Workers step has said so.
-    secrets = workers.some((w) => w.unread && !w.name) ? [] : await planSecrets(deps, opts, readable, workers);
+    // A deploy token that is missing or refused cannot list a Worker's secrets either; the Workers step has said so.
+    secrets = workers.some((w) => w.unread) ? [] : await planSecrets(deps, opts, readable, workers);
   }
   return [...access, ...d1, ...r2, ...workers, ...planGithub(deps, opts, access, readable), ...secrets];
 }
@@ -315,7 +316,7 @@ export function formatPreprodPlan(actions, { repo, apply }) {
   const later = actions.some((a) => a.later);
   lines.push(conflicts > 0 ? `${conflicts} conflict(s) — resolve them before --apply`
     : creates > 0 ? `${creates} change(s) planned`
-    : waits > 0 ? `nothing to create; --apply waits for ${waits} Worker(s) that Cloudflare does not report everywhere yet`
+    : waits > 0 ? `nothing to create; --apply waits until Cloudflare reports ${waits} Worker(s) that no deploy has reached yet, or that it does not report everywhere`
     : later ? "nothing to create until the Worker exists — then re-run"
     : "nothing to create — already bootstrapped");
   return lines.join("\n");

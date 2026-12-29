@@ -104,7 +104,7 @@ test("apply creates the twins and the preprod environment, and touches nothing n
 
   const again = await bootstrap(world, cloneDir);
   assert.equal(again.code, 0);
-  assert.match(again.out, /nothing to create — already bootstrapped/);
+  assert.match(again.out, /nothing to create; --apply waits until Cloudflare reports 1 Worker\(s\)/, "the Worker still serves the placeholder");
 });
 
 test("the twin's id is written over the placeholder in env.preprod, and the live id is left alone", async () => {

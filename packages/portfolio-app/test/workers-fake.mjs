@@ -5,7 +5,8 @@
 // It can lag as Cloudflare does. `state.workerLag[name]` scripts the next answers about one
 // Worker, by endpoint; each read (or write) takes the next one, and when a list is used up the
 // truth is answered:
-//   { services: [false, true, false], workers: [false], subdomain: [], writes: [false], list: [false] }
+//   { services: [false, true, false], workers: [false], subdomain: [], writes: [false], list: [false],
+//     deployments: [false] }
 // `false` is "This Worker does not exist" (404, error 10007) whatever the truth, `true` is
 // found, "down" is a 500. `state.lagOnCreate` is the same shape, given to every Worker an
 // upload creates, so the lag starts when the Worker is made.
@@ -30,14 +31,19 @@ export function recordedBody(body) {
 }
 
 const exists = (state, name) => Object.hasOwn(state.workers ?? {}, name) || (state.scripts ?? []).includes(name);
+/** What a Worker named in `state.scripts` alone serves: a version the app deployed. */
+const DEPLOYED = {
+  versions: [{ id: "v-deployed", number: 1, annotations: { "workers/triggered_by": "version_upload" } }],
+  deployments: [{ id: "dep-deployed", created_on: "2026-12-28T00:00:00Z", versions: [{ version_id: "v-deployed", percentage: 100 }] }],
+};
 const uploadsOf = (state) => (state.uploads ??= []);
 
 /** Every Worker upload the fake account received: `[{ name, metadata, modules: { <part>: { type, text } }, contentType }]`. */
 export const workerUploads = (state) => uploadsOf(state);
 /** Every request a test's fake recorded that changes a Worker itself: an upload or the workers.dev setting. */
 export const isWorkerWrite = (c) => (c.method === "PUT" && /\/workers\/scripts\/[^/]+$/.test(new URL(c.url).pathname)) || (c.method === "POST" && /\/workers\/scripts\/[^/]+\/subdomain$/.test(new URL(c.url).pathname));
-/** Every request about whether a Worker exists, or creating one: what the Workers step of bootstrap and check-workers send. */
-export const isWorkerCall = (c) => /\/workers\/(services|workers)\/[^/]+$|\/workers\/scripts(\/[^/]+(\/subdomain)?)?$/.test(new URL(c.url).pathname);
+/** Every request about whether a Worker exists and what it serves, or creating one: what the Workers step of bootstrap and check-workers send. */
+export const isWorkerCall = (c) => /\/workers\/(services|workers)\/[^/]+$|\/workers\/scripts(\/[^/]+(\/(subdomain|deployments|versions))?)?$/.test(new URL(c.url).pathname);
 
 /**
  * Answers one request if it is one of these endpoints, else null. `state.scripts` (names) and
@@ -111,7 +117,9 @@ export async function answerWorkers(state, method, path, init = {}) {
     return found({ id: name, etag: "etag", last_deployed_from: "api" });
   }
   // A Worker's deployments and versions, for an account modelled by helpers.mjs alone (preprod-helpers.mjs answers its own).
-  if (sub === "deployments" && method === "GET") return exists(state, name) ? found({ deployments: record?.deployments ?? [] }) : notFound();
+  const served = record ?? DEPLOYED;
+  if (sub === "deployments" && method === "GET") return read(name, "deployments", () => ({ deployments: served.deployments }));
+  if (sub === "versions" && !id && method === "GET") return exists(state, name) ? found({ items: served.versions }) : notFound();
   if (sub === "versions" && id && method === "GET") {
     const version = record?.versions.find((v) => v.id === id);
     return version ? found(version) : notFound();

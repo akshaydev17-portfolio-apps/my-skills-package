@@ -97,7 +97,8 @@ each one only filling in what is missing:
    ```
 
    `--apply` creates each missing one, last of all, and waits until Cloudflare reports it. A
-   Worker that exists shows `✓` and is sent nothing. This step asks and writes with the
+   deployed Worker shows `✓` and is sent nothing; one that still serves the placeholder is
+   waited for again. This step asks and writes with the
    **deploy token**, not the setup token, so the plan reads that token's value. While the
    plan above has a conflict the block says `not looked at` and asks nothing.
    `bootstrap --flags-only` does not do this step.
@@ -617,7 +618,8 @@ each, plans:
 - **R2**: finds or creates `<bucket>-preprod` for each bucket the config binds.
 - **Workers**: each `<worker>-preprod` that Cloudflare does not report is created as an inert
   placeholder, and the run waits until Cloudflare reports it, so that the app's first pre-prod
-  deploy does not create it. A Worker that exists is left exactly as it is
+  deploy does not create it. A deployed Worker is left exactly as it is, and one that still
+  serves the placeholder is waited for again
   ([Workers exist before their first deploy](#workers-exist-before-their-first-deploy)).
 - **GitHub**: the `preprod` environment; `CLOUDFLARE_API_TOKEN` (the narrow deploy token) and
   `CLOUDFLARE_ACCOUNT_ID`; `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET` when the keychain
@@ -719,18 +721,22 @@ is not a fix.
 - It turns workers.dev and preview addresses off on it
   (`POST …/workers/scripts/{name}/subdomain` with both `false`), at once and, if Cloudflare
   answers that write with "does not exist", again once the reads agree. It refuses to go on if
-  Cloudflare's answer does not say both are off.
+  Cloudflare's answer does not say both are off. This does not depend on which run created the
+  Worker: on any Worker that still serves the placeholder, a run turns them off when they are
+  not.
 - It reads the three endpoints `wrangler deploy` asks about a Worker, in rounds, every
   3 seconds: `workers/services/{name}` (wrangler's read before the upload; the Worker counts
   only when the answer has a script), `workers/workers/{name}` (its read right after the
   upload) and `workers/scripts/{name}/subdomain` (which wrangler writes after every upload,
   and reads only as a fallback on a first deploy). The Worker counts as reported after **5 rounds in a row**
   in which all three found it, because the answers can alternate for a while. A not-found
-  answer, or a request Cloudflare fails to answer, starts the count again.
+  answer, or a request Cloudflare fails to answer, starts the count again, and so does a
+  Worker for which Cloudflare does not say which version it serves.
 - It gives up after **5 minutes** (300 s, or 101 rounds, whichever comes first) with exit 1,
   saying what each endpoint last answered. Nothing after the Workers step has run by then: no
   GitHub secret and no Worker secret is set in a pre-prod run. Run the same command again: a
-  Worker Cloudflare reports anywhere gets no second upload, only the wait.
+  Worker Cloudflare reports anywhere gets no second upload, and one that still serves the
+  placeholder gets the whole wait again, even if one round of answers finds it everywhere.
 - It prints what it measured, which is the only record of how long the lag lasts:
 
   ```
@@ -748,10 +754,21 @@ of it. So the decision rests on reads:
 
 | what Cloudflare says about the name | plan | `--apply` |
 |---|---|---|
-| all three endpoints report it | `✓ exists … left exactly as it is` | nothing: no upload, no setting, not even the workers.dev one |
+| all three endpoints report it, and it serves a real deploy | `✓ exists … left exactly as it is` | nothing: no wait, no upload, no setting, not even the workers.dev one |
+| all three endpoints report it, and it still serves the placeholder | `✓ exists and still serves the placeholder` | uploads nothing; waits for the 5 rounds in a row; turns workers.dev and previews off if they are not |
+| all three endpoints report it, and not which version it serves | `! exists, but Cloudflare does not say which version it serves` | uploads nothing; waits until it does, then as in the row that applies |
 | no endpoint reports it, and the account's list of Workers does not name it | `+ create …` | looks again, all four, immediately before the upload; uploads only if they still say no; then waits |
-| some endpoints report it, or only the list names it | `! exists, but Cloudflare does not report it everywhere yet` | uploads nothing; waits until all three report it |
+| some endpoints report it, or only the list names it | `! exists, but Cloudflare does not report it everywhere yet` | uploads nothing; waits until all three report it; then turns workers.dev and previews off only on a placeholder |
 | a read fails (a server error, a refused token) | the run stops, or a conflict | nothing |
+
+**A placeholder or a real deploy.** One rule decides, for the table above and for the
+`--public` route step. The tool reads which version the Worker serves (`…/deployments`) and its
+versions (`…/versions`). A version whose message is the placeholder's is the placeholder. A
+version made by a secret change (`workers/triggered_by` is `secret`) may not keep that message,
+so it counts as what the version before it was. Any other version is a real deploy, and in a
+gradual deployment one such version is enough. When Cloudflare reports no deployment, or a
+serving version that is not in the list, the Worker does not count as deployed and no setting
+of it is written.
 
 `test/workers.test.mjs` holds the tests named `NEVER OVERWRITE`: a deployed Worker, one that
 appears between the plan and the apply, one reported in one place only, one named by the list
@@ -775,12 +792,12 @@ It is a command and action of its own (`actions/check-workers`), placed **before
 a deploy job. It is not part of `check-env` or `check-access`: `check-env` reads files and
 GitHub settings and is given no Cloudflare token, on purpose, and `check-access` answers a
 different question (who may sign in) with a different permission, so a job that fails on one
-says which thing is wrong. It asks the same three endpoints, once, for each Worker the job
-deploys in that environment, and:
+says which thing is wrong. It asks the same three endpoints, 5 rounds in a row and 3 seconds
+apart as the bootstrap's wait does, for each Worker the job deploys in that environment, and:
 
-- exits 0 when all three report every Worker;
-- exits 1 when one does not, naming the Worker, the endpoints, and the command that creates
-  it, with `--repo` filled in (the action passes the job's own repo):
+- exits 0 when all three report every Worker in every round;
+- exits 1 at the first round in which one does not, naming the Worker, the endpoints, and the
+  command that creates it, with `--repo` filled in (the action passes the job's own repo):
 
   ```
   ✗ Worker "time-track-backend-preprod" is not reported by Cloudflare on workers/services/<name>, workers/workers/<name>, workers/scripts/<name>/subdomain
@@ -791,9 +808,9 @@ deploys in that environment, and:
 
 - exits 1 as well when Cloudflare refuses the token or fails to answer: it does not guess.
 
-It sends `GET`s only and never creates anything. It asks once and does not wait: a Worker that
-was created by bootstrap has been reported for at least five rounds already, and a Worker
-reported in some places only is exactly the state a deploy must not start in.
+It sends `GET`s only and never creates anything. One good round is not evidence, because the
+answers can alternate, so a passing check takes about 12 seconds for each Worker. It does not wait for a Worker that is missing: bootstrap has done that waiting, and a
+Worker reported in some places only is exactly the state a deploy must not start in.
 
 **The token.** Every call of the Workers step and of `check-workers` is made with the narrow
 deploy token, the one the deploy itself asks with, so the answer is the one the deploy will
@@ -1826,18 +1843,19 @@ with a copy of the script, not in time-track's CI, and before the lines about mi
 their numbers; those were not tried). So the upgrade and the removal can be one pull request or
 two.
 
-#### Moving an app from version 5.0 to version 5.1
+#### Moving an app from version 5 to the next major version
 
 The Workers step of both bootstraps and `check-workers` come with the first version cut after
-`v5.0.0`. By RELEASING.md's rule that is a minor version, `v5.1.0`: it adds an action and a
-command, no action input is removed or renamed, and no command an app's workflows run refuses
-or needs anything it did not before. An app that only changes its `uses:` lines to `@v5.1.0`
-behaves exactly as on `v5.0.0`. (`bootstrap` does change, and it is not an action: it runs
-from the owner's machine. From this version on its plan reads the deploy token's value and
-asks Cloudflare about the app's Workers with it, so a machine with no readable deploy token,
-or with one Cloudflare refuses for those reads, gets a conflict where it got none. If the
-owner counts that under "a command refuses or needs something it did not before", the version
-is a major one, `v6.0.0`; the steps below are the same either way.)
+`v5.0.0`. By RELEASING.md's rule that is a major version, because a command refuses what it did
+not refuse before: `bootstrap`, with and without `--env preprod`, now reads the deploy token's
+value when it plans, and asks Cloudflare about the app's Workers with it. On a machine whose
+keychain holds no readable deploy token, or whose deploy token Cloudflare refuses for those
+reads, the plan is a conflict where the same plan ran before (until now a plan needed that token
+only to set a GitHub secret that was not set yet, or to list the secrets of
+`preprod/secrets.json`). The version's number is set when it is cut: `v6.0.0` if no other major
+change to this package is cut before it. Nothing an app's workflows run refuses or needs
+anything it did not before, and no action input is removed or renamed: an app that only changes
+its `uses:` lines to the new version behaves exactly as on `v5.0.0`.
 
 What an app adds, in the pull request that names the new version:
 
@@ -1845,8 +1863,10 @@ What an app adds, in the pull request that names the new version:
    deploys to live. If the app migrates with a step of its own, the guard goes before that
    step:
 
+   (`v6.0.0` stands for the new version's number, whatever it is when cut.)
+
    ```yaml
-   - uses: akshaydev17-portfolio-apps/my-skills-package/actions/check-workers@v5.1.0
+   - uses: akshaydev17-portfolio-apps/my-skills-package/actions/check-workers@v6.0.0
      with:
        env: ${{ inputs.environment }}
        cloudflare-api-token: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -3048,7 +3068,9 @@ fallback does not fully cover) and recommended the two parts built here.
 **Inferred, not read or run.**
 
 - That the annotations of an upload's metadata end up on the version it creates, which is how
-  the placeholder is told from a deployed Worker (`status`, and the `--public` route step).
+  the placeholder is told from a deployed Worker (`status`, the Workers step and the
+  `--public` route step). That a secret change is marked `secret` in `workers/triggered_by` is
+  read in wrangler's source, which prints that value as "Secret Change".
   wrangler sends `--tag` and `--message` the same way on a first deploy, and `verify-deploy`
   reads the tag back from the version.
 - That every endpoint answers a Worker it does not have with HTTP 404. The tool reads any 404

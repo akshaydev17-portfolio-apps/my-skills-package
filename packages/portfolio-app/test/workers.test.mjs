@@ -13,7 +13,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  PLACEHOLDER_MESSAGE, PLACEHOLDER_SOURCE, WORKER_WAIT, applyWorker, checkWorkers, planWorkers, servesPlaceholder, waitForWorker,
+  PLACEHOLDER_MESSAGE, PLACEHOLDER_SOURCE, WORKER_WAIT, applyWorker, checkWorkers, planWorkers, waitForWorker, workerServes,
 } from "../skills/portfolio-app/scripts/lib/workers.mjs";
 import { applyPreprodBootstrap, formatPreprodPlan } from "../skills/portfolio-app/scripts/lib/preprod.mjs";
 import { ACTION_COMMANDS, main } from "../skills/portfolio-app/scripts/portfolio-app.mjs";
@@ -61,6 +61,7 @@ test("the plan creates a Worker Cloudflare reports nowhere, leaves alone one it 
     // The three endpoints wrangler's deploy asks, then the account's list as one more witness before anything is planned.
     `deploy GET /services/${NAME}`, `deploy GET /workers/${NAME}`, `deploy GET /scripts/${NAME}/subdomain`, "deploy GET /scripts",
     "deploy GET /services/demo-frontend-preprod", "deploy GET /workers/demo-frontend-preprod", "deploy GET /scripts/demo-frontend-preprod/subdomain",
+    "deploy GET /scripts/demo-frontend-preprod/deployments", "deploy GET /scripts/demo-frontend-preprod/versions?per_page=100",
   ]);
   assert.deepEqual(workerUploads(a.site), []);
   assert.deepEqual(await plan(a, []), [], "an app with no Worker asks nothing");
@@ -94,7 +95,7 @@ test("a deploy token that cannot be read, or that Cloudflare refuses, is a confl
 
 // --- creating one ----------------------------------------------------------------------
 
-test("apply creates the Worker through the script upload, as an inert module with nothing attached, and turns workers.dev and previews off", async () => {
+test("apply creates the Worker through the script upload, as an inert module with nothing attached, and turns workers.dev and previews off", async (t) => {
   const a = account();
   const c = clock();
   const [action] = await plan(a);
@@ -117,20 +118,26 @@ test("apply creates the Worker through the script upload, as an inert module wit
   assert.deepEqual(a.site.workers[NAME].subdomain, { enabled: false, previews_enabled: false });
   assert.deepEqual(a.http.calls.filter(isWorkerWrite).map((x) => x.method), ["PUT", "POST"], "the upload, then the one setting; nothing else is written");
   assert.deepEqual(a.http.calls.filter((x) => !isWorkerCall(x)), [], "no route, no secret, no other call");
-  assert.equal(await servesPlaceholder(a.cf, NAME), true, "and the version it serves says it is the placeholder");
+  assert.equal(await workerServes(a.cf, NAME), "placeholder", "and the version it serves says it is the placeholder");
 
-  // The module itself: it answers 404 and asks nothing of anyone.
+  // The module itself: it answers 404, sends no request and reads nothing from its environment.
   const module = await import(`data:text/javascript,${encodeURIComponent(PLACEHOLDER_SOURCE)}`);
-  const response = module.default.fetch(new Request("https://example.com/anything"));
+  const touched = [];
+  const watched = (what) => new Proxy({}, Object.fromEntries(["get", "has", "ownKeys", "getOwnPropertyDescriptor"].map((trap) => [trap, (_t, key) => { touched.push(`${what}.${String(key)}`); throw new Error(`the placeholder touched ${what}`); }])));
+  t.mock.method(globalThis, "fetch", async () => { touched.push("fetch"); throw new Error("the placeholder sent a request"); });
+  const response = await module.default.fetch(new Request("https://example.com/anything"), watched("env"), watched("ctx"));
   assert.equal(response.status, 404);
-  assert.doesNotMatch(PLACEHOLDER_SOURCE.replace(/^\/\/.*$/gm, ""), /\bfetch\(\s*\w|env\.|import /, "no outgoing request, no binding, no import");
+  assert.equal(await response.text(), "Not deployed yet.\n");
+  assert.deepEqual(touched, []);
 
   assert.deepEqual(a.logs.map((l) => l.replace(/\d+\.\d s/g, "<t>")), [
     `  + created Worker "${NAME}" as an inert placeholder; waiting until Cloudflare reports it`,
     `  ✓ Cloudflare reports Worker "${NAME}" on all three endpoints a deploy asks: 5 rounds in a row, <t> after the upload was acknowledged (5 rounds asked); not-found answers on the way: none`,
     `  + workers.dev and previews are off on Worker "${NAME}"`,
   ]);
-  assert.deepEqual((await plan(a)).map((x) => x.state), ["ok"], "a second run finds it and plans nothing");
+  const [second] = await plan(a);
+  assert.deepEqual([second.state, second.serves, second.wait], ["ok", "placeholder", true], "a second run finds the placeholder and plans to wait for it again");
+  assert.equal(second.summary, `Worker "${NAME}" exists and still serves the placeholder — --apply uploads nothing, waits until Cloudflare reports it 5 rounds in a row, and turns workers.dev and previews off if they are not`);
 });
 
 test("the wait rides out answers that alternate between found and not found, and reports how long it took and how many not-found answers it saw", async () => {
@@ -187,7 +194,7 @@ test("a Worker Cloudflare does not report within about five minutes fails the ru
   const started = c.now();
   await assert.rejects(apply(a, action, c), (err) => {
     assert.match(err.message, /^Cloudflare did not report Worker "demo-backend-preprod" on every endpoint a deploy asks, 5 rounds in a row, within 300\.0 s \(101 rounds asked; last answers: workers\/services\/<name> not found, workers\/workers\/<name> found, workers\/scripts\/<name>\/subdomain found; not-found answers: 101 \(workers\/services\/<name> 101, workers\/workers\/<name> 0, workers\/scripts\/<name>\/subdomain 0\), the last 300\.0 s in\)\./);
-    assert.match(err.message, /The Worker was created by this run\. Do not deploy the app yet\. Run the same command again: it uploads nothing to a Worker Cloudflare reports anywhere, and waits again$/);
+    assert.match(err.message, /The Worker was created by this run\. Do not deploy the app yet\. Run the same command again: it uploads nothing to a Worker Cloudflare reports anywhere, waits for the same 5 rounds in a row again as long as the Worker is not deployed, and turns workers\.dev and previews off if they are not$/);
     return true;
   });
   assert.equal(c.now() - started, WORKER_WAIT.timeoutMs, "five minutes, to the second");
@@ -215,7 +222,85 @@ test("a write that Cloudflare does not confirm turned workers.dev and previews o
   const a = account();
   a.site.subdomainAnswer = { enabled: true, previews_enabled: true };
   const [action] = await plan(a);
-  await assert.rejects(apply(a, action), /Worker "demo-backend-preprod" was created, but Cloudflare's answer does not say that workers\.dev and previews are off on it \(enabled: true, previews_enabled: true\); look at it in the Cloudflare dashboard before the app's first deploy/);
+  await assert.rejects(apply(a, action), /Worker "demo-backend-preprod" still serves the placeholder, but Cloudflare's answer does not say that workers\.dev and previews are off on it \(enabled: true, previews_enabled: true\); look at it in the Cloudflare dashboard before the app's first deploy/);
+});
+
+// --- a placeholder or a real deploy --------------------------------------------------------
+
+const PLACEHOLDER_VERSION = { id: "p", number: 1, annotations: { "workers/message": PLACEHOLDER_MESSAGE, "workers/triggered_by": "upload" } };
+/** A version a secret change made. It carries neither the message nor the tag of the one before it. */
+const secretVersion = (id) => ({ id, number: 2, annotations: { "workers/triggered_by": "secret" } });
+const ON = { enabled: true, previews_enabled: true };
+const OFF = { enabled: false, previews_enabled: false };
+
+test("what a Worker serves is read from its serving version, and a version made by a secret change counts as the one before it", async () => {
+  const deployed = workerVersion("d", SHA_A);
+  for (const [what, versions, options, expected] of [
+    ["the placeholder", [PLACEHOLDER_VERSION], {}, "placeholder"],
+    ["secrets set on the placeholder", [secretVersion("s2"), secretVersion("s1"), PLACEHOLDER_VERSION], {}, "placeholder"],
+    ["a deploy over the placeholder", [deployed, PLACEHOLDER_VERSION], {}, "deploy"],
+    ["a deploy with no tag or message", [workerVersion("d"), PLACEHOLDER_VERSION], {}, "deploy"],
+    ["a secret set after the deploy", [secretVersion("s"), deployed, PLACEHOLDER_VERSION], {}, "deploy"],
+    ["a version uploaded but not serving", [deployed, PLACEHOLDER_VERSION], { deployed: "p" }, "placeholder"],
+    ["a gradual deployment of a real version", [deployed, PLACEHOLDER_VERSION], { deployed: ["p", "d"] }, "deploy"],
+    ["no deployment", [PLACEHOLDER_VERSION], { deployed: null }, "unread"],
+    ["a serving version the list does not hold", [PLACEHOLDER_VERSION], { deployed: "gone" }, "unread"],
+  ]) {
+    const a = account();
+    a.site.workers[NAME] = worker(versions, options);
+    assert.equal(await workerServes(a.cf, NAME), expected, what);
+  }
+  assert.equal(await workerServes(account().cf, NAME), "unread", "no such Worker");
+});
+
+test("a run after an interrupted wait waits all its rounds again, though one round of answers found the placeholder everywhere", async () => {
+  const a = account();
+  a.site.workers[NAME] = { ...worker([PLACEHOLDER_VERSION]), subdomain: { ...OFF } };
+  // The plan's round finds it on all three; Cloudflare's answers are still alternating behind it.
+  a.site.workerLag = { [NAME]: { workers: [true, true, false] } };
+  const [action] = await plan(a);
+  assert.deepEqual([action.state, action.wait], ["ok", true]);
+  const c = clock();
+  assert.deepEqual(await apply(a, action, c), { created: false });
+  assert.equal(c.sleeps.length, 6, "two rounds, the second of them bad, and five more");
+  assert.match(a.logs.at(-1), /5 rounds in a row, 18\.0 s after this run began to wait \(7 rounds asked\); not-found answers on the way: 1 /);
+  assert.deepEqual(a.http.calls.filter(isWrite.http), [], "workers.dev and previews were off already, so nothing is written");
+});
+
+test("a placeholder an earlier run left with workers.dev or previews on has them turned off, even after a secret was set on it", async () => {
+  for (const subdomain of [ON, { enabled: true, previews_enabled: false }, { enabled: false, previews_enabled: true }]) {
+    const a = account();
+    a.site.workers[NAME] = { ...worker([secretVersion("s"), PLACEHOLDER_VERSION], { secrets: ["KEY"] }), subdomain: { ...subdomain } };
+    a.site.workerLag = { [NAME]: { writes: [false] } };
+    const [action] = await plan(a);
+    const c = clock();
+    await apply(a, action, c);
+    assert.deepEqual(a.site.workers[NAME].subdomain, OFF);
+    assert.deepEqual(a.http.calls.filter(isWrite.http).map((x) => x.method), ["POST", "POST"], "the write Cloudflare did not take is sent again after five more rounds");
+    assert.equal(c.sleeps.length, 9);
+    assert.deepEqual(workerUploads(a.site), []);
+    assert.equal(a.logs.at(-1), `  + workers.dev and previews are off on Worker "${NAME}"`);
+  }
+});
+
+test("a placeholder that the app deploys over between the plan and the apply keeps its own workers.dev setting", async () => {
+  const a = account();
+  a.site.workers[NAME] = { ...worker([PLACEHOLDER_VERSION]), subdomain: { ...ON } };
+  const [action] = await plan(a);
+  a.site.workers[NAME] = { ...deployedWorker(), subdomain: { ...ON } };
+  await apply(a, action);
+  assert.deepEqual(a.http.calls.filter(isWrite.http), []);
+  assert.deepEqual(a.site.workers[NAME].subdomain, ON);
+});
+
+test("a Worker whose served version Cloudflare does not say is waited for, sent nothing, and fails the run if that never changes", async () => {
+  const a = account();
+  a.site.workers[NAME] = { ...worker([PLACEHOLDER_VERSION], { deployed: null }), subdomain: { ...ON } };
+  const [action] = await plan(a);
+  assert.deepEqual([action.state, action.wait], ["warn", true]);
+  assert.match(action.summary, /exists, but Cloudflare does not say which version it serves/);
+  await assert.rejects(apply(a, action), /; it did not say which version the Worker serves\)\. Nothing was uploaded\./);
+  assert.deepEqual(a.http.calls.filter(isWrite.http), []);
 });
 
 // --- never over a Worker that exists -----------------------------------------------------
@@ -245,8 +330,8 @@ test("NEVER OVERWRITE: a deployed Worker is left exactly as it is — nothing is
   assert.deepEqual(workerUploads(a.site), [], "no upload");
   assert.deepEqual(a.http.calls.filter(isWrite.http), [], "no write of any kind: its workers.dev setting is its own");
   assert.equal(JSON.stringify(a.site.workers[NAME]), before, "the Worker is byte for byte what it was");
-  assert.equal(a.logs[0], `  · Worker "${NAME}" is reported by Cloudflare now, so nothing is uploaded and it is left as it is`);
-  assert.equal(await servesPlaceholder(a.cf, NAME), false);
+  assert.equal(a.logs[0], `  · Worker "${NAME}" is reported by Cloudflare now, so nothing is uploaded to it`);
+  assert.equal(await workerServes(a.cf, NAME), "deploy");
 });
 
 test("NEVER OVERWRITE: a Worker that appears between the plan and the apply is not uploaded to", async () => {
@@ -353,8 +438,9 @@ test("bootstrap --env preprod creates both pre-prod Workers of a new app, with t
 
   const again = await preprodBootstrap(world, "--apply");
   assert.equal(again.code, 0, again.out);
-  assert.match(again.out, /✓ Worker "demo-backend-preprod" exists \(Cloudflare reports it on all three endpoints a deploy asks\); it is left exactly as it is/);
-  assert.match(again.out, /nothing to create — already bootstrapped/);
+  assert.match(again.out, /✓ Worker "demo-backend-preprod" exists and still serves the placeholder — --apply uploads nothing, waits/);
+  assert.match(again.out, /nothing to create; --apply waits until Cloudflare reports 2 Worker\(s\)/);
+  assert.equal(again.clock.sleeps.length, 2 * (WORKER_WAIT.rounds - 1), "five rounds for each Worker again");
   assert.deepEqual(again.http.calls.filter(isWrite.http), []);
   assert.equal(workerUploads(world.site).length, 2);
 });
@@ -383,7 +469,7 @@ test("bootstrap --env preprod waits for a twin Cloudflare half reports, and a pl
   assert.equal(planned.code, 0, planned.out);
   assert.match(planned.out, /! Worker "demo-frontend-preprod" exists, but Cloudflare does not report it everywhere yet/);
   const waiting = await planWorkers({ deployCf: account(world.site).deployCf }, ["demo-frontend-preprod"]);
-  assert.equal(formatPreprodPlan(waiting, { repo: "owner/demo", apply: false }).split("\n").at(-1), "nothing to create; --apply waits for 1 Worker(s) that Cloudflare does not report everywhere yet");
+  assert.equal(formatPreprodPlan(waiting, { repo: "owner/demo", apply: false }).split("\n").at(-1), "nothing to create; --apply waits until Cloudflare reports 1 Worker(s) that no deploy has reached yet, or that it does not report everywhere");
   world.site.workerLag = { "demo-frontend-preprod": { workers: never(4) } };
   const applied = await preprodBootstrap(world, "--apply");
   assert.equal(applied.code, 0, applied.out);
@@ -418,7 +504,14 @@ test("bootstrap --env preprod with no readable deploy token, or one Cloudflare r
   assert.equal(d.code, 2, d.out);
   assert.match(d.out, /✗ the deploy token may not read Worker "demo-backend-preprod"/);
   assert.deepEqual(d.http.calls.filter(isWrite.http), []);
-  noSecrets(r.out + d.out);
+
+  // The same for an app that lists Worker secrets, whose list the refused token cannot read either.
+  const s = await withSecrets(refused, "--apply");
+  assert.equal(s.code, 2, s.out);
+  assert.match(s.out, /✗ the deploy token may not read Worker "demo-backend-preprod" .* it needs "Account · Workers Scripts · Edit"/);
+  assert.match(s.out, /^GitHub/m, "the rest of the plan is printed");
+  assert.deepEqual(s.http.calls.filter(isWrite.http), []);
+  noSecrets(r.out + d.out + s.out);
 });
 
 test("a failed read names the path without the account id", async () => {
@@ -526,6 +619,20 @@ test("a public app's route is not attached to a Worker that is still the placeho
   assert.equal(second.code, 0, second.out);
   assert.match(second.out, /· Worker "election-atlas" is still the placeholder bootstrap created, and a route can only name a deployed Worker — re-run with --public after its first deploy to add example\.com\/elections\*/);
   assert.deepEqual(world.site.routes.map((r) => r.script), ["home-site"], "no route points at the placeholder");
+
+  // The owner sets a secret on it: a new version, without the placeholder's message, serves now.
+  const placeholder = world.site.workers["election-atlas"];
+  placeholder.versions.unshift(secretVersion("s"));
+  placeholder.deployments.unshift({ id: "dep-s", created_on: "2026-12-29T01:00:00Z", versions: [{ version_id: "s", percentage: 100 }] });
+  const withSecret = await publicBootstrap("--apply");
+  assert.match(withSecret.out, /· Worker "election-atlas" is still the placeholder bootstrap created/);
+
+  // Cloudflare's reads lag: the Worker is half reported, and it is not said what it serves.
+  world.site.workerLag = { "election-atlas": { workers: [false], deployments: [false] } };
+  const lagging = await publicBootstrap("--apply");
+  assert.equal(lagging.code, 0, lagging.out);
+  assert.match(lagging.out, /· Worker "election-atlas" has no deploy that Cloudflare reports, and a route can only name a deployed Worker/);
+  assert.deepEqual(world.site.routes.map((r) => r.script), ["home-site"], "still no route");
   assert.equal(workerUploads(world.site).length, 1);
 
   // The app's first deploy replaces the placeholder's version; then the route is planned as it always was.
@@ -546,14 +653,15 @@ test("check-workers passes when Cloudflare reports every Worker the job deploys,
   const r = await guard(world, "--env", "preprod");
   assert.equal(r.code, 0, r.out);
   assert.equal(r.out, [
-    '✓ Worker "demo-backend-preprod" exists: Cloudflare reports it on all three endpoints a deploy asks',
-    '✓ Worker "demo-frontend-preprod" exists: Cloudflare reports it on all three endpoints a deploy asks',
+    '✓ Worker "demo-backend-preprod" exists: Cloudflare reports it on all three endpoints a deploy asks, 5 rounds in a row',
+    '✓ Worker "demo-frontend-preprod" exists: Cloudflare reports it on all three endpoints a deploy asks, 5 rounds in a row',
     "preprod: every Worker this job deploys exists, so the deploy creates none",
   ].join("\n"));
   const base = `https://api.cloudflare.com/client/v4/accounts/${ACCOUNT}/workers`;
-  assert.deepEqual(r.http.calls.map((c) => `${c.token} ${c.method} ${c.url.slice(base.length)}`), ["demo-backend-preprod", "demo-frontend-preprod"].flatMap((name) => [
+  assert.deepEqual(r.http.calls.map((c) => `${c.token} ${c.method} ${c.url.slice(base.length)}`), ["demo-backend-preprod", "demo-frontend-preprod"].flatMap((name) => Array(WORKER_WAIT.rounds).fill([
     `deploy GET /services/${name}`, `deploy GET /workers/${name}`, `deploy GET /scripts/${name}/subdomain`,
-  ]));
+  ]).flat()));
+  assert.deepEqual(r.clock.sleeps, Array(2 * (WORKER_WAIT.rounds - 1)).fill(WORKER_WAIT.intervalMs), "a pause between a Worker's rounds");
   assert.ok(!r.proc.calls.some((c) => c.cmd === "security"), "in a job the credentials come from its environment; no keychain is read");
 });
 
@@ -589,7 +697,18 @@ test("check-workers refuses a Worker that Cloudflare reports in some places only
   assert.equal(r.code, 1, r.out);
   assert.match(r.out, /✗ Worker "demo-frontend-preprod" is not reported by Cloudflare on workers\/workers\/<name> \(it is on workers\/services\/<name>, workers\/scripts\/<name>\/subdomain: Cloudflare's reads have not caught up with a Worker made moments ago\)/);
   assert.deepEqual(r.http.calls.filter(isWrite.http), []);
-  assert.deepEqual((await checkWorkers(account(world.site).cf, ["demo-frontend-preprod"])).ok, true, "asked again once the lag is over, it passes");
+  assert.deepEqual((await checkWorkers({ cf: account(world.site).cf, sleep: async () => {} }, ["demo-frontend-preprod"])).ok, true, "asked again once the lag is over, it passes");
+});
+
+test("check-workers does not take one good round as evidence: a Worker that is missing again in a later round is refused", async () => {
+  const world = twoWorkerWorld();
+  world.site.workers["demo-backend-preprod"] = deployedWorker();
+  world.site.workers["demo-frontend-preprod"] = deployedWorker();
+  world.site.workerLag = { "demo-frontend-preprod": { workers: [true, true, false] } };
+  const r = await guard(world, "--env", "preprod");
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /✗ Worker "demo-frontend-preprod" is not reported by Cloudflare on workers\/workers\/<name> in round 3 of 5, after it was in the round before \(it is on /);
+  assert.deepEqual(r.http.calls.filter(isWrite.http), []);
 });
 
 test("check-workers fails closed: a refused token is a refusal that names the permission, a server error fails the step, and neither prints the account", async () => {

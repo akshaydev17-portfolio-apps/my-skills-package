@@ -54,7 +54,7 @@ import { cloneRepo } from "./lib/local.mjs";
 import { RELEASE_BRANCH, applyBranchRestriction, checkBranchRestriction, planBranchRestriction } from "./lib/branch-policy.mjs";
 import { applyPreprodBootstrap, formatPreprodPlan, planPreprodBootstrap } from "./lib/preprod.mjs";
 import { applySite, formatSitePlan, planSite } from "./lib/site.mjs";
-import { applyWorkers, checkWorkers, formatWorkersPlan, liveWorkerNames, planWorkers, servesPlaceholder } from "./lib/workers.mjs";
+import { applyWorkers, checkWorkers, formatWorkersPlan, liveWorkerNames, planWorkers } from "./lib/workers.mjs";
 
 const USAGE = `usage:
   portfolio-app bootstrap --repo <owner/name> --path /<prefix> [--public | --public-path <path>…]
@@ -67,7 +67,9 @@ const USAGE = `usage:
       main branch, and creates each Worker of the clone that Cloudflare does not report, as
       an inert placeholder (no route, workers.dev and previews off), then waits until
       Cloudflare reports it: an app's first deploy must not be what creates its Workers. A
-      Worker that exists is left exactly as it is. This step uses the deploy token.
+      deployed Worker is left exactly as it is; one that still serves the placeholder is
+      waited for again, and has workers.dev and previews turned off if they are not. This
+      step uses the deploy token.
       --wrangler <path> names the Worker config when it is not backend/wrangler.jsonc:
       a path inside --clone (say shell/wrangler.jsonc). It replaces that file everywhere
       the tool reads or writes it. The D1 step replaces REPLACE_AFTER_d1_create or
@@ -106,7 +108,8 @@ pre-prod (preprod.<domain>, every app behind one sign-in app; the README has the
       An app's pre-prod twins: D1 <db>-preprod (its id written into env.preprod), R2
       <bucket>-preprod, each Worker <worker>-preprod that Cloudflare does not report (created
       as an inert placeholder with no route, workers.dev and previews off, then waited for
-      until Cloudflare reports it; a Worker that exists is left exactly as it is), the GitHub
+      until Cloudflare reports it; a deployed Worker is left exactly as it is, and one that
+      still serves the placeholder is waited for again), the GitHub
       "preprod" environment with the deploy credentials and the service token, and the
       Worker secrets listed in preprod/secrets.json. For an app that
       declares a column, contact or free text, it sets the secret PREPROD_OWNER_EMAIL from
@@ -133,8 +136,9 @@ pre-prod (preprod.<domain>, every app behind one sign-in app; the README has the
       production: each --protected-path asks for sign-in, and an app that lets anyone in
       holds nothing under --path but the --public-path destinations.
   portfolio-app check-workers --env <preprod|production> [--repo <owner/name>] [--clone <dir>] [--wrangler <path>…]
-      Asks Cloudflare, on the three endpoints a deploy asks, whether every Worker the job
-      is about to deploy exists, and refuses when one does not, naming the bootstrap command
+      Asks Cloudflare, on the three endpoints a deploy asks and five rounds in a row (about
+      12 seconds a Worker), whether every Worker the job is about to deploy exists, and
+      refuses at the first round in which one does not, naming the bootstrap command
       that creates it. It runs before migrate, so nothing is migrated for a deploy that
       would have to create a Worker. Reads only: it never creates anything.
   portfolio-app migrate --env <preprod|production> [--clone <dir>] [--wrangler <path>…]
@@ -494,7 +498,7 @@ async function checkWorkersCommand(values, deps) {
   const environment = environmentArg(values);
   const repo = values.repo === undefined ? "<owner/name>" : repoArg(values.repo, "check-workers");
   const { configs } = workerConfigs(values, deps.run);
-  const { ok, results } = await checkWorkers(deployCf(values, deps), workersOf(configs, environment).map((w) => w.worker));
+  const { ok, results } = await checkWorkers({ cf: deployCf(values, deps), sleep: deps.sleep ?? sleep }, workersOf(configs, environment).map((w) => w.worker));
   for (const r of results) deps.log(`${r.ok ? "✓" : "✗"} ${r.reason}`);
   if (ok) {
     deps.log(`${environment}: every Worker this job deploys exists, so the deploy creates none`);
@@ -529,8 +533,6 @@ async function releaseGateCommand(values, deps) {
   deps.log(ok ? `${sha} may be released to ${PRODUCTION}` : `${sha} may NOT be released — refusing`);
   return ok ? 0 : 1;
 }
-
-/** An API error names the path it failed on, and the path of an account call holds the account id. */
 
 async function rollbackCommand(values, deps) {
   if (values.env === undefined) throw new UsageError(`rollback needs --env ${PREPROD} or --env ${PRODUCTION}`);
@@ -1249,11 +1251,10 @@ async function planLiveWorkersStep(values, deps, { cloneDir, config, actions: pl
     actions = [...notes.map((n) => note("warn", n)), ...(await planWorkers({ deployCf: lazyDeployCf }, names))];
     for (const route of plan.filter((a) => a.kind === "route" && a.state === "create" && a.script)) {
       const found = actions.find((a) => a.name === route.script);
-      // The route step saw the Worker in the account's list. If it is still the placeholder, the app is not deployed.
-      if (found?.state !== "ok" && !found?.wait) continue;
-      if (!(await servesPlaceholder(lazyDeployCf(), route.script))) continue;
+      // The route step saw the Worker in the account's list, which is no evidence that the app is deployed.
+      if (!found || found.unread || found.serves === "deploy") continue;
       Object.assign(route, { state: "info", later: true, ownRoute: false,
-        summary: `Worker "${route.script}" is still the placeholder bootstrap created, and a route can only name a deployed Worker — re-run with --public after its first deploy to add ${route.pattern}` });
+        summary: `Worker "${route.script}" ${found.serves === "placeholder" ? "is still the placeholder bootstrap created" : "has no deploy that Cloudflare reports"}, and a route can only name a deployed Worker — re-run with --public after its first deploy to add ${route.pattern}` });
     }
   }
   return { actions, deployCf: lazyDeployCf, print: () => formatWorkersPlan(actions, { environment: PRODUCTION }).split("\n").forEach((line) => deps.log(line)) };

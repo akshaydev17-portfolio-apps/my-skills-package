@@ -337,6 +337,12 @@ export async function uploadWorkerModule(cf, name, { module, source, compatibili
   return (await cfRequest(cf, "PUT", scriptPath(cf, name), form)).result;
 }
 
+/** Whether the Worker answers on workers.dev and on preview addresses, `{ enabled, previews_enabled }`, or null when Cloudflare reports no such Worker. */
+export async function getWorkerSubdomain(cf, name) {
+  const json = await orNoWorker(() => cfRequest(cf, "GET", WORKER_READS.subdomain(cf, name)));
+  return json ? json.result ?? {} : null;
+}
+
 /** Sets whether the Worker answers on workers.dev and on preview addresses: `{ enabled, previews_enabled }` as Cloudflare then has them. */
 export async function setWorkerSubdomain(cf, name, { enabled, previewsEnabled }) {
   return (await cfRequest(cf, "POST", `${scriptPath(cf, name)}/subdomain`, { enabled, previews_enabled: previewsEnabled })).result ?? {};

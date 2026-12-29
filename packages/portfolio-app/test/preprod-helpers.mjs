@@ -109,6 +109,7 @@ export function preprodFetch(state) {
     const script = path.match(new RegExp(`^${base}/workers/scripts/([^/]+)/(deployments|versions|secrets)(?:/([^/]+))?$`));
     if (script) {
       const [, name, area, id] = script;
+      if (state.workerDeny && token === "deploy") return json(403, { success: false, errors: [{ code: 10000, message: "Authentication error" }] });
       const found = state.workers[decodeURIComponent(name)];
       if (!found) return json(recorded.missingWorker.status, clone(recorded.missingWorker.body));
       const down = () => json(500, { success: false, errors: [{ code: 10001, message: "service temporarily unavailable" }] });
