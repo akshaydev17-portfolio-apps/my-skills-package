@@ -60,10 +60,19 @@ test("seed copies a database whose referenced table was made after the tables th
   const r = await cli(sc, ["seed", "--env", "preprod"]);
   assert.equal(r.code, 0, r.out);
   assertIsCopy(sc.twin, fixture);
-  assert.match(r.out, /seeded "demo-preprod" from a copy of prod: 5 table\(s\), 10 row\(s\)/);
-  for (const [table, n] of Object.entries(fixture.counts)) assert.match(r.out, new RegExp(`^  ${table}: ${n}$`, "m"));
+  assert.equal(r.out, [
+    '"demo-preprod": copying prod into it',
+    "  counts match: yes",
+    'seeded "demo-preprod" from a copy of prod: no foreign-key violation',
+    '  contact columns: none declared for "demo" in preprod/contact-columns.json',
+    "  contact columns: every other column scanned: no email address found but the owner's and placeholders",
+  ].join("\n"), "no count, per table or in total");
   const live = sc.ran.filter(({ args }) => !args.includes("--env"));
   assert.deepEqual(live.map(({ args }) => args.slice(0, 3)), [["d1", "export", "demo"]], "the live database is read once, by the export, and never written");
+  // Asked for on a person's own machine, the counts are the source's.
+  const shown = await cli(scene(fixture), ["seed", "--env", "preprod", "--counts"]);
+  assert.equal(shown.code, 0, shown.out);
+  for (const [table, n] of Object.entries(fixture.counts)) assert.match(shown.out, new RegExp(`^    ${table}: ${n}$`, "m"));
 });
 
 test("the copy does not lean on the export's PRAGMA: it loads statement by statement too", async () => {
@@ -103,10 +112,8 @@ test("migrate --env preprod rehearses a new migration on the copy of such a data
   assert.equal(r.code, 0, r.out);
   assert.match(r.out, /3 migration\(s\) pending — refreshing it from prod first/);
   assert.match(r.out, /"demo-preprod": applying 0003_capital\.sql$/m, "the first two came with the copy");
-  assert.match(r.out, /applied 1 migration\(s\); 0 foreign-key violations/);
-  assert.match(r.out, /capital: \(new\) → 1/);
-  assert.match(r.out, /d1_migrations: 2 → 3/);
-  assert.match(r.out, /4 table\(s\) unchanged/);
+  assert.match(r.out, /^  applied 1 migration\(s\); no foreign-key violation\n  row counts changed in: capital \(new\), d1_migrations$/m);
+  assert.doesNotMatch(r.out, /→|unchanged/, "which tables, never how many rows");
   assert.deepEqual(rows(sc.twin, "PRAGMA foreign_key_check"), []);
 });
 
@@ -130,21 +137,33 @@ test("a copy that loads but is not the export is refused and emptied", async () 
   const lost = scene(dumps.lateParent, { stub: { afterImport: (twin) => twin.exec("DELETE FROM house WHERE id = 'TN-LC'") } });
   const r = await cli(lost, ["seed", "--env", "preprod"]);
   assert.equal(r.code, 1);
-  assert.match(r.out, /house has 2 row\(s\), the export has 3/);
-  assert.match(r.out, /"demo-preprod" was emptied again/);
+  assert.equal(r.out, [
+    '"demo-preprod": copying prod into it',
+    "  counts match: no",
+    'portfolio-app: the copy in "demo-preprod" does not have the export\'s tables and rows; "demo-preprod" was emptied again, so it holds no uncleared copy of prod',
+  ].join("\n"), "neither of the two numbers, nor which table");
   assert.deepEqual(appTables(lost.twin), []);
+  const shown = await cli(scene(dumps.lateParent, { stub: { afterImport: (twin) => twin.exec("DELETE FROM house WHERE id = 'TN-LC'") } }), ["seed", "--env", "preprod", "--counts"]);
+  assert.match(shown.out, /^  counts match: no\n    house: the copy has 2 row\(s\), the export has 3$/m, "asked for on a person's own machine, the two numbers");
+
+  const fewer = scene(dumps.lateParent, { stub: { afterImport: (twin) => twin.exec("DROP TABLE house") } });
+  const short = await cli(fewer, ["seed", "--env", "preprod"]);
+  assert.equal(short.code, 1);
+  assert.equal(short.out.match(/counts match: (?:yes|no)/g).join(), "counts match: no", "a table too few is the same one line");
+  assert.doesNotMatch(short.out, /\d/);
 
   const orphaned = scene(dumps.lateParent, { stub: { afterImport: (twin) => twin.exec("PRAGMA foreign_keys = OFF; UPDATE house SET region_code = 'XX' WHERE id = 'TN-LC'; PRAGMA foreign_keys = ON") } });
   const broken = await cli(orphaned, ["seed", "--env", "preprod"]);
   assert.equal(broken.code, 1);
-  assert.match(broken.out, /1 foreign-key violation\(s\) in the copy \(in house\)/);
+  assert.match(broken.out, /"demo-preprod" fails the foreign-key check in the copy \(in house\)/);
+  assert.doesNotMatch(broken.out, /\d/);
   assert.deepEqual(appTables(orphaned.twin), []);
 });
 
 test("a table whose name fits the old LIKE pattern for Cloudflare's own tables is copied, counted and dropped like any other", async () => {
   const sc = scene(dumps.orderLab);
-  const r = await cli(sc, ["seed", "--env", "preprod"]);
+  const r = await cli(sc, ["seed", "--env", "preprod", "--counts"]);
   assert.equal(r.code, 0, r.out);
-  assert.match(r.out, /^  acf_fields: 2$/m);
-  assert.match(r.out, /^  odd; name: 2$/m);
+  assert.match(r.out, /^    acf_fields: 2$/m);
+  assert.match(r.out, /^    odd; name: 2$/m);
 });

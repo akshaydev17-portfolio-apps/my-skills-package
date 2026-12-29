@@ -70,9 +70,10 @@ export function evaluate(text, context) {
 /**
  * Runs a composite action's steps as a job step `uses:` it with `with`. Required inputs must
  * be given; defaults are evaluated; each step's `env` is evaluated and its `run` goes to bash
- * unchanged, with GITHUB_ACTION_PATH set to the action's directory.
+ * unchanged, with GITHUB_ACTION_PATH set to the action's directory. `preload` is the module
+ * loaded into every node the step starts: by default the one that turns the network off.
  */
-export function runAction(action, { with: given = {}, github = {}, cwd, baseEnv = {} }) {
+export function runAction(action, { with: given = {}, github = {}, cwd, baseEnv = {}, preload = NO_NETWORK }) {
   const inputs = {};
   for (const [name, spec] of Object.entries(action.inputs)) {
     if (given[name] !== undefined) inputs[name] = given[name];
@@ -88,7 +89,7 @@ export function runAction(action, { with: given = {}, github = {}, cwd, baseEnv 
     // No stdin and no startup files: a bash that finds a socket on stdin reads ~/.bashrc.
     last = spawnSync("bash", ["--noprofile", "--norc", "-c", step.run], {
       cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
-      env: { PATH: process.env.PATH, ...baseEnv, ...env, GITHUB_ACTION_PATH: action.dir, NODE_OPTIONS: `--import=${NO_NETWORK}` },
+      env: { PATH: process.env.PATH, ...baseEnv, ...env, GITHUB_ACTION_PATH: action.dir, NODE_OPTIONS: `--import=${preload}` },
     });
     if (last.status !== 0) break;
   }

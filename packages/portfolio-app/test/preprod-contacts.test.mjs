@@ -98,7 +98,7 @@ test("seed replaces every stored address but the owner's with that row's placeho
   assert.match(r.out, /^  contact columns: users\.email: placeholders verified: yes$/m);
   assert.match(r.out, /^  contact columns: invites\.sent_to: placeholders verified: yes$/m);
   assert.match(r.out, /^  contact columns: every other column scanned: no email address found but the owner's and placeholders$/m);
-  assert.match(r.out, /seeded "demo-preprod" from a copy of prod: 5 table\(s\), 15 row\(s\)/);
+  assert.match(r.out, /^  counts match: yes\nseeded "demo-preprod" from a copy of prod: no foreign-key violation$/m);
   assert.deepEqual(rows(sc.twin, `SELECT name FROM sqlite_master WHERE name = '${SCAN_TABLE}'`), [], "the scan's own table is gone again");
   assertSaysNoValue(r.out);
 });
@@ -379,7 +379,7 @@ test("a copy whose addresses are not replaced yet is never offered as a restore 
   answerQuery(sc, /^PRAGMA foreign_key_check$/, 2, violation);
   const r = await migrate(sc);
   assert.equal(r.code, 1);
-  assert.match(r.out, /1 foreign-key violation\(s\) after the migration \(in trackers\); fix the migration and run migrate again, which seeds afresh; "demo-preprod" was emptied again/);
+  assert.match(r.out, /"demo-preprod" fails the foreign-key check after the migration \(in trackers\); fix the migration and run migrate again, which seeds afresh; "demo-preprod" was emptied again/);
   assert.doesNotMatch(r.out, /restore|NOT rolled back/);
   assert.equal(askedBookmark(r), false);
   assert.deepEqual(rows(sc.twin, APP_TABLES), []);
@@ -462,7 +462,7 @@ test("when a migration that was to bring a declared column fails, the copy it le
   const sc = scene({ declared: declare({ table: "users", column: "contact", id: "id" }), extraFiles: { "migrations/0003_rename.sql": "ALTER TABLE users RENAME COLUMN email TO contact;\nINSERT INTO no_such_table VALUES (1);\n" } });
   const r = await migrate(sc);
   assert.equal(r.code, 1);
-  assert.match(r.out, /wrangler d1 migrations apply on "demo-preprod" failed \(exit 1\):\n.*no such table: no_such_table.*; "demo-preprod" was emptied again, so it holds no uncleared copy of prod/s);
+  assert.match(r.out, /wrangler d1 migrations apply on "demo-preprod" failed \(exit 1\); "demo-preprod" was emptied again, so it holds no uncleared copy of prod\n  wrangler's reason:\n    \[ERROR\] no such table: no_such_table: SQLITE_ERROR$/);
   assert.deepEqual(rows(sc.twin, APP_TABLES), []);
 
   // With every declared column already replaced by the seed, a failed migration leaves the twin to be looked at, as before.

@@ -755,10 +755,14 @@ wrong id pasted into `env.preprod` stops there, not at a dropped table.
 5. runs `PRAGMA foreign_key_check` and fails if it returns a row, saying that the migration
    was applied and is not rolled back. The check runs when nothing was pending too, so
    re-running a failed job does not pass over the violation;
-6. prints each table's row count before and after.
+6. prints which tables' row counts the migration changed: their names, with `(new)` or
+   `(dropped)` where that applies, and never a count
+   ([What `seed` and `migrate` print](#what-seed-and-migrate-print-no-figure-about-the-data)).
 
 `wrangler d1 migrations apply` reports the commands it ran and no rows read or written, so the
-per-table counts are what a pre-prod run gives as a forecast of the same migration on prod.
+tables whose row count changed are what a pre-prod run gives as a forecast of the same migration
+on prod. The counts themselves are for [`--counts`](#what-seed-and-migrate-print-no-figure-about-the-data),
+on your own machine.
 
 `seed` replaces each pre-prod database with a copy of prod: export prod, reorder the dump, drop
 every table and view of the twin, import the dump, replace other people's email addresses in the
@@ -808,19 +812,102 @@ deploy that has a migration pending. An app whose prod database is still empty h
 `after-seed.sql` until its first release.
 
 `seed` refuses any target that is not the derived twin of its source
-with a database id of its own. The dump holds real rows and a deploy log may be public, so
-`seed` prints table names and counts only, one yes/no line for each contact column and one
-line for the scan, and keeps the dump outside the checkout. When
-the export, the import, the replacing of addresses or `after-seed.sql` fails, `seed` prints one thing of wrangler's output:
-the error reason with its SQLite or D1 code, such as
-`[ERROR] no such table: main.country: SQLITE_ERROR`. It never prints statement text: everything
-from the first `VALUES (` to the end of the output is dropped before the reason is looked for,
-and whatever the reason has in quotes is shown as `"…"` (SQLite quotes the statement there, as in
-`near "…": syntax error`). The deploy token and the account id are masked. Table and column names
-in a reason still show. If there is no such reason, `seed` prints only that the output is
-withheld, and so it does whenever a query that drops, counts or checks the copy fails.
+with a database id of its own, and keeps the dump, which holds real rows, outside the checkout.
 
-To see the whole output, repeat the step on your own machine, in an empty directory outside any
+#### What `seed` and `migrate` print: no figure about the data
+
+Three of the apps' repos are public, so the log of every deploy job of theirs is public. The rule
+for those logs is the owner's: they carry no figure about the data. No row count, no value, no
+row, no statement text. `seed` and `migrate` keep it themselves, in every environment, on
+success and on every failure, so an app needs no filter over what they print.
+
+**The comparison of counts is one line.** After the import `seed` compares the twin with the
+dump, table for table, and prints
+
+```
+"demo-preprod": copying prod into it
+  counts match: yes
+seeded "demo-preprod" from a copy of prod: no foreign-key violation
+```
+
+or `  counts match: no`, and then fails and empties the twin:
+`the copy in "demo-preprod" does not have the export's tables and rows`. Neither number is
+printed, nor which table differs, nor how many tables there are. The line is printed where the
+comparison is made, once for each database copied, by `seed` and by the seed inside
+`migrate --env preprod` alike. A run that fails before the comparison (the export, the import)
+prints no such line: nothing was compared.
+
+**What else they print**: names (databases, tables, columns, migration files), how many
+migration files are pending or applied (the files are the repo's own), yes/no lines for the
+contact columns and the scan, and the Time Travel bookmark. A foreign-key violation is reported
+with the tables it is in, not with how many rows. After a migration, `migrate` prints
+`row counts changed in: notes (new), users`, or `no table`: which tables, never by how much.
+
+**Nothing of wrangler's output is passed on as it is.** Every wrangler process runs with its
+stdout and stderr captured, so its own lines (`Executed 51022 queries … rows read, … rows
+written`, the size of the database, a progress table) never reach the job's output. When a
+wrangler command fails, the tool prints one thing of what it said:
+the error reason with its SQLite or D1 code, such as
+`[ERROR] no such table: main.country: SQLITE_ERROR`, and for a failed migration the file that
+failed, `[ERROR] Migration 0007_notes.sql failed`. In a reason:
+
+- statement text is never printed: everything from the first `VALUES (` to the end of the output
+  is dropped before the reason is looked for, and whatever the reason has in quotes is shown as
+  `"…"` (SQLite quotes the statement there, as in `near "…": syntax error`);
+- every word that starts with a digit is shown as `#`, since D1 may say which row, at what
+  offset, of what size or after how long: `at row # of # (# MB)`. The code that ends the reason
+  stays: `[code: 7500]` is D1's name for a kind of error;
+- anything around an `@` is shown as `…`;
+- the deploy token, the account id and the owner's address are masked. Table and column names
+  still show.
+
+If there is no such reason, the tool prints only that the output is withheld, and so it does
+whenever a query that drops, counts or checks the copy fails. A failed migration is treated the
+same, in pre-prod and in live: up to `v5.0.0` the end of its output was printed as wrangler
+wrote it.
+
+The places where the tool reads what wrangler printed, each checked for this, are all in
+`lib/data.mjs`: the export of the live database; the import of the dump; the file that replaces
+the contact columns; `preprod/after-seed.sql`; the file of the redaction and the scan;
+`d1 migrations apply`; and every `d1 execute --json` query (the pending migrations, the tables
+and their columns, the counts, the foreign-key check, the proofs, the scan's answer, the drops).
+The first six go through the reason reader above. A `--json` answer is parsed, and of a failed
+one the same reason reader is all that is printed. Neither command writes to the job summary,
+sets a step output or prints an annotation.
+
+**Where the row counts are: nowhere in CI.** The counts would be useful to the owner, so the
+question was whether a job can put them somewhere only the owner can read. On a public repo it
+cannot. Read in GitHub's documentation on 2026-12-29:
+
+| place | who can read it |
+|---|---|
+| the log of a step, the job summary, annotations | everyone who can read the repo, which for a public repo is everyone with a GitHub account: "You must be logged in to a GitHub account to view workflow run information, including for public repositories". The summary is "shown on the workflow run summary page"; the pages read name no narrower audience for it or for annotations |
+| an artifact | the same: "Read access to the repository is required" to download one, and "Anyone with read access to the repository can use" the artifacts API |
+| a cache | any workflow of the repo, and a pull request from a fork: it "can also restore caches created in the base branch, including base branches of forked repositories" |
+| a step output or job output | the documentation describes no page and no API that shows one, to the owner or to anyone else: it is there for the later steps and jobs of the same run. So it is not a place the owner could read the counts from, and a later step that prints or uploads it puts it in one of the rows above |
+| a file on the runner | a GitHub-hosted runner is "a new virtual machine" for each job, and the documentation describes no way to read its disk once the job has ended |
+
+So nothing a job can write to is both private and still readable afterwards (the pages read
+describe no store that only a repo's admins can read), and no private place was
+invented: no upload to another service, no encrypted artifact. **In CI the counts are written
+nowhere.** They are printed only when a person runs the command on their own machine with the
+flag `--counts`:
+
+```sh
+portfolio-app seed --env preprod --clone <dir> --counts
+portfolio-app migrate --env production --clone <dir> --counts
+```
+
+`--counts` adds the rows per table after a seed, the two numbers of each table that differs
+when the counts do not match, the rows per table before and after a migration, and the number
+of rows in a foreign-key violation. It is refused, before anything is read or run, wherever the
+variable `GITHUB_ACTIONS` or `CI` is set, which GitHub's runner sets for every step, and by
+every `action` command whatever the environment says. The actions have no input for it.
+
+Not verified: what GitHub shows of a step output when debug logging is turned on for a run. The
+tool sets none, so nothing depends on it.
+
+To see the whole of wrangler's output, repeat the step on your own machine, in an empty directory outside any
 checkout that holds a copy of the app's `wrangler.jsonc`, and delete the directory afterwards: it
 holds real rows. `<tool>` is the absolute path of this skill's `scripts` directory.
 
@@ -834,8 +921,9 @@ npx wrangler@4.152.0 d1 execute <live database> --local --file <checkout>/prepro
 ```
 
 `--local` keeps the last two away from Cloudflare, so they show an error in the SQL, not one that
-only the remote service gives. `migrate` prints the end of a failed migration's output with the
-token and the account id masked and nothing dropped: that SQL is the app's own.
+only the remote service gives. For a failed migration, add
+`npx wrangler@4.152.0 d1 migrations apply <live database> --local` after the import: it runs
+the pending files on the copy and prints what `migrate` withholds.
 
 #### Contact columns: no address but the owner's in the copy
 
@@ -901,7 +989,9 @@ one line for each column, from the last proof, and nothing else about it, no cou
 statement:
 
 ```
-seeded "demo-preprod" from a copy of prod: 5 table(s), 15 row(s); every table had the export's row count, 0 foreign-key violations
+"demo-preprod": copying prod into it
+  counts match: yes
+seeded "demo-preprod" from a copy of prod: no foreign-key violation
   contact columns: users.email: placeholders verified: yes
   contact columns: invites.sent_to: placeholders verified: yes
 ```
@@ -1492,6 +1582,52 @@ and a twin copied by version 4 is not looked at until its next seed.
 What a scan costs on D1 is under [The scan](#the-scan-every-other-column): one read of every
 row for each seed, 2.1% of the free plan's daily allowance for election-atlas, and one more
 read of the tables that have a free-text column.
+
+#### Moving an app from version 5.0 to version 5.1
+
+`seed` and `migrate` print no figure about the data from the first version cut after `v5.0.0`
+([What `seed` and `migrate` print](#what-seed-and-migrate-print-no-figure-about-the-data)). By
+RELEASING.md's rule that is a minor version, `v5.1.0`: the command line gains an option,
+`--counts`, and nothing an app's workflow already runs refuses more or needs more. No action
+input is added, removed or renamed. What changes is what the two commands print:
+
+| up to `v5.0.0` | from `v5.1.0` |
+|---|---|
+| `seeded "<db>" from a copy of prod: 5 table(s), 15 row(s); every table had the export's row count, 0 foreign-key violations` and a line of rows for each table | `counts match: yes`, then `seeded "<db>" from a copy of prod: no foreign-key violation` |
+| `<table> has 2 row(s), the export has 3` | `counts match: no`, and the step fails |
+| `rows per table, before → after:` with a line for each table that changed, and `12 table(s) unchanged` | `row counts changed in: <tables>` |
+| `1 foreign-key violation(s) … (in <tables>)` | `fails the foreign-key check … (in <tables>)` |
+| the last lines of a failed migration's output, as wrangler wrote them | the file that failed and wrangler's reason, numbers as `#` |
+
+**An app that reads none of those lines changes nothing**: it names the new version and its
+logs lose the counts.
+
+**An app that filters the tool's output takes the filter out.** time-track has one: it is public,
+so it runs `seed` and `migrate` through its own `.github/scripts/quiet_d1.py`, which starts the
+tool's command line and rewrites its lines, where the other apps use the actions. From `v5.1.0`
+the tool prints what that script made of its output, so in the pull request that names the new
+version time-track:
+
+1. replaces the three `run: python3 .github/scripts/quiet_d1.py …` steps of
+   `.github/workflows/deploy.yml` (`seed`, `migrate preprod`, `migrate production`) with the
+   actions: `uses: …/actions/seed@v5.1.0` and `uses: …/actions/migrate@v5.1.0` with
+   `env: preprod` or `env: production`, each with `cloudflare-api-token`,
+   `cloudflare-account-id` and, for the two pre-prod steps, `preprod-owner-email`, which the
+   steps now pass as environment variables;
+2. deletes `.github/scripts/quiet_d1.py` and `.github/scripts/test_quiet_d1.py`;
+3. changes `.github/scripts/test_workflows.py`, which today requires those three `run:` lines,
+   to require the actions.
+
+time-track names `v4.0.0` today, so the same pull request also crosses
+[version 5](#moving-an-app-from-version-4-to-version-5), the scan. Two things its script did
+that the tool does not: it printed a `::error` annotation on `counts match: no` and on
+`placeholders verified: no`, where the tool prints the line and fails the step, with no
+annotation; and it refused a tool older than `v4.0.0`, which naming `v5.1.0` makes moot.
+
+Run through that script unchanged, the new output still passes: it knows none of the new lines'
+shapes, so it prints them with their numbers as `#` and returns the tool's exit code (tried on
+2026-12-29 with a copy of the script and the lines above, not in time-track's CI). So the
+upgrade and the removal can be one pull request or two.
 
 ## Feature switches
 
@@ -2571,6 +2707,11 @@ services accept them.
     tables holds for the drops after it. Without it, only tables in a cycle fail to drop;
   - what wrangler prints when a remote import fails. A reason in another form than the two
     `seed` reads (on the `[ERROR]` line, or under it for a refused API call) is withheld;
+  - what wrangler prints when a remote migration fails. The two lines `migrate` reads, the file
+    (`Migration <file> failed with the following errors:`) and D1's reason after it, are from
+    wrangler 4.152.0's source (`d1/migrations/apply`), never produced against a remote database.
+    Anything in another form is withheld, so the risk is a failure with too little said, not one
+    with too much;
   - `ANALYZE sqlite_schema` and rows for `sqlite_stat1`, which the export writes for a database
     that was ever analyzed (`PRAGMA optimize` does it): a local import takes them.
 - Contact columns against a remote database, at all. What only a real pre-prod seed can show:
@@ -2602,6 +2743,10 @@ services accept them.
 - The redaction of free text against a remote database, at all: that a remote D1 runs a recursive
   query inside an `UPDATE` from a file, what it counts for it, and how long it lets it run. If it
   refuses, the seed fails and the twin is emptied.
+- That `seed` and `migrate` print no figure on GitHub's own runner. The tests run both as
+  processes of their own, through the actions' shell lines, with the variables a runner sets and
+  a stand-in for wrangler that prints figures as wrangler does, and read stdout, stderr, the
+  summary file and the step-output file; no run on GitHub was made with this version.
 - That a copied value equals the source's. The check counts tables and rows and runs the
   foreign-key check; it compares no value. D1's documentation says an exported number passes
   through JavaScript's 52-bit precision, so an integer beyond it would arrive changed.
