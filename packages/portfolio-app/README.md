@@ -761,8 +761,7 @@ wrong id pasted into `env.preprod` stops there, not at a dropped table.
 
 `wrangler d1 migrations apply` reports the commands it ran and no rows read or written, so the
 tables whose row count changed are what a pre-prod run gives as a forecast of the same migration
-on prod. The counts themselves are for [`--counts`](#what-seed-and-migrate-print-no-figure-about-the-data),
-on your own machine.
+on prod. For the counts themselves, query the database on your own machine.
 
 `seed` replaces each pre-prod database with a copy of prod: export prod, reorder the dump, drop
 every table and view of the twin, import the dump, replace other people's email addresses in the
@@ -837,9 +836,10 @@ comparison is made, once for each database copied, by `seed` and by the seed ins
 `migrate --env preprod` alike. A run that fails before the comparison (the export, the import)
 prints no such line: nothing was compared.
 
-**What else they print**: names (databases, tables, columns, migration files), how many
-migration files are pending or applied (the files are the repo's own), yes/no lines for the
-contact columns and the scan, and the Time Travel bookmark. A foreign-key violation is reported
+**What else they print**: names (databases, tables, columns, migration files), yes/no lines for
+the contact columns and the scan, and the Time Travel bookmark. No line counts anything, the
+migrations included: `migrate` says `migrations pending`, names the files it applies, and ends with
+`preprod: migrations applied` or `preprod: no migration to apply`. A foreign-key violation is reported
 with the tables it is in, not with how many rows. After a migration, `migrate` prints
 `row counts changed in: notes (new), users`, or `no table`: which tables, never by how much.
 
@@ -854,6 +854,8 @@ failed, `[ERROR] Migration 0007_notes.sql failed`. In a reason:
 - statement text is never printed: everything from the first `VALUES (` to the end of the output
   is dropped before the reason is looked for, and whatever the reason has in quotes is shown as
   `"…"` (SQLite quotes the statement there, as in `near "…": syntax error`);
+- of a failed CHECK constraint only the name shows: `CHECK constraint failed: age_is_positive`.
+  For one with no name SQLite gives the constraint's expression instead, which is shown as `…`;
 - every word that starts with a digit is shown as `#`, since D1 may say which row, at what
   offset, of what size or after how long: `at row # of # (# MB)`. The code that ends the reason
   stays: `[code: 7500]` is D1's name for a kind of error;
@@ -875,7 +877,7 @@ The first six go through the reason reader above. A `--json` answer is parsed, a
 one the same reason reader is all that is printed. Neither command writes to the job summary,
 sets a step output or prints an annotation.
 
-**Where the row counts are: nowhere in CI.** The counts would be useful to the owner, so the
+**Where the row counts are: nowhere.** The counts would be useful to the owner, so the
 question was whether a job can put them somewhere only the owner can read. On a public repo it
 cannot. Read in GitHub's documentation on 2026-12-29:
 
@@ -889,20 +891,13 @@ cannot. Read in GitHub's documentation on 2026-12-29:
 
 So nothing a job can write to is both private and still readable afterwards (the pages read
 describe no store that only a repo's admins can read), and no private place was
-invented: no upload to another service, no encrypted artifact. **In CI the counts are written
-nowhere.** They are printed only when a person runs the command on their own machine with the
-flag `--counts`:
+invented: no upload to another service, no encrypted artifact. **The tool writes the counts
+nowhere, in CI or anywhere else**, and has no option that prints them. A person who wants the
+figures queries the database directly on their own machine, for example:
 
 ```sh
-portfolio-app seed --env preprod --clone <dir> --counts
-portfolio-app migrate --env production --clone <dir> --counts
+npx wrangler@4.152.0 d1 execute <database> --remote --command 'SELECT count(*) FROM "<table>"'
 ```
-
-`--counts` adds the rows per table after a seed, the two numbers of each table that differs
-when the counts do not match, the rows per table before and after a migration, and the number
-of rows in a foreign-key violation. It is refused, before anything is read or run, wherever the
-variable `GITHUB_ACTIONS` or `CI` is set, which GitHub's runner sets for every step, and by
-every `action` command whatever the environment says. The actions have no input for it.
 
 Not verified: what GitHub shows of a step output when debug logging is turned on for a run. The
 tool sets none, so nothing depends on it.
@@ -1583,20 +1578,25 @@ What a scan costs on D1 is under [The scan](#the-scan-every-other-column): one r
 row for each seed, 2.1% of the free plan's daily allowance for election-atlas, and one more
 read of the tables that have a free-text column.
 
-#### Moving an app from version 5.0 to version 5.1
+#### Moving an app to the version after v5.0.0
 
 `seed` and `migrate` print no figure about the data from the first version cut after `v5.0.0`
 ([What `seed` and `migrate` print](#what-seed-and-migrate-print-no-figure-about-the-data)). By
-RELEASING.md's rule that is a minor version, `v5.1.0`: the command line gains an option,
-`--counts`, and nothing an app's workflow already runs refuses more or needs more. No action
-input is added, removed or renamed. What changes is what the two commands print:
+the letter of RELEASING.md's rule that is a patch: the command line gains nothing, no action
+input is added, removed or renamed, and no command refuses more or needs more. Printed lines did
+change, which that rule does not count. The owner sets the number when the version is cut. What
+changes is what the two commands print:
 
-| up to `v5.0.0` | from `v5.1.0` |
+| up to `v5.0.0` | from the version after `v5.0.0` |
 |---|---|
 | `seeded "<db>" from a copy of prod: 5 table(s), 15 row(s); every table had the export's row count, 0 foreign-key violations` and a line of rows for each table | `counts match: yes`, then `seeded "<db>" from a copy of prod: no foreign-key violation` |
 | `<table> has 2 row(s), the export has 3` | `counts match: no`, and the step fails |
 | `rows per table, before → after:` with a line for each table that changed, and `12 table(s) unchanged` | `row counts changed in: <tables>` |
 | `1 foreign-key violation(s) … (in <tables>)` | `fails the foreign-key check … (in <tables>)` |
+| `all 2 migration(s) are applied, 0 foreign-key violations — nothing to do` | `every migration is applied, no foreign-key violation — nothing to do` |
+| `2 migration(s) pending — refreshing it from prod first, …` | `migrations pending — refreshing it from prod first, …` |
+| `applied 1 migration(s); 0 foreign-key violations` | `migrations applied; no foreign-key violation` |
+| `<env>: 1 migration(s) applied`, `<env>: 0 migration(s) applied` | `<env>: migrations applied`, `<env>: no migration to apply` |
 | the last lines of a failed migration's output, as wrangler wrote them | the file that failed and wrangler's reason, numbers as `#` |
 
 **An app that reads none of those lines changes nothing**: it names the new version and its
@@ -1604,13 +1604,13 @@ logs lose the counts.
 
 **An app that filters the tool's output takes the filter out.** time-track has one: it is public,
 so it runs `seed` and `migrate` through its own `.github/scripts/quiet_d1.py`, which starts the
-tool's command line and rewrites its lines, where the other apps use the actions. From `v5.1.0`
-the tool prints what that script made of its output, so in the pull request that names the new
-version time-track:
+tool's command line and rewrites its lines, where the other apps use the actions. From the
+version after `v5.0.0` the tool itself prints no figure about the data, so in the pull request
+that names the new version time-track:
 
 1. replaces the three `run: python3 .github/scripts/quiet_d1.py …` steps of
    `.github/workflows/deploy.yml` (`seed`, `migrate preprod`, `migrate production`) with the
-   actions: `uses: …/actions/seed@v5.1.0` and `uses: …/actions/migrate@v5.1.0` with
+   actions: `uses: …/actions/seed@<the new version>` and `uses: …/actions/migrate@<the new version>` with
    `env: preprod` or `env: production`, each with `cloudflare-api-token`,
    `cloudflare-account-id` and, for the two pre-prod steps, `preprod-owner-email`, which the
    steps now pass as environment variables;
@@ -1622,12 +1622,13 @@ time-track names `v4.0.0` today, so the same pull request also crosses
 [version 5](#moving-an-app-from-version-4-to-version-5), the scan. Two things its script did
 that the tool does not: it printed a `::error` annotation on `counts match: no` and on
 `placeholders verified: no`, where the tool prints the line and fails the step, with no
-annotation; and it refused a tool older than `v4.0.0`, which naming `v5.1.0` makes moot.
+annotation; and it refused a tool older than `v4.0.0`, which naming the new version makes moot.
 
-Run through that script unchanged, the new output still passes: it knows none of the new lines'
-shapes, so it prints them with their numbers as `#` and returns the tool's exit code (tried on
-2026-12-29 with a copy of the script and the lines above, not in time-track's CI). So the
-upgrade and the removal can be one pull request or two.
+Run through that script unchanged, the new output still passes: a line whose shape it does not
+know it prints with its numbers as `#`, and it returns the tool's exit code (tried on 2026-12-29
+with a copy of the script, not in time-track's CI, and before the lines about migrations lost
+their numbers; those were not tried). So the upgrade and the removal can be one pull request or
+two.
 
 ## Feature switches
 

@@ -144,8 +144,13 @@ test("errorReason keeps the reason with its code, and nothing of a statement, th
   assert.equal(errorReason(ctx, "[ERROR] gave up at 0x1F4 after 812.44ms and 3e6 bytes, in people2: SQLITE_ERROR"), "[ERROR] gave up at # after # and # bytes, in people2: SQLITE_ERROR", "a word that starts with a digit is a figure, whatever follows the digit");
   assert.equal(errorReason(ctx, "[ERROR] last row read was ada@example.com, then (grace.h+x@example.org): SQLITE_ERROR"), "[ERROR] last row read was …, then (…): SQLITE_ERROR", "an address outside quotes is not passed on either");
   // What wrangler 4.152.0 prints for a migration that fails: the file, then D1's reason.
-  assert.equal(errorReason(ctx, "✘ [ERROR] Migration 0002_notes.sql failed with the following errors:\n\n✘ [ERROR] A request to the Cloudflare API (/accounts/0123456789abcdef0123456789ABCDEF/d1/database/x/query) failed.\n\n  CHECK constraint failed: 3 of 9 rows: SQLITE_CONSTRAINT [code: 7500]\n"),
-    "[ERROR] Migration 0002_notes.sql failed\n[ERROR] CHECK constraint failed: # of # rows: SQLITE_CONSTRAINT");
+  assert.equal(errorReason(ctx, "✘ [ERROR] Migration 0002_notes.sql failed with the following errors:\n\n✘ [ERROR] A request to the Cloudflare API (/accounts/0123456789abcdef0123456789ABCDEF/d1/database/x/query) failed.\n\n  NOT NULL constraint failed: notes.body, 3 of 9 rows: SQLITE_CONSTRAINT [code: 7500]\n"),
+    "[ERROR] Migration 0002_notes.sql failed\n[ERROR] NOT NULL constraint failed: notes.body, # of # rows: SQLITE_CONSTRAINT");
+  // For a CHECK constraint with no name SQLite gives its expression, unquoted.
+  for (const [said, shown] of [["age_is_positive", "age_is_positive"], ["length(n) > 5 and s is not null", "…"], ["n IN ('Ada', 'Grace') OR n = s", "…"], ["a: b", "…"]]) {
+    assert.equal(errorReason(ctx, `✘ [ERROR] CHECK constraint failed: ${said}: SQLITE_CONSTRAINT [code: 7500]`), `[ERROR] CHECK constraint failed: ${shown}: SQLITE_CONSTRAINT`);
+    assert.equal(errorReason(ctx, `✘ [ERROR] CHECK constraint failed: ${said} [code: 7500]`), `[ERROR] CHECK constraint failed: ${shown} [code: 7500]`);
+  }
 
   const row = `INSERT INTO "p" ("n") VALUES('Ada\nada@example.com 555-1234');`;
   assert.equal(errorReason(ctx, row), "");

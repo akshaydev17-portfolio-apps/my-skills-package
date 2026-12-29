@@ -125,13 +125,13 @@ pre-prod (preprod.<domain>, every app behind one sign-in app; the README has the
       deploy. preprod: one app over the whole host, nothing else on it, no Bypass.
       production: each --protected-path asks for sign-in, and an app that lets anyone in
       holds nothing under --path but the --public-path destinations.
-  portfolio-app migrate --env <preprod|production> [--clone <dir>] [--wrangler <path>…] [--counts]
+  portfolio-app migrate --env <preprod|production> [--clone <dir>] [--wrangler <path>…]
       Applies pending D1 migrations: bookmark, apply, foreign-key check, and which tables'
       row counts changed. In
       preprod a pending migration first refreshes the database from prod, as seed does. After
       it the declared contact columns are proved again, the free-text columns are redacted
       again and every column but the contact columns is scanned again.
-  portfolio-app seed --env preprod [--clone <dir>] [--wrangler <path>…] [--counts]
+  portfolio-app seed --env preprod [--clone <dir>] [--wrangler <path>…]
       Replaces each pre-prod database with a copy of prod and clears it of other people's
       email addresses (the owner's is kept: PREPROD_OWNER_EMAIL). preprod/contact-columns.json
       names the columns: a contact column's value becomes user-<id>@preprod.invalid, which is
@@ -142,8 +142,7 @@ pre-prod (preprod.<domain>, every app behind one sign-in app; the README has the
       for a column a pending migration brings.
       Of the comparison of the copy with the export it prints one line, "counts match: yes"
       or "counts match: no", and fails on no. Neither seed nor migrate prints a row count or
-      any other figure about the data: a deploy log may be public. --counts prints the row
-      counts per table; it is for your own machine and is refused in CI and by the actions.
+      any other figure about the data, nor how many migrations: a deploy log may be public.
   portfolio-app verify-deploy --env <env> --sha <commit> [--clone <dir>] [--wrangler <path>…]
       Exits 0 only when Cloudflare says every Worker of the app is running that commit.
   portfolio-app status --env <env> [--clone <dir>] [--wrangler <path>…]
@@ -419,26 +418,10 @@ function productionAccessArgs(values) {
   return { scope, protectedPaths, publicDestinations, isPublic: values.public };
 }
 
-/** The variables a CI system sets in every job: GitHub Actions sets both. */
-const CI_VARIABLES = ["GITHUB_ACTIONS", "CI"];
-
-/**
- * Whether `--counts` was given, for migrate and seed. Row counts are figures about the data, and
- * nothing a job on a runner writes stays private: the log, the summary, the annotations and the
- * artifacts of a public repo can be read by anyone. So the flag is refused wherever a CI
- * variable is set, before anything is read or run.
- */
-function countsArg(values, deps) {
-  if (!values.counts) return false;
-  const set = CI_VARIABLES.find((name) => !["", "0", "false"].includes(String(deps.env?.[name] ?? "").trim().toLowerCase()));
-  if (set) throw new UsageError(`--counts prints row counts, and a job's log, summary and artifacts can be read by others: it is for your own machine and is refused in CI (${set} is set)`);
-  return true;
-}
-
-/** What migrate and seed hand to wrangler: the deploy token in the child's environment. `counts` is `countsArg`'s answer. */
-function dataContext(values, deps, { contacts = null, counts = false } = {}) {
+/** What migrate and seed hand to wrangler: the deploy token in the child's environment. */
+function dataContext(values, deps, contacts = null) {
   const cf = deployCf(values, deps);
-  return { run: deps.run, env: { CLOUDFLARE_API_TOKEN: cf.token, CLOUDFLARE_ACCOUNT_ID: cf.accountId }, log: deps.log, cf, contacts, counts };
+  return { run: deps.run, env: { CLOUDFLARE_API_TOKEN: cf.token, CLOUDFLARE_ACCOUNT_ID: cf.accountId }, log: deps.log, cf, contacts };
 }
 
 /** The owner's address from the config on this machine, for a run no secret reached; null where there is no config. */
@@ -459,22 +442,20 @@ const preprodContacts = (values, deps, cloneDir, configs) => loadContacts(cloneD
 async function migrateCommand(values, deps) {
   if (values.env === undefined) throw new UsageError(`migrate needs --env ${PREPROD} or --env ${PRODUCTION}`);
   const environment = environmentArg(values);
-  const counts = countsArg(values, deps);
   const { cloneDir, configs } = workerConfigs(values, deps.run);
   // In pre-prod a pending migration seeds first; whether one is pending is not known yet.
-  const ctx = dataContext(values, deps, { contacts: environment === PREPROD ? preprodContacts(values, deps, cloneDir, configs) : null, counts });
-  let applied = 0;
+  const ctx = dataContext(values, deps, environment === PREPROD ? preprodContacts(values, deps, cloneDir, configs) : null);
+  let applied = false;
   const done = new Set();
-  for (const loaded of configs) applied += await migrateConfig(ctx, loaded, { environment, cloneDir, done });
-  deps.log(`${environment}: ${applied} migration(s) applied`);
+  for (const loaded of configs) applied = (await migrateConfig(ctx, loaded, { environment, cloneDir, done })) || applied;
+  deps.log(`${environment}: ${applied ? "migrations applied" : "no migration to apply"}`);
   return 0;
 }
 
 async function seedCommand(values, deps) {
   environmentArg(values, { only: PREPROD });
-  const counts = countsArg(values, deps);
   const { cloneDir, configs } = workerConfigs(values, deps.run);
-  const ctx = dataContext(values, deps, { contacts: preprodContacts(values, deps, cloneDir, configs), counts });
+  const ctx = dataContext(values, deps, preprodContacts(values, deps, cloneDir, configs));
   const done = new Set();
   for (const loaded of configs) await seedConfig(ctx, loaded, { cloneDir, done });
   if (done.size === 0) deps.log("no D1 database is bound in this repo's Worker configs — nothing to seed");
@@ -1291,7 +1272,6 @@ export const OPTIONS = {
   run: { type: "string" },
   "flags-only": { type: "boolean", default: false },
   "files-only": { type: "boolean", default: false },
-  counts: { type: "boolean", default: false },
 };
 
 /**
@@ -1346,8 +1326,6 @@ export async function main(argv, deps) {
       } catch (err) {
         throw new UsageError(err.message);
       }
-      // An action is a step of a job, whatever its environment says: its output is the job's.
-      if (flags.includes("--counts")) throw new UsageError("an action never prints row counts: a job's log, summary and artifacts can be read by others; --counts is for your own machine");
       return await main([...(ACTION_ARGV[wrapped] ?? [wrapped]), ...flags], deps);
     }
     if (command === "flags") {

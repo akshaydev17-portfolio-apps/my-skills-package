@@ -2,7 +2,7 @@
 // as a job runs them.
 //
 // Each test starts the tool as a process of its own, through the action's own shell line
-// (action-runner.mjs) or its command line, with the variables GitHub's runner sets, and reads
+// (action-runner.mjs), with the variables GitHub's runner sets, and reads
 // what came out of it: stdout, stderr, the job summary file and the step-output file. wrangler
 // is a process too: an `npx` first on PATH that starts wrangler-process.mjs, which keeps the
 // databases in SQLite files, runs the tool's SQL for real, and prints lines of figures around
@@ -16,7 +16,6 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -30,7 +29,6 @@ const T2 = fixtureText("t2.wrangler.jsonc");
 const LIVE_ID = "11111111-1111-1111-1111-111111111111";
 const TWIN_ID = "22222222-2222-2222-2222-222222222222";
 const BOOKMARK = recorded.d1Bookmark.result.bookmark;
-const CLI = fileURLToPath(new URL("../skills/portfolio-app/scripts/portfolio-app.mjs", import.meta.url));
 const WRANGLER = fileURLToPath(new URL("./wrangler-process.mjs", import.meta.url));
 const CLOUDFLARE = new URL("./cloudflare-standin.mjs", import.meta.url).href;
 const action = (name) => loadAction(new URL(`../../../actions/${name}/action.yml`, import.meta.url));
@@ -63,9 +61,8 @@ function scene({ fixture = dumps.lateParent, plan = {}, extraFiles = {}, live = 
   for (const file of Object.values(files)) writeFileSync(file, "");
   const cloneDir = cloneWith({ "wrangler.jsonc": T2, ...noContactColumns("demo"), ...Object.fromEntries(Object.entries(fixture.migrations).map(([f, sql]) => [`migrations/${f}`, sql])), ...extraFiles });
   // A home with no config in it, so nothing of this machine's is read.
-  const machine = { PATH: `${join(dir, "bin")}:${process.env.PATH}`, HOME: join(dir, "home"), WRANGLER_STANDIN: dir, CLOUDFLARE_STANDIN: JSON.stringify({ [LIVE_ID]: "demo", [TWIN_ID]: "demo-preprod" }) };
-  const runner = { ...machine, GITHUB_ACTIONS: "true", CI: "true", GITHUB_STEP_SUMMARY: files.summary, GITHUB_OUTPUT: files.output };
-  return { dir, cloneDir, files, machine, runner };
+  const runner = { PATH: `${join(dir, "bin")}:${process.env.PATH}`, HOME: join(dir, "home"), WRANGLER_STANDIN: dir, CLOUDFLARE_STANDIN: JSON.stringify({ [LIVE_ID]: "demo", [TWIN_ID]: "demo-preprod" }), GITHUB_ACTIONS: "true", CI: "true", GITHUB_STEP_SUMMARY: files.summary, GITHUB_OUTPUT: files.output };
+  return { dir, cloneDir, files, runner };
 }
 
 /** What a run left where it can be read, and the commands wrangler was given. */
@@ -83,14 +80,6 @@ function job(sc, name, given = {}) {
   return outcome(sc, { status: r.code, stdout: r.stdout, stderr: r.stderr });
 }
 
-/** The command line, as a person types it (`env` is the machine's) or as a workflow step runs it (the runner's). */
-function commandLine(sc, argv, env) {
-  return outcome(sc, spawnSync(process.execPath, [CLI, ...argv, "--clone", sc.cloneDir, "--wrangler", "wrangler.jsonc"], {
-    cwd: sc.dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
-    env: { ...env, CLOUDFLARE_API_TOKEN: CREDENTIALS["cloudflare-api-token"], CLOUDFLARE_ACCOUNT_ID: CREDENTIALS["cloudflare-account-id"], NODE_OPTIONS: `--import=${CLOUDFLARE}` },
-  }));
-}
-
 /** `{ table: rows }` of a stand-in database, read after the run. */
 function held(sc, file = "twin.sqlite") {
   const db = new DatabaseSync(join(sc.dir, file));
@@ -106,7 +95,6 @@ function held(sc, file = "twin.sqlite") {
 const NOT_ABOUT_THE_DATA = [
   /\(exit \d+\)/g, // a child process's exit code
   /\b\d{4}_[\w-]+\.sql\b/g, // a migration file of the repo
-  /\b\d+ migration\(s\)/g, // how many of those files
   /\bd1_migrations\b/g, // a table's name
   /\bwrangler d1 /g, // the command that failed
   /\[code: \d+\]/g, // D1's code for a kind of error
@@ -198,7 +186,7 @@ test("the migrate action in pre-prod: the same one line for the copy, then which
   const r = job(sc, "migrate", { env: "preprod" });
   assert.equal(r.code, 0, r.everything);
   assert.equal(r.stdout, [
-    `"demo-preprod": 3 migration(s) pending — refreshing it from prod first, so they run on today's data`,
+    `"demo-preprod": migrations pending — refreshing it from prod first, so they run on today's data`,
     '"demo-preprod": copying prod into it',
     "  counts match: yes",
     'seeded "demo-preprod" from a copy of prod: no foreign-key violation',
@@ -207,15 +195,29 @@ test("the migrate action in pre-prod: the same one line for the copy, then which
     '"demo-preprod": applying 0003_capital.sql',
     `  Time Travel bookmark before the migration (restore point): ${BOOKMARK}`,
     "  after the migration, contact columns: every other column scanned: no email address found but the owner's and placeholders",
-    "  applied 1 migration(s); no foreign-key violation",
+    "  migrations applied; no foreign-key violation",
     "  row counts changed in: capital (new), d1_migrations",
-    "preprod: 1 migration(s) applied",
+    "preprod: migrations applied",
     "",
   ].join("\n"));
   assert.equal(r.stderr, "");
   assert.deepEqual(countsLines(r), ["  counts match: yes"]);
   assertNoFigure(r);
   assert.deepEqual(held(sc), { ...dumps.lateParent.counts, capital: 1, d1_migrations: 3 });
+
+  // The same step again: nothing is pending, so nothing is copied.
+  const again = job(sc, "migrate", { env: "preprod" });
+  assert.equal(again.code, 0, again.everything);
+  assert.equal(again.stdout, '"demo-preprod": every migration is applied, no foreign-key violation — nothing to do\npreprod: no migration to apply\n');
+  assert.equal(again.stderr, "");
+  assertNoFigure(again);
+
+  // Pending on the empty twin, and the copy brings every one of them.
+  const level = job(scene(), "migrate", { env: "preprod" });
+  assert.equal(level.code, 0, level.everything);
+  assert.match(level.stdout, /^"demo-preprod": migrations pending — /);
+  assert.match(level.stdout, /\n"demo-preprod": prod already has every migration — nothing left to apply\npreprod: no migration to apply\n$/);
+  assertNoFigure(level);
 
   // A migration that fails on the copy: wrangler names the file, gives D1's reason and quotes the statement.
   const failing = scene({ extraFiles: capital, plan: { fail: [{ when: "^d1 migrations apply demo-preprod", stdout: "Migrations to be applied:\n│ 0003_capital.sql │\n",
@@ -247,9 +249,9 @@ test("the migrate action in production prints no row count of the live database,
   assert.equal(r.stdout, [
     '"demo": applying 0002_notes.sql',
     `  Time Travel bookmark before the migration (restore point): ${BOOKMARK}`,
-    "  applied 1 migration(s); no foreign-key violation",
+    "  migrations applied; no foreign-key violation",
     "  row counts changed in: d1_migrations, notes (new), people",
-    "production: 1 migration(s) applied",
+    "production: migrations applied",
     "",
   ].join("\n"));
   assert.equal(r.stderr, "");
@@ -277,42 +279,22 @@ test("the migrate action in production prints no row count of the live database,
   assertNoFigure(stopped);
 });
 
-test("--counts prints the row counts on a person's own machine, and is refused in a job before anything runs", () => {
-  // On a runner, however the flag arrives: as a step of the workflow, or as an input handed to the action's command.
-  for (const [what, run] of [
-    ["seed --counts as a workflow step", (sc) => commandLine(sc, ["seed", "--env", "preprod", "--counts"], sc.runner)],
-    ["migrate --counts as a workflow step", (sc) => commandLine(sc, ["migrate", "--env", "production", "--counts"], sc.runner)],
-    ["with GITHUB_ACTIONS alone", (sc) => commandLine(sc, ["seed", "--env", "preprod", "--counts"], { ...sc.machine, GITHUB_ACTIONS: "true" })],
-    ["with CI alone", (sc) => commandLine(sc, ["seed", "--env", "preprod", "--counts"], { ...sc.machine, CI: "1" })],
-    ["as INPUT_COUNTS of the seed action", (sc) => { sc.runner.INPUT_COUNTS = "true"; return job(sc, "seed"); }],
-    ["as INPUT_COUNTS of the migrate action", (sc) => { sc.runner.INPUT_COUNTS = "true"; return job(sc, "migrate", { env: "preprod" }); }],
-    ["as INPUT_COUNTS where no CI variable is set", (sc) => commandLine(sc, ["action", "seed"], { ...sc.machine, INPUT_ENV: "preprod", INPUT_COUNTS: "true" })],
-  ]) {
-    const sc = scene();
-    const r = run(sc);
-    assert.equal(r.code, 2, `${what}: ${r.everything}`);
-    assert.match(r.stderr, /^portfolio-app: (?:--counts prints row counts, and a job's log, summary and artifacts can be read by others: it is for your own machine and is refused in CI \((?:GITHUB_ACTIONS|CI) is set\)|an action never prints row counts: a job's log, summary and artifacts can be read by others; --counts is for your own machine)$/m, what);
-    assert.deepEqual(r.calls, [], `${what}: wrangler was not started`);
-    assert.equal(r.stdout, "", what);
+test("a CHECK constraint that fails is reported by its name, and one with no name without its expression", () => {
+  const cases = [
+    ["CHECK (length(label) > 5 AND label IS NOT NULL)", "[ERROR] CHECK constraint failed: …: SQLITE_ERROR"],
+    ["CONSTRAINT label_is_long CHECK (length(label) > 5 AND label IS NOT NULL)", "[ERROR] CHECK constraint failed: label_is_long: SQLITE_ERROR"],
+  ];
+  for (const [constraint, reason] of cases) {
+    const sql = `CREATE TABLE tag (label TEXT, ${constraint});\nINSERT INTO tag (label) VALUES ('Ada');\n`;
+    const seeding = scene({ extraFiles: { "preprod/after-seed.sql": sql } });
+    const seeded = job(seeding, "seed");
+    assert.equal(seeded.code, 1, constraint);
+    assert.equal(seeded.stderr, `portfolio-app: preprod/after-seed.sql failed on "demo-preprod" (exit 1); ${EMPTIED}\n  wrangler's reason:\n    ${reason}\n`);
+    assertNoFigure(seeded);
+
+    const migrated = job(scene({ extraFiles: { "migrations/0003_tag.sql": sql } }), "migrate", { env: "preprod" });
+    assert.equal(migrated.code, 1, constraint);
+    assert.equal(migrated.stderr, `portfolio-app: wrangler d1 migrations apply on "demo-preprod" failed (exit 1)\n  wrangler's reason:\n    ${reason}\n`);
+    assertNoFigure(migrated);
   }
-
-  // At a person's own machine: no CI variable, and the flag typed.
-  const sc = scene({ extraFiles: { "migrations/0003_capital.sql": "CREATE TABLE capital (region_code TEXT PRIMARY KEY REFERENCES region(code), name TEXT NOT NULL);\nINSERT INTO capital (region_code, name) VALUES ('KA', 'Bengaluru');\n" } });
-  const seeded = commandLine(sc, ["seed", "--env", "preprod", "--counts"], sc.machine);
-  assert.equal(seeded.code, 0, seeded.everything);
-  assert.match(seeded.stdout, /^  counts match: yes$/m);
-  assert.match(seeded.stdout, new RegExp(`^  rows per table \\(--counts\\):\\n${Object.entries(dumps.lateParent.counts).map(([table, n]) => `    ${table}: ${n}`).join("\\n")}$`, "m"));
-  const migrated = commandLine(sc, ["migrate", "--env", "preprod", "--counts"], sc.machine);
-  assert.equal(migrated.code, 0, migrated.everything);
-  assert.match(migrated.stdout, /^  row counts changed in: capital \(new\), d1_migrations\n  rows per table, before → after \(--counts\):\n    capital: \(new\) → 1\n    d1_migrations: 2 → 3$/m);
-
-  // Without the flag the same machine prints what a job prints.
-  const quiet = commandLine(scene(), ["seed", "--env", "preprod"], sc.machine);
-  assert.equal(quiet.code, 0, quiet.everything);
-  assert.doesNotMatch(quiet.stdout, /\d/);
-
-  const lost = scene({ plan: { afterImport: "DELETE FROM house WHERE id = 'TN-LC'" } });
-  const shown = commandLine(lost, ["seed", "--env", "preprod", "--counts"], lost.machine);
-  assert.equal(shown.code, 1);
-  assert.match(shown.stdout, /^  counts match: no\n    house: the copy has 2 row\(s\), the export has 3$/m, "which table, and the two numbers, for the person who asked");
 });

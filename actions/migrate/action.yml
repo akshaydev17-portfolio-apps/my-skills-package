@@ -2,7 +2,7 @@
 # Inputs reach the tool as environment variables, never as text in the shell line.
 # The job needs Node 20 or newer on its PATH.
 name: portfolio-app migrate
-description: "Apply pending D1 migrations: restore point, apply, foreign-key check, and which tables' row counts changed (their names, never a count or another figure about the data; of a failed migration, the file and wrangler's error reason). In preprod a pending migration first refreshes the database from prod, as the seed action does: other people's email addresses in the columns of preprod/contact-columns.json are replaced with placeholders, the whole value of a contact column and the addresses inside a free-text column, and every other column is scanned for an email address, after the seed and again after the migrations."
+description: "Apply pending D1 migrations: restore point, apply, foreign-key check, and which tables' row counts changed (their names, never a count, of rows or of migrations, or another figure about the data; of a failed migration, the file and wrangler's error reason). In preprod a pending migration first refreshes the database from prod, as the seed action does: other people's email addresses in the columns of preprod/contact-columns.json are replaced with placeholders, the whole value of a contact column and the addresses inside a free-text column, and every other column is scanned for an email address, after the seed and again after the migrations."
 inputs:
   env:
     description: "preprod or production."

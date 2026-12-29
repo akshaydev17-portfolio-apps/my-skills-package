@@ -227,7 +227,7 @@ test("an empty list is checked: a database that stores an address after all fail
     assert.doesNotMatch(r.out, /seeded "demo-preprod"|applying/, "nothing is reported as copied, and no migration ran on it");
     assert.deepEqual(rows(sc.twin, APP_TABLES), [], "the copy is not kept");
     assertSaysNoValue(r.out);
-    assert.doesNotMatch(r.out.replace(/^"demo-preprod": \d+ migration\(s\) pending[^\n]*\n/, ""), /\d/, "and no figure: not how many values, not how many rows");
+    assert.doesNotMatch(r.out, /\d/, "and no figure: not how many values, not how many rows");
   }
 });
 

@@ -69,10 +69,6 @@ test("seed copies a database whose referenced table was made after the tables th
   ].join("\n"), "no count, per table or in total");
   const live = sc.ran.filter(({ args }) => !args.includes("--env"));
   assert.deepEqual(live.map(({ args }) => args.slice(0, 3)), [["d1", "export", "demo"]], "the live database is read once, by the export, and never written");
-  // Asked for on a person's own machine, the counts are the source's.
-  const shown = await cli(scene(fixture), ["seed", "--env", "preprod", "--counts"]);
-  assert.equal(shown.code, 0, shown.out);
-  for (const [table, n] of Object.entries(fixture.counts)) assert.match(shown.out, new RegExp(`^    ${table}: ${n}$`, "m"));
 });
 
 test("the copy does not lean on the export's PRAGMA: it loads statement by statement too", async () => {
@@ -110,9 +106,9 @@ test("migrate --env preprod rehearses a new migration on the copy of such a data
   const sc = scene(fixture, { extraFiles: { "migrations/0003_capital.sql": "CREATE TABLE capital (region_code TEXT PRIMARY KEY REFERENCES region(code), name TEXT NOT NULL);\nINSERT INTO capital (region_code, name) VALUES ('KA', 'Bengaluru');\n" } });
   const r = await cli(sc, ["migrate", "--env", "preprod"]);
   assert.equal(r.code, 0, r.out);
-  assert.match(r.out, /3 migration\(s\) pending — refreshing it from prod first/);
+  assert.match(r.out, /migrations pending — refreshing it from prod first/);
   assert.match(r.out, /"demo-preprod": applying 0003_capital\.sql$/m, "the first two came with the copy");
-  assert.match(r.out, /^  applied 1 migration\(s\); no foreign-key violation\n  row counts changed in: capital \(new\), d1_migrations$/m);
+  assert.match(r.out, /^  migrations applied; no foreign-key violation\n  row counts changed in: capital \(new\), d1_migrations$/m);
   assert.doesNotMatch(r.out, /→|unchanged/, "which tables, never how many rows");
   assert.deepEqual(rows(sc.twin, "PRAGMA foreign_key_check"), []);
 });
@@ -143,8 +139,6 @@ test("a copy that loads but is not the export is refused and emptied", async () 
     'portfolio-app: the copy in "demo-preprod" does not have the export\'s tables and rows; "demo-preprod" was emptied again, so it holds no uncleared copy of prod',
   ].join("\n"), "neither of the two numbers, nor which table");
   assert.deepEqual(appTables(lost.twin), []);
-  const shown = await cli(scene(dumps.lateParent, { stub: { afterImport: (twin) => twin.exec("DELETE FROM house WHERE id = 'TN-LC'") } }), ["seed", "--env", "preprod", "--counts"]);
-  assert.match(shown.out, /^  counts match: no\n    house: the copy has 2 row\(s\), the export has 3$/m, "asked for on a person's own machine, the two numbers");
 
   const fewer = scene(dumps.lateParent, { stub: { afterImport: (twin) => twin.exec("DROP TABLE house") } });
   const short = await cli(fewer, ["seed", "--env", "preprod"]);
@@ -162,8 +156,8 @@ test("a copy that loads but is not the export is refused and emptied", async () 
 
 test("a table whose name fits the old LIKE pattern for Cloudflare's own tables is copied, counted and dropped like any other", async () => {
   const sc = scene(dumps.orderLab);
-  const r = await cli(sc, ["seed", "--env", "preprod", "--counts"]);
+  const r = await cli(sc, ["seed", "--env", "preprod"]);
   assert.equal(r.code, 0, r.out);
-  assert.match(r.out, /^    acf_fields: 2$/m);
-  assert.match(r.out, /^    odd; name: 2$/m);
+  assert.match(r.out, /^  counts match: yes$/m);
+  assertIsCopy(sc.twin, dumps.orderLab);
 });

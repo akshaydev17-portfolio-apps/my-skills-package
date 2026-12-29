@@ -52,10 +52,10 @@
 // and so are a job's summary, its annotations and its artifacts: a runner has no place that
 // only the owner can read afterwards. So neither command prints a figure about the data, in any
 // environment, on success or on failure: no row count, per table or in total, no number of
-// tables, no number of violations, no value, no row, no statement text. They print names
-// (databases, tables, columns, migration files), yes/no lines, and the Time Travel bookmark.
-// The row counts are printed only for `ctx.counts`, the `--counts` flag, which the command line
-// refuses in CI: it is for a person at their own machine.
+// tables, no number of violations, no value, no row, no statement text. Nor do they say how many
+// migrations are pending or applied. They print names (databases, tables, columns, migration
+// files), yes/no lines, and the Time Travel bookmark. No option prints the counts: a person who
+// wants them queries the database on their own machine.
 // wrangler's own output is never passed on as it is: every child process's stdout and stderr is
 // captured. Of a failed command the one thing printed is the error reason with its SQLite or D1
 // code (`errorReason`), each number in it shown as `#`, because a failure nobody can read cannot
@@ -122,12 +122,20 @@ const withoutFigures = (reason) => reason
   .replace(/[A-Za-z_]\w*|\d\w*(?:[.,]\d\w*)*/g, (word) => (/^\d/.test(word) ? "#" : word));
 
 /**
+ * For an unnamed CHECK constraint SQLite gives the constraint's expression, unquoted, where it
+ * gives the name of a named one. A bare identifier stays; anything else becomes `…`.
+ */
+const withoutCheckExpression = (reason) => reason
+  .replace(/(\bCHECK constraint failed:\s*)(.*?)(:?\s*)$/i, (_, lead, what, tail) => `${lead}${/^[A-Za-z_]\w*$/.test(what) ? what : "…"}${tail}`);
+
+/**
  * The reason lines of a failed wrangler command that handled prod's rows, and nothing else it
  * printed: `[ERROR]`, what follows it on that line, up to a SQLite code (`SQLITE_…`) or a D1 one
  * (`[code: …]`). For a refused API call wrangler puts the reason under its `[ERROR]` line; it is
  * read from there. Everything from the first `VALUES (` to the end of the text is dropped before
  * the search, and what a reason has in quotes is replaced by `"…"`, since SQLite quotes the
- * statement there. Every number in a reason is replaced by `#` (`withoutFigures`): D1 may say
+ * statement there, and so is the expression of an unnamed CHECK constraint, by `…`
+ * (`withoutCheckExpression`). Every number in a reason is replaced by `#` (`withoutFigures`): D1 may say
  * which row, at what offset or of what size, and those are figures about the data. The code that
  * ends the reason stays as it is. The token and account id are masked. One more line is read: which
  * migration file failed, `[ERROR] Migration <file> failed`, the file's name being the repo's own.
@@ -136,7 +144,7 @@ const withoutFigures = (reason) => reason
 export function errorReason(ctx, text) {
   const words = masked(ctx, text).replace(/\bVALUES\s*\([^]*$/i, "").replace(/["'].*["']/g, '"…"');
   const reasons = words.matchAll(/\[ERROR\][^\S\n]*(?:Migration ([\w.-]+\.sql) failed\b|(?:A request to the Cloudflare API \([^)\n]*\) failed\.\s*)?([^\n]*?)(\bSQLITE_[A-Z_]+|\[code: \d+\]))/g);
-  return [...reasons].map(([, migration, said, code]) => `[ERROR] ${migration ? `Migration ${migration} failed` : `${withoutFigures(said)}${code}`}`).join("\n");
+  return [...reasons].map(([, migration, said, code]) => `[ERROR] ${migration ? `Migration ${migration} failed` : `${withoutFigures(withoutCheckExpression(said))}${code}`}`).join("\n");
 }
 
 /** A failed wrangler command as an Error: what failed, its exit code, and as `said` the reason, or that the output is withheld. */
@@ -265,21 +273,15 @@ function emptyDatabase(ctx, configPath, database) {
 /**
  * Compares the twin with what the dump said it would hold: as many tables as it creates, each
  * with as many rows as it inserts. Logs the one line a log gets about it, `counts match: yes` or
- * `counts match: no`, and throws on no. Neither the line nor the error holds a number: which
- * tables differ, and by how much, is logged only for `ctx.counts`.
+ * `counts match: no`, and throws on no. Neither the line nor the error holds a number or says
+ * which tables differ.
  */
 function checkCopy(ctx, configPath, database, expected) {
   const copied = tableCounts(ctx, configPath, PREPROD, database, { quiet: true });
-  const tables = Object.keys(copied).length;
-  const wrong = [...new Set([...Object.keys(expected.rows), ...Object.keys(copied)])].sort().filter((t) => copied[t] !== (expected.rows[t] ?? 0));
-  const match = tables === expected.tables && wrong.length === 0;
+  const tables = [...new Set([...Object.keys(expected.rows), ...Object.keys(copied)])];
+  const match = Object.keys(copied).length === expected.tables && tables.every((t) => copied[t] === (expected.rows[t] ?? 0));
   ctx.log(`  counts match: ${match ? "yes" : "no"}`);
-  if (match) return;
-  if (ctx.counts) {
-    if (tables !== expected.tables) ctx.log(`    tables: the copy has ${tables}, the export has ${expected.tables}`);
-    for (const t of wrong) ctx.log(`    ${t}: the copy has ${copied[t] ?? "no"} row(s), the export has ${expected.rows[t] ?? 0}`);
-  }
-  throw new Error(`the copy in "${database}" does not have the export's tables and rows`);
+  if (!match) throw new Error(`the copy in "${database}" does not have the export's tables and rows`);
 }
 
 /**
@@ -487,7 +489,6 @@ async function seedDatabase(ctx, configPath, { source, target }, cloneDir, { mig
   const dump = join(scratch, "dump.sql");
   const afterSeed = join(cloneDir, AFTER_SEED_FILE);
   const entries = entriesFor(ctx.contacts.listed, source.name);
-  let counts = null;
   let contact;
   let scan = null;
   ctx.log(`"${target.name}": copying prod into it`);
@@ -518,8 +519,6 @@ async function seedDatabase(ctx, configPath, { source, target }, cloneDir, { mig
       // On the copy as the seed leaves it: what after-seed.sql deleted is gone, what it added is looked at.
       if (contact.lagging.length === 0) scan = redactAndScan(ctx, configPath, target.name, source.name);
       if (existsSync(afterSeed) || freeTextFor(ctx.contacts.listed, source.name).length > 0) contact.lines = proveContacts(ctx, configPath, target.name, contact.present, proofSql);
-      // As the seed leaves it, after-seed.sql included. Asked for a person at their own machine only.
-      if (ctx.counts) counts = tableCounts(ctx, configPath, PREPROD, target.name, { quiet: true });
     });
   } finally {
     rmSync(scratch, { recursive: true, force: true });
@@ -529,10 +528,6 @@ async function seedDatabase(ctx, configPath, { source, target }, cloneDir, { mig
   for (const line of contact.lines) ctx.log(`  ${line}`);
   for (const entry of contact.lagging) ctx.log(`  contact columns: ${columnLabel(entry)}: prod does not have it yet; migrate replaces and proves it once the pending migration has added it`);
   for (const line of scan ?? ["contact columns: the other columns are scanned after the migration, once every declared column is there"]) ctx.log(`  ${line}`);
-  if (counts) {
-    ctx.log("  rows per table (--counts):");
-    for (const [table, n] of Object.entries(counts)) ctx.log(`    ${table}: ${n}`);
-  }
   return { lagging: contact.lagging };
 }
 
@@ -563,12 +558,12 @@ function checkForeignKeys(ctx, configPath, environment, database, state, opts) {
   const violations = query(ctx, configPath, environment, database, "PRAGMA foreign_key_check", opts);
   if (violations.length === 0) return;
   const tables = [...new Set(violations.map((v) => v.table))].join(", ");
-  throw new Error(`"${database}" fails the foreign-key check${ctx.counts ? `, for ${violations.length} row(s),` : ""} ${state(tables)}`);
+  throw new Error(`"${database}" fails the foreign-key check ${state(tables)}`);
 }
 
 /**
  * Replaces each pre-prod database of `loaded` with a copy of its live one.
- * `ctx = { run, env, log, cf, contacts, counts }` (`contacts` from `loadContacts`; `counts`, whether to log row counts, which only a person's own machine may); `cloneDir` is where `preprod/after-seed.sql` is looked for;
+ * `ctx = { run, env, log, cf, contacts }` (`contacts` from `loadContacts`); `cloneDir` is where `preprod/after-seed.sql` is looked for;
  * `done` collects the names seeded, across the configs of one run.
  */
 export async function seedConfig(ctx, loaded, { cloneDir, done }) {
@@ -582,14 +577,14 @@ export async function seedConfig(ctx, loaded, { cloneDir, done }) {
 
 /**
  * Applies the pending migrations of every database `loaded` binds in `environment`.
- * `ctx = { run, env, log, cf, contacts, counts }` (`contacts` from `loadContacts`, for pre-prod; `counts` as for `seedConfig`); `done` collects the names migrated, across the configs of one run.
- * Returns the number of migrations applied.
+ * `ctx = { run, env, log, cf, contacts }` (`contacts` from `loadContacts`, for pre-prod); `done` collects the names migrated, across the configs of one run.
+ * Returns whether any migration was applied.
  */
 export const migrateConfig = (ctx, loaded, opts) => saying(() => migrateDatabases(ctx, loaded, opts));
 
 async function migrateDatabases(ctx, loaded, { environment, cloneDir, done }) {
   const { log } = ctx;
-  let applied = 0;
+  let applied = false;
   const noneLeft = (tables) => `(in ${tables}) with no migration left to apply — restore to the bookmark an earlier run printed, or fix forward`;
   const seedAfresh = "fix the migration and run migrate again, which seeds afresh";
   // A config with a live database and no twin for it must not read as "nothing to migrate".
@@ -605,13 +600,13 @@ async function migrateDatabases(ctx, loaded, { environment, cloneDir, done }) {
     done.add(database.name);
     if (state.pending.length === 0) {
       checkForeignKeys(ctx, loaded.path, environment, database.name, noneLeft);
-      log(`"${database.name}": all ${state.files.length} migration(s) are applied, no foreign-key violation — nothing to do`);
+      log(`"${database.name}": every migration is applied, no foreign-key violation — nothing to do`);
       continue;
     }
     const pair = pairs.find((p) => p.target.name === database.name);
     let lagging = [];
     if (environment === PREPROD) {
-      log(`"${database.name}": ${state.pending.length} migration(s) pending — refreshing it from prod first, so they run on today's data`);
+      log(`"${database.name}": migrations pending — refreshing it from prod first, so they run on today's data`);
       ({ lagging } = await seedDatabase(ctx, loaded.path, pair, cloneDir, { migrationsFollow: true }));
     }
     const emptiedIf = (condition, work) => (condition ? orEmptied(ctx, loaded.path, database.name, work) : work());
@@ -658,13 +653,9 @@ async function migrateDatabases(ctx, loaded, { environment, cloneDir, done }) {
     // Which tables, never how many rows: the log may be public.
     const changed = [...new Set([...Object.keys(before), ...Object.keys(after)])].sort().filter((table) => before[table] !== after[table]);
     const named = changed.map((table) => (table in before ? (table in after ? table : `${table} (dropped)`) : `${table} (new)`));
-    log(`  applied ${state.pending.length} migration(s); no foreign-key violation`);
+    log(`  migrations applied; no foreign-key violation`);
     log(`  row counts changed in: ${named.length > 0 ? named.join(", ") : "no table"}`);
-    if (ctx.counts) {
-      log("  rows per table, before → after (--counts):");
-      for (const table of changed) log(`    ${table}: ${before[table] ?? "(new)"} → ${after[table] ?? "(dropped)"}`);
-    }
-    applied += state.pending.length;
+    applied = true;
   }
   return applied;
 }
