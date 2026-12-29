@@ -1681,8 +1681,10 @@ second rule reads the newest record only, so a deploy workflow's jobs must run o
 version the release is started with. The rule is the one `flags release --env production` and
 `release-tag` enforce after the deploy
 ([A release's version and its tag](#a-releases-version-and-its-tag)), asked by the gate before
-anything is deployed. The gate and `flags release` call the same function for it, so the gate
-passes no version that live's recording would then refuse:
+anything is deployed. The gate and `flags release` call the same function for the version rule,
+so on the same records it gives the same answer in both. The release order is another check,
+asked only when `flags release --env production` records the release: it refuses a commit that is
+an earlier release than the one recorded as live, which the gate does not look at. The version rule:
 
 | the release is started | live's record | the gate |
 |---|---|---|
@@ -2222,6 +2224,9 @@ version**, for the gate's part: a command refuses what it did not refuse before.
   answer, a Worker config binds `FLAGS` in live to a store that is not `<repo>-flags`, or the
   deploy token of an app whose Workers bind `FLAGS` may not read key-value stores.
 
+`flags report` asks the same rule, so its `release gate:` line refuses in these cases too, and
+names the version when the gate passes under one.
+
 No app has recorded a version in live when this is written, so no release that passed is known
 to be refused. The version's number is set when it is cut.
 
@@ -2652,8 +2657,8 @@ Honest limits:
   that override is not built ([below](#what-is-not-built-yet)), so a check of a combination
   happens only when pre-prod's own stored states are that combination.
 - A feature that goes on with a release without a flip (`WOULD GO ON`) is on as soon as the
-  release runs; no record holds the release itself. That is the release gate's fourth rule, which
-  is not built. What is held is recording it. When its switch was already stored as on in live,
+  release runs; no record holds the release itself. That is the release gate's rule about a
+  recorded check, which is not built. What is held is recording it. When its switch was already stored as on in live,
   `flags release` needs the switch named with `--flag` on the owner's words *and* its record for
   that commit. Without the record, leaving out `--flag` does not help, because the feature is on
   and not named: switch it off in live (`flags off --env production`), then record the release.
@@ -2668,8 +2673,8 @@ Honest limits:
 portfolio-app flags report [--repo <owner/name>] [--clone <dir>]
 ```
 
-It reads only: the commit each environment runs, the release gate for pre-prod's commit, the
-`flags.json` of each commit, both stores, live's log, and the checks recorded for pre-prod's
+It reads only: the commit each environment runs, the release gate for pre-prod's commit
+(all four rules, [the version rule](#the-gates-version-rule) included), the `flags.json` of each commit, both stores, live's log, and the checks recorded for pre-prod's
 commit. It prints plain text for the ready-for-release message:
 
 ```
@@ -2700,6 +2705,17 @@ Candidates for removal (the owner decides; the tool removes nothing): none
 Look here (pre-prod):
     mp-attendance: https://preprod.<domain>/elections/india/mp/
 ```
+
+**The `release gate:` line** is what `release-gate` answers for pre-prod's commit, started with
+the version pre-prod's release record holds that commit under, or with none when it holds none.
+Both commands ask the same function:
+
+| the app | the line |
+|---|---|
+| records no versions | `release gate: passes`, as above |
+| pre-prod's record holds the commit under a version live can take | `release gate: passes as v1.1.0`: start the release with that version |
+| live records versions, and pre-prod's record holds the commit under none | `release gate: REFUSES (…)`, with the reason and the command that records the version and its notes on pre-prod first |
+| any rule of the gate refuses, or a record cannot be read | `release gate: REFUSES (…)`, with each reason |
 
 "After this release" is live's own stored states read against the new commit's `flags.json`. A
 release flips no switch, but it can still change what is on, and the view says so with a warning:

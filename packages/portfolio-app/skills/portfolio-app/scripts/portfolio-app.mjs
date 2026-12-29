@@ -178,8 +178,10 @@ pre-prod (preprod.<domain>, every app behind one sign-in app; the README has the
       Worker is running it now, and the version the release is started with is one live's
       record of the release could take: pre-prod's release record holds the commit under
       exactly that version, and live's holds it so or can take it. Without --version it
-      passes only while live's record holds no version. It is the check flags release and
-      release-tag make after the deploy, made before it. Reads only.
+      passes only while live's record holds no version. The version rule is the one flags
+      release and release-tag ask after the deploy, asked before it. Whether the commit is an
+      earlier release than the one recorded as live is asked only when flags release records
+      it. Reads only.
   portfolio-app release-tag --sha <commit> --version vX.Y.Z [--repo <owner/name>] [--clone <dir>]
                           [--wrangler <path>…] [--apply]
       For the last step of an app's release job. Plans (default) or creates (--apply) the tag
@@ -237,8 +239,9 @@ feature switches (one key-value store for each app and environment; the README h
       that commit; with --flag, unless each named switch is on there. That the checks passed
       is the caller's statement: the tool does not run them. It turns nothing.
   portfolio-app flags report [--repo <owner/name>] [--clone <dir>] [--wrangler <path>…]
-      What a release of pre-prod's commit would do to live, as text for a message: the merged
-      changes split into "not behind a switch" and "behind a switch" (by a line "Flag: <name>"
+      What a release of pre-prod's commit would do to live, as text for a message: whether
+      release-gate passes for it, under the version pre-prod's release record holds it as; the
+      merged changes split into "not behind a switch" and "behind a switch" (by a line "Flag: <name>"
       or "Flag: none (<why>)" in each commit message; no such line counts as not behind one),
       each feature, its state in both places, what stays off, which features have no recorded
       check, the candidates for removal. Reads only.
@@ -571,20 +574,29 @@ async function releaseGateCommand(values, deps) {
   const version = values.version === undefined ? undefined : versionArg(values.version);
   const { configs } = workerConfigs(values, deps.run);
   const cf = deployCf(values, deps);
-  const { checks } = await releaseGate({ cf, run: deps.run }, { repo, sha, workers: workersOf(configs, PREPROD).map((w) => w.worker) });
-  const versioned = await versionGate({ cf, repo, configs }, { sha, version });
-  checks.push(...versioned.checks);
-  const ok = checks.every((c) => c.ok);
+  const { ok, as, checks } = await askReleaseGate({ cf, run: deps.run, repo, configs }, { sha, version });
   for (const c of checks) deps.log(`${c.ok ? "✓" : "✗"} ${c.reason}`);
-  deps.log(ok ? `${sha} may be released to ${PRODUCTION}${versioned.as ? ` as ${versioned.as}` : ", without a version"}` : `${sha} may NOT be released — refusing`);
+  deps.log(ok ? `${sha} may be released to ${PRODUCTION}${as ? ` as ${as}` : ", without a version"}` : `${sha} may NOT be released — refusing`);
   return ok ? 0 : 1;
+}
+
+/**
+ * Every rule of the release gate, for a release of `sha` started with `version` or with none:
+ * `{ ok, as, checks: [{ ok, reason }] }`. `release-gate` and `flags report` both ask it here.
+ */
+async function askReleaseGate({ cf, run, repo, configs }, { sha, version }) {
+  const { checks } = await releaseGate({ cf, run }, { repo, sha, workers: workersOf(configs, PREPROD).map((w) => w.worker) });
+  const versioned = await versionGate({ cf, repo, configs }, { sha, version });
+  const all = [...checks, ...versioned.checks];
+  return { ok: all.every((c) => c.ok), as: versioned.as, checks: all };
 }
 
 /**
  * The release gate's rule about the version: `{ as, checks: [{ ok, reason }] }`, `as` being the
  * version the release would be recorded under, or null. It asks releaseVersionRule about live,
- * as `flags release --env production` does after the deploy, so what passes here is what can be
- * recorded there. It reads live's release record and, for a version, pre-prod's.
+ * as `flags release --env production` does after the deploy, so the version rule gives one answer
+ * in both places. The release order (recordProblem) is asked only at the recording. It reads
+ * live's release record and, for a version, pre-prod's.
  *
  * One case is decided without the record: no version is given, no Worker config binds the
  * switch store in live, and the token is refused the list of stores. That is an app with no
@@ -604,7 +616,7 @@ async function versionGate(ctx, { sha, version }) {
   }
   const { recordedAs, problems } = await releaseVersionRule(ctx, { environment: PRODUCTION, record: live, sha, version });
   if (problems.length > 0) {
-    const start = version === undefined ? `. Start the release with the version pre-prod's record holds ${sha} under (flags notes --env ${PREPROD} shows it)` : "";
+    const start = recordedAs ? "" : `. Start the release with the version pre-prod's record holds ${sha} under (flags notes --env ${PREPROD} shows it). If it holds none, record the version and its notes on pre-prod first: portfolio-app flags release --env ${PREPROD} --sha ${sha} --version vX.Y.Z --by <name> --note "<one line>"`;
     return { as: null, checks: problems.map((problem) => ({ ok: false, reason: `${problem}${start}` })) };
   }
   return { as: recordedAs, checks: [{ ok: true, reason: recordedAs
@@ -1297,10 +1309,12 @@ async function flagsReportCommand(values, deps) {
     const listed = deps.run("git", ["-C", cloneDir, "log", "--first-parent", `--format=${MERGED_FORMAT}`, `${live.commit.sha}..${preprod.commit.sha}`]);
     if (listed.code === 0) merged = parseMerged(listed.stdout);
     try {
-      const { ok, checks } = await releaseGate({ cf, run: deps.run }, { repo, sha: preprod.commit.sha, workers: workersOf(configs, PREPROD).map((w) => w.worker) });
-      gate = { ok, reasons: checks.filter((c) => !c.ok).map((c) => c.reason) };
+      const sha = preprod.commit.sha;
+      const version = versionOf(await readRecord(cf, preprod.store.id), sha) ?? undefined;
+      const { ok, as, checks } = await askReleaseGate({ cf, run: deps.run, repo, configs }, { sha, version });
+      gate = { ok, as, reasons: checks.filter((c) => !c.ok).map((c) => c.reason) };
     } catch (err) {
-      gate = { ok: false, reasons: [`it could not be read: ${err.message}`] };
+      gate = { ok: false, as: null, reasons: [`it could not be read: ${withoutAccount(err.message)}`] };
     }
   }
   let sinceRelease = null;

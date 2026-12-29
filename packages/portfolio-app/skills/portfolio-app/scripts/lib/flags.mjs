@@ -625,14 +625,14 @@ export function splitMerged(merged, { declared, onAfter }) {
  * `flags report`: what a release of pre-prod's commit would do to live, as plain text for a
  * message. `preprod` and `live` are `{ commit: { sha, problem, deployedAt }, declaration, state }`;
  * `merged` the commits between them as `[{ subject, body }]` (null when git could not say);
- * `gate` is `{ ok, reasons }` or null; `sinceRelease` counts live's log since its last release;
+ * `gate` is `{ ok, as, reasons }`, `as` the version it passes under or null, or it is null; `sinceRelease` counts live's log since its last release;
  * `checks` the checks recorded for pre-prod's commit (null when they could not be read).
  */
 export function formatReport({ repo, preprod, live, merged, gate, sinceRelease, host, now, checks = null }) {
   const lines = [`${repo}: what a release would do. Read ${utc(new Date(now).toISOString())}.`, ""];
   const running = (side) => (side.commit.sha ? `${side.commit.sha.slice(0, 7)}${side.commit.deployedAt ? `   deployed ${utc(side.commit.deployedAt)}` : ""}` : `unknown: ${side.commit.problem}`);
   lines.push(`Pre-prod is running   ${running(preprod)}`);
-  if (gate) lines.push(`                      release gate: ${gate.ok ? "passes" : `REFUSES (${gate.reasons.join("; ")}). This commit cannot be released yet.`}`);
+  if (gate) lines.push(`                      release gate: ${gate.ok ? `passes${gate.as ? ` as ${gate.as}` : ""}` : `REFUSES (${gate.reasons.join("; ")}). This commit cannot be released yet.`}`);
   lines.push(`Live is running       ${running(live)}`, "");
   if (!preprod.commit.sha || !live.commit.sha) {
     lines.push(`A release cannot be described until both commits can be read, each with a sound ${FLAGS_FILE}.`);

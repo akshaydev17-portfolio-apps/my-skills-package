@@ -17,9 +17,9 @@
 //   3. every pre-prod Worker of the app is running that commit right now
 // Rule 2 reads the newest record only, so it expects a deploy's jobs to run one after
 // another (`needs:`): then a failed job is the newest record, or stops the later ones.
-// The `release-gate` command adds a fourth, about the version the release is started with; it
-// reads the release records and is written beside the rule it shares with `flags release`
-// (portfolio-app.mjs, versionGate).
+// `release-gate` and `flags report` add a fourth, about the version of the release; it reads the
+// release records and is written beside the rule it shares with `flags release`
+// (portfolio-app.mjs, askReleaseGate and versionGate).
 
 import { activeDeployment, deployWorkerVersion, getWorkerVersion, listWorkerVersions } from "./cloudflare.mjs";
 import { PREPROD } from "./env.mjs";

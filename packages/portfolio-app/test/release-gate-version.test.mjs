@@ -2,7 +2,8 @@
 // deployed. The gate is run through `main` against the fake account's two stores, whose release
 // records are written by the real `flags release` first. Each verdict is then compared with the
 // one `flags release --env production` gives for the same commit and version once live runs the
-// commit, which is the check a release met only after its deploy.
+// commit, which is the check a release met only after its deploy, and with the `release gate:` line
+// of `flags report`.
 //
 // Nothing here reaches Cloudflare or GitHub: the stores are the suite's in-memory ones, the
 // token is the suite's stand-in, and GitHub's answers are the stubbed `gh api` ones.
@@ -203,4 +204,56 @@ test("what release-gate passes is what flags release --env production then recor
     verdicts.push(asked.code);
   }
   assert.deepEqual(verdicts, [0, 0, 0, 1, 1, 1, 1, 0, 1, 1], "both verdicts occur, so the comparison is not of refusals alone");
+});
+
+// --- flags report asks the same gate ----------------------------------------------------------
+
+const reportGate = async (world, opts) => {
+  const r = await ok(run(world, ["flags", "report"], opts));
+  assert.deepEqual(r.http.calls.filter(isWrite), [], "the report reads only");
+  return r.out.split("\n").find((l) => l.includes("release gate:")).trim();
+};
+
+test("flags report: on a versioned app a commit pre-prod has not recorded under a version does not pass, and the line says what to record first", async () => {
+  const world = await versioned();
+  const line = await reportGate(world);
+  assert.match(line, /^release gate: REFUSES \(live records its releases by version, and b{40} has none/);
+  assert.match(line, /record the version and its notes on pre-prod first: portfolio-app flags release --env preprod --sha b{40} --version vX\.Y\.Z --by <name> --note "<one line>"\)\. This commit cannot be released yet\.$/);
+  assert.equal((await gate(world, SHA_B)).code, 1);
+
+  await ok(record(world, "preprod", SHA_B, "v1.1.0"));
+  assert.equal(await reportGate(world), "release gate: passes as v1.1.0");
+  await ok(gate(world, SHA_B, "v1.1.0"));
+});
+
+test("flags report: an app that records no versions reads as before, and its first version is named once pre-prod holds it", async () => {
+  const world = unversioned();
+  assert.equal(await reportGate(world), "release gate: passes");
+  await ok(record(world, "preprod", SHA_B));
+  assert.equal(await reportGate(world), "release gate: passes", "recorded on pre-prod without a version");
+  await ok(record(world, "preprod", SHA_B, "v1.0.0"));
+  assert.equal(await reportGate(world), "release gate: passes as v1.0.0");
+});
+
+test("flags report: a version live can no longer take refuses there as it does in release-gate", async () => {
+  const world = unversioned();
+  await ok(record(world, "preprod", SHA_B, "v1.0.0"));
+  // Live then records a higher version, for the commit it runs.
+  runs(world, "preprod", SHA_A);
+  await ok(record(world, "preprod", SHA_A, "v1.1.0"));
+  await ok(record(world, "production", SHA_A, "v1.1.0"));
+  runs(world, "preprod", SHA_B);
+  const asked = await gate(world, SHA_B, "v1.0.0");
+  assert.equal(asked.code, 1, asked.out);
+  const reason = asked.out.split("\n").find((l) => l.startsWith("✗ ")).slice(2);
+  assert.match(reason, /^v1\.0\.0 is not higher than v1\.1\.0/);
+  assert.equal(await reportGate(world), `release gate: REFUSES (${reason}). This commit cannot be released yet.`);
+});
+
+test("flags report: a release record that cannot be read is a refusal, not a pass", async () => {
+  for (const store of [PREPROD_STORE, LIVE_STORE]) {
+    const world = unversioned();
+    world.site.kv.values[store].releases = JSON.stringify({ releases: "changed by hand" });
+    assert.match(await reportGate(world), /^release gate: REFUSES \(.*could not be read.*is not a release record/);
+  }
 });
