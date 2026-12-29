@@ -35,9 +35,6 @@ inputs:
     description: "true to read the files of the checkout alone and no GitHub setting."
     required: false
     default: "false"
-  preprod-owner-email:
-    description: "In a job that declares environment preprod: the PREPROD_OWNER_EMAIL secret, so the check can say the owner's address is there before a seed needs it. Elsewhere leave it out."
-    required: false
 runs:
   using: composite
   steps:
@@ -53,5 +50,4 @@ runs:
         INPUT_REPO: ${{ inputs.repo }}
         INPUT_FILES_ONLY: ${{ inputs.files-only }}
         GH_TOKEN: ${{ inputs.github-token }}
-        PREPROD_OWNER_EMAIL: ${{ inputs.preprod-owner-email }}
       run: node "$GITHUB_ACTION_PATH/../../packages/portfolio-app/skills/portfolio-app/scripts/portfolio-app.mjs" action check-env

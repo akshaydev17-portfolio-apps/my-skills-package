@@ -47,11 +47,12 @@ function scene({ declared = declare(USERS, INVITES), dump = lab.dump, stub = {},
 }
 
 /** Runs a command the way a deploy job does: credentials and, unless `owner` is null, the owner's address in the environment. */
-async function cli(sc, argv, { owner = OWNER, configPath = NO_CONFIG } = {}) {
+async function cli(sc, argv, { owner = OWNER, configPath = NO_CONFIG, refuseRequest = () => false } = {}) {
   const out = [];
+  const http = preprodFetch(sc.world.site);
   const proc = preprodRun(sc.world.local);
   const code = await main([...argv, "--clone", sc.cloneDir, "--wrangler", "wrangler.jsonc", "--config", configPath], {
-    fetch: preprodFetch(sc.world.site).fetch, run: proc.run, log: (l) => out.push(l), error: (l) => out.push(l),
+    fetch: async (url, init) => (refuseRequest(String(url)) ? new Response("{}", { status: 503 }) : http.fetch(url, init)), run: proc.run, log: (l) => out.push(l), error: (l) => out.push(l),
     env: { CLOUDFLARE_API_TOKEN: DEPLOY_TOKEN, CLOUDFLARE_ACCOUNT_ID: ACCOUNT, ...(owner === null ? {} : { PREPROD_OWNER_EMAIL: owner }) },
   });
   return { code, out: out.join("\n"), proc };
@@ -252,6 +253,36 @@ test("on the owner's machine the address comes from the tool's config: the expli
   assert.equal(parseConfig(JSON.stringify({ ...config, ownerEmail: "Owner@Example.com" }), "c.json").ownerEmail, "Owner@Example.com");
 });
 
+/** `seed` alone on a copy that lacks the declared column `label` (a pattern): it fails, keeps nothing and names the way on. */
+async function refusedAlone(sc, label) {
+  const r = await seed(sc);
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, new RegExp(`names ${label}, which the copy in "demo-preprod" does not have, so it could not be replaced: if a pending migration brings it, run migrate --env preprod, .*; otherwise correct the declaration; "demo-preprod" was emptied again`));
+  assert.doesNotMatch(r.out, /seeded "demo-preprod"|placeholders verified: yes/);
+  assert.deepEqual(rows(sc.twin, APP_TABLES), [], "the copy is not kept");
+  assertSaysNoValue(r.out);
+}
+
+test("after-seed.sql cannot put an address into a declared column behind the proof: the seed fails and the twin is emptied", async () => {
+  const bad = {
+    "a user of its own": "INSERT INTO users (id, email, name, created_at) VALUES (9, 'tester@example.com', 'Tester', 'now');\n",
+    "a column refilled": "UPDATE invites SET sent_to = 'ada@example.com' WHERE code = 'a1';\n",
+  };
+  for (const [what, sql] of Object.entries(bad)) {
+    const sc = scene({ extraFiles: { "preprod/after-seed.sql": sql } });
+    const r = await seed(sc);
+    assert.equal(r.code, 1, what);
+    assert.match(r.out, /contact columns: (users\.email|invites\.sent_to): placeholders verified: no; "demo-preprod" was emptied again/, what);
+    assert.doesNotMatch(r.out, /placeholders verified: yes/, what);
+    assert.deepEqual(rows(sc.twin, APP_TABLES), [], what);
+    assertSaysNoValue(r.out);
+  }
+  const good = scene({ extraFiles: { "preprod/after-seed.sql": "INSERT INTO users (id, email, name, created_at) VALUES (9, 'user-9@preprod.invalid', 'Tester', 'now');\n" } });
+  const r = await seed(good);
+  assert.equal(r.code, 0, r.out);
+  assert.equal(r.out.match(/users\.email: placeholders verified: yes/g).length, 1, "one line per column, from the last proof");
+});
+
 test("a declared column that prod does not have yet waits for the migration that adds it, and is replaced and proved after it", async () => {
   const SHARED = { table: "trackers", column: "shared_with", id: "id" };
   // The new column is filled from users, whose addresses the seed has replaced by then: tracker 3 gets user 7's placeholder.
@@ -264,12 +295,9 @@ test("a declared column that prod does not have yet waits for the migration that
   assert.deepEqual(rows(sc.twin, "SELECT id, shared_with FROM trackers ORDER BY id"), [{ id: 1, shared_with: "owner@example.com" }, { id: 2, shared_with: "user-2@preprod.invalid" }, { id: 3, shared_with: "user-3@preprod.invalid" }]);
   assertSaysNoValue(r.out);
 
-  // seed alone, with that migration still pending: the copy has no such column, and nothing to replace in it.
+  // seed alone cannot tell this column from a renamed or a misspelt one, so it does not pass.
   const alone = scene({ declared: declare(USERS, INVITES, SHARED), extraFiles: adds });
-  const seeded = await seed(alone);
-  assert.equal(seeded.code, 0, seeded.out);
-  assert.match(seeded.out, /trackers\.shared_with: prod does not have it yet/);
-  assert.equal(emails(alone.twin)[2], "user-2@preprod.invalid", "the columns the copy does have are replaced all the same");
+  await refusedAlone(alone, "trackers\\.shared_with");
 });
 
 test("a migration that renames a contact column: what it moved is replaced after it, under the new name", async () => {
@@ -282,6 +310,33 @@ test("a migration that renames a contact column: what it moved is replaced after
     { id: 3, contact: "user-3@preprod.invalid", updated_at: null }, { id: 7, contact: "user-7@preprod.invalid", updated_at: null },
   ]);
   assert.deepEqual(rows(sc.twin, "SELECT name FROM d1_migrations ORDER BY id").map((x) => x.name), ["0001_init.sql", "0002_touch.sql", "0003_rename.sql"]);
+
+  await refusedAlone(scene({ declared: declare({ table: "users", column: "contact", id: "id" }, INVITES), extraFiles: { "migrations/0003_rename.sql": "ALTER TABLE users RENAME COLUMN email TO contact;\n" } }), "users\\.contact");
+});
+
+test("while a declared column is still to come, a failure of any step between the seed and the migration empties the twin", async () => {
+  const renamed = () => scene({ declared: declare({ table: "users", column: "contact", id: "id" }), extraFiles: { "migrations/0003_rename.sql": "ALTER TABLE users RENAME COLUMN email TO contact;\n" } });
+  /** Fails the `nth` query whose text matches, as a wrangler that could not reach D1 would. */
+  const failQuery = (sc, pattern, nth) => {
+    const real = sc.world.local.wrangler;
+    let seen = 0;
+    sc.world.local.wrangler = (args, opts) => (pattern.test(args.at(args.indexOf("--command") + 1)) && ++seen === nth ? { code: 1, stdout: "", stderr: "fetch failed" } : real(args, opts));
+  };
+  const steps = {
+    "which migrations are pending": (sc) => { failQuery(sc, /^SELECT name FROM "d1_migrations"$/, 1); return {}; },
+    "the restore point": () => ({ refuseRequest: (url) => url.includes("/time_travel/bookmark") }),
+    "the row counts before": (sc) => { failQuery(sc, /count\(\*\)/, 2); return {}; },
+  };
+  for (const [what, arrange] of Object.entries(steps)) {
+    const sc = renamed();
+    const r = await migrate(sc, arrange(sc));
+    assert.equal(r.code, 1, what);
+    assert.match(r.out, /seeded "demo-preprod"/, `${what}: it failed after the seed`);
+    assert.match(r.out, /"demo-preprod" was emptied again, so it holds no uncleared copy of prod/, what);
+    assert.ok(!sc.ran.some(({ args }) => args[1] === "migrations"), `${what}: and before the migration`);
+    assert.deepEqual(rows(sc.twin, APP_TABLES), [], what);
+    assertSaysNoValue(r.out.replaceAll("wrangler@", ""));
+  }
 });
 
 test("when a migration that was to bring a declared column fails, the copy it left unreplaced is not kept", async () => {
@@ -300,15 +355,19 @@ test("when a migration that was to bring a declared column fails, the copy it le
   assert.equal(emails(replaced.twin)[2], "user-2@preprod.invalid");
 });
 
-test("a declared name the database does not have is refused and the twin emptied: at the seed when nothing is pending, after the migrations when something is", async () => {
+test("a declared name the database does not have is refused and the twin emptied, by seed whatever is pending and by migrate once no migration is left", async () => {
   const typo = declare({ table: "users", column: "emial", id: "id" });
-  const nothingPending = scene({ declared: typo });
-  const r = await seed(nothingPending);
-  assert.equal(r.code, 1);
-  assert.match(r.out, /preprod\/contact-columns\.json names users\.emial, which "demo-preprod" does not have, and no migration is pending that could add it: correct the declaration; "demo-preprod" was emptied again/);
-  assert.deepEqual(rows(nothingPending.twin, APP_TABLES), [], "a copy whose real address column was not replaced is not kept");
+  const more = { "migrations/0003_more.sql": "CREATE TABLE more (id INTEGER PRIMARY KEY);\n" };
+  await refusedAlone(scene({ declared: typo }), "users\\.emial");
+  await refusedAlone(scene({ declared: typo, extraFiles: more }), "users\\.emial");
 
-  const pending = scene({ declared: typo, extraFiles: { "migrations/0003_more.sql": "CREATE TABLE more (id INTEGER PRIMARY KEY);\n" } });
+  const prodHasAll = scene({ declared: typo });
+  const r = await migrate(prodHasAll);
+  assert.equal(r.code, 1);
+  assert.match(r.out, /names users\.emial, which "demo-preprod" does not have, and no migration is pending that could add it: correct the declaration; "demo-preprod" was emptied again/);
+  assert.deepEqual(rows(prodHasAll.twin, APP_TABLES), []);
+
+  const pending = scene({ declared: typo, extraFiles: more });
   const later = await migrate(pending);
   assert.equal(later.code, 1);
   assert.match(later.out, /names users\.emial, which "demo-preprod" does not have with every migration applied: correct the declaration; "demo-preprod" was emptied again/);
@@ -363,20 +422,11 @@ test("wrangler's words are shown with the owner's address masked, in any case", 
 
 // --- check-env -------------------------------------------------------------------------
 
-/** Both GitHub environments restricted to main, as check-env --repo requires; `secrets` are the preprod environment's. */
-function restricted(secrets = []) {
-  const environment = () => ({ secrets: [], variables: {}, values: {}, branchPolicy: { protected_branches: false, custom_branch_policies: true }, branches: [{ id: 1, name: "main", type: "branch" }] });
-  return { environments: { preprod: { ...environment(), secrets }, production: environment() }, defaultBranch: "main", onBranch: [], deployments: [] };
-}
-
-async function checkEnv(files, { argv = [], env = {}, github = restricted(), listRefused = false } = {}) {
-  const world = preprodWorld();
-  world.local.github = github;
-  const proc = preprodRun(world.local);
-  const run = (cmd, args, opts) => (listRefused && cmd === "gh" && args[0] === "secret" ? { code: 1, stdout: "", stderr: "gh: Resource not accessible by integration (HTTP 403)" } : proc.run(cmd, args, opts));
+async function checkEnv(files, { argv = [] } = {}) {
+  const proc = preprodRun(preprodWorld().local);
   const out = [];
   const code = await main(["check-env", "--domain", "example.com", "--clone", cloneWith({ "wrangler.jsonc": T2, ...files }), "--wrangler", "wrangler.jsonc", ...argv], {
-    fetch: async () => { throw new Error("check-env makes no request"); }, run, log: (l) => out.push(l), error: (l) => out.push(l), env });
+    fetch: async () => { throw new Error("check-env makes no request"); }, run: proc.run, log: (l) => out.push(l), error: (l) => out.push(l), env: {} });
   return { code, out: out.join("\n"), proc };
 }
 
@@ -406,40 +456,6 @@ test("check-env refuses a repo with a database and no declaration for it, from t
   const noDatabase = await checkEnv({ "wrangler.jsonc": JSON.stringify(bare) });
   assert.equal(noDatabase.code, 0, noDatabase.out);
   assert.doesNotMatch(noDatabase.out, /contact-columns/);
-});
-
-test("check-env --repo refuses a declared column whose secret is known to be missing, and says so when it cannot tell", async () => {
-  const argv = ["--repo", "owner/demo"];
-  const given = await checkEnv(declare(USERS), { argv, env: { PREPROD_OWNER_EMAIL: "Owner@Example.com" } });
-  assert.equal(given.code, 0, given.out);
-  assert.match(given.out, /✓ the owner's address reached this run \(PREPROD_OWNER_EMAIL\); its value is not shown/);
-  assert.doesNotMatch(given.out, /@example|Owner@/);
-  assert.ok(!given.proc.calls.some((c) => c.cmd === "gh" && c.args[0] === "secret"), "the value itself is the evidence; GitHub is not asked");
-
-  const wrong = await checkEnv(declare(USERS), { argv, env: { PREPROD_OWNER_EMAIL: "two@example.com words" } });
-  assert.equal(wrong.code, 1);
-  assert.match(wrong.out, /✗ PREPROD_OWNER_EMAIL does not hold one email address/);
-  assert.doesNotMatch(wrong.out, /two@/);
-
-  const listed = await checkEnv(declare(USERS), { argv, github: restricted(["CLOUDFLARE_API_TOKEN", "PREPROD_OWNER_EMAIL"]) });
-  assert.equal(listed.code, 0, listed.out);
-  assert.match(listed.out, /✓ secret PREPROD_OWNER_EMAIL is set in the GitHub environment "preprod"/);
-
-  const missing = await checkEnv(declare(USERS), { argv, github: restricted(["CLOUDFLARE_API_TOKEN"]) });
-  assert.equal(missing.code, 1);
-  assert.match(missing.out, /✗ secret PREPROD_OWNER_EMAIL is not set in the GitHub environment "preprod", and the app declares contact columns: a seed would refuse\. portfolio-app bootstrap --env preprod --repo owner\/demo --apply sets it/);
-
-  // A pull request's job: no environment secret reaches it, and its token may not list them.
-  const unknown = await checkEnv(declare(USERS), { argv, listRefused: true });
-  assert.equal(unknown.code, 0, unknown.out);
-  assert.match(unknown.out, /^· whether the secret PREPROD_OWNER_EMAIL is set in the GitHub environment "preprod" was not read: .* seed and migrate refuse without it/m);
-
-  const noColumn = await checkEnv(noContactColumns("demo"), { argv, github: restricted([]) });
-  assert.equal(noColumn.code, 0, noColumn.out);
-  assert.doesNotMatch(noColumn.out, /PREPROD_OWNER_EMAIL/, "an app that declares no column needs no address");
-  const filesOnly = await checkEnv(declare(USERS), { argv: [...argv, "--files-only"], github: restricted([]) });
-  assert.equal(filesOnly.code, 0, filesOnly.out);
-  assert.doesNotMatch(filesOnly.out, /PREPROD_OWNER_EMAIL/);
 });
 
 // --- bootstrap --env preprod -----------------------------------------------------------

@@ -29,14 +29,14 @@ import { verifyHost, verifyPath } from "./lib/verify.mjs";
 import { resolveWranglerPath } from "./lib/wrangler-config.mjs";
 import { applyBootstrap, formatPlan, planBootstrap } from "./lib/bootstrap.mjs";
 import {
-  POLICY_NAME, SETUP_TOKEN_ACCOUNT, defaultConfigPath, deployCredentials, ghSecretNames, isInsideGitWorkTree, keychainRead, parseConfig,
+  POLICY_NAME, SETUP_TOKEN_ACCOUNT, defaultConfigPath, deployCredentials, isInsideGitWorkTree, keychainRead, parseConfig,
 } from "./lib/local.mjs";
 import { argvFromInputs } from "./lib/action-inputs.mjs";
 import { checkProductionAccess, inspectHostAccess, tokenExpiry } from "./lib/check-access.mjs";
 import { checkEnv, formatCheckEnv } from "./lib/check-env.mjs";
 import { listAccessApps, listAccessPolicies, listServiceTokens } from "./lib/cloudflare.mjs";
 import { configProblem, loadWorkerConfigs, workersOf } from "./lib/configs.mjs";
-import { OWNER_EMAIL_HOW, OWNER_EMAIL_SECRET, checkContactColumns, isAddress, loadContacts, ownerAddress } from "./lib/contacts.mjs";
+import { OWNER_EMAIL_SECRET, checkContactColumns, loadContacts, ownerAddress } from "./lib/contacts.mjs";
 import { migrateConfig, seedConfig } from "./lib/data.mjs";
 import { applyRollback, formatStatus, fullSha, planRollback, releaseGate, runningVersion, verifyDeploy } from "./lib/deploys.mjs";
 import { PREPROD, PRODUCTION, SERVICE_TOKEN_NAME, parseEnvironment, preprodHost } from "./lib/env.mjs";
@@ -115,10 +115,8 @@ pre-prod (preprod.<domain>, every app behind one sign-in app; the README has the
       It also refuses a repo with a database and no preprod/contact-columns.json entry for
       it: the columns that store a person's email address, or an empty list.
       With --repo it also asks GitHub (through gh) whether the environments "preprod" and
-      "production" take jobs from the main branch only, and refuses when either does not,
-      and, for an app that declares contact columns, refuses when the owner's address
-      (PREPROD_OWNER_EMAIL) is known to be missing; --files-only skips both. The check-env
-      action names the job's own repo by default.
+      "production" take jobs from the main branch only, and refuses when either does not;
+      --files-only skips that. The check-env action names the job's own repo by default.
   portfolio-app check-access --env preprod [--domain <host>]
   portfolio-app check-access --env production --path /<path> [--protected-path <path>…]
                           [--public-path <destination>…] [--public] [--domain <host>]
@@ -128,11 +126,14 @@ pre-prod (preprod.<domain>, every app behind one sign-in app; the README has the
       holds nothing under --path but the --public-path destinations.
   portfolio-app migrate --env <preprod|production> [--clone <dir>] [--wrangler <path>…]
       Applies pending D1 migrations: bookmark, apply, foreign-key check, row counts. In
-      preprod a pending migration first refreshes the database from prod, as seed does.
+      preprod a pending migration first refreshes the database from prod, as seed does, and
+      every column of preprod/contact-columns.json is replaced and proved after it.
   portfolio-app seed --env preprod [--clone <dir>] [--wrangler <path>…]
       Replaces each pre-prod database with a copy of prod, replaces other people's email
       addresses in the columns of preprod/contact-columns.json with user-<id>@preprod.invalid
-      (the owner's stays: PREPROD_OWNER_EMAIL), proves it, then runs preprod/after-seed.sql.
+      (the owner's stays: PREPROD_OWNER_EMAIL), runs preprod/after-seed.sql and proves it. A
+      declared column prod does not have fails it: migrate is the command for a column a
+      pending migration brings.
   portfolio-app verify-deploy --env <env> --sha <commit> [--clone <dir>] [--wrangler <path>…]
       Exits 0 only when Cloudflare says every Worker of the app is running that commit.
   portfolio-app status --env <env> [--clone <dir>] [--wrangler <path>…]
@@ -317,7 +318,7 @@ async function verifyHostCommand(values, { fetch, run, log }) {
   return ok ? 0 : 1;
 }
 
-async function checkEnvCommand(values, { run, log, env }) {
+async function checkEnvCommand(values, { run, log }) {
   const settings = siteSettings(values, run);
   const cloneDir = resolve(values.clone ?? ".");
   let configs;
@@ -348,33 +349,7 @@ async function checkEnvCommand(values, { run, log, env }) {
   const branches = checkBranchRestriction(run, repo);
   for (const line of branches.lines) log(`${line.ok ? "✓" : "✗"} ${line.reason}`);
   if (filesOk && !branches.ok) log("the configs pass, but the GitHub environments are NOT restricted — refusing");
-  // An app that declares contact columns cannot be seeded without the owner's address.
-  const owner = contacts.declares ? ownerSecretLine({ run, env }, repo) : null;
-  if (owner) log(`${{ true: "✓", false: "✗", null: "·" }[owner.ok]} ${owner.reason}`);
-  return filesOk && branches.ok && owner?.ok !== false ? 0 : 1;
-}
-
-/**
- * Whether the owner's address will reach a pre-prod seed of `repo`: `{ ok, reason }`, with
- * `ok` null when this run cannot tell. The value itself, when the run was given it, is the
- * best evidence; otherwise GitHub is asked for the names of the environment's secrets, which a
- * job's own token may not be allowed to list. Not knowing is said and is not a refusal:
- * `seed` and `migrate` refuse when the address does not reach them.
- */
-function ownerSecretLine({ run, env = {} }, repo) {
-  const given = env[OWNER_EMAIL_SECRET];
-  if (typeof given === "string" && given.trim() !== "") {
-    return isAddress(given) ? { ok: true, reason: `the owner's address reached this run (${OWNER_EMAIL_SECRET}); its value is not shown` }
-      : { ok: false, reason: `${OWNER_EMAIL_SECRET} does not hold one email address (something@something, with no space); its value is not shown` };
-  }
-  let names;
-  try {
-    names = ghSecretNames(run, repo, PREPROD);
-  } catch {
-    return { ok: null, reason: `whether the secret ${OWNER_EMAIL_SECRET} is set in the GitHub environment "${PREPROD}" was not read: this run was not given it, and its token may not list that environment's secrets. seed and migrate refuse without it: ${OWNER_EMAIL_HOW}` };
-  }
-  return names.includes(OWNER_EMAIL_SECRET) ? { ok: true, reason: `secret ${OWNER_EMAIL_SECRET} is set in the GitHub environment "${PREPROD}"` }
-    : { ok: false, reason: `secret ${OWNER_EMAIL_SECRET} is not set in the GitHub environment "${PREPROD}", and the app declares contact columns: a seed would refuse. portfolio-app bootstrap --env ${PREPROD} --repo ${repo} --apply sets it` };
+  return filesOk && branches.ok ? 0 : 1;
 }
 
 async function checkAccessCommand(values, deps) {

@@ -114,10 +114,10 @@ test("actions/flags-record-check is pre-prod only without being told, and says w
   assert.equal(run("rollback", { env: "preprod", to: SHA_A, ...CREDENTIALS }).inputs.broken, "");
 });
 
-test("the owner's address is an input of the three actions that need it, and reaches the tool as PREPROD_OWNER_EMAIL", () => {
+test("the owner's address is an input of the two actions that need it, and reaches the tool as PREPROD_OWNER_EMAIL", () => {
   for (const name of ACTION_COMMANDS) {
     const loaded = action(name);
-    const takes = ["seed", "migrate", "check-env"].includes(name);
+    const takes = ["seed", "migrate"].includes(name);
     assert.equal("preprod-owner-email" in loaded.inputs, takes, name);
     assert.equal(loaded.runs.steps[0].env.PREPROD_OWNER_EMAIL, takes ? "${{ inputs.preprod-owner-email }}" : undefined, name);
     if (takes) assert.equal(loaded.inputs["preprod-owner-email"].required, false, `${name}: an app that declares no column gives none`);

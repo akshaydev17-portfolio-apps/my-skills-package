@@ -56,7 +56,7 @@ export const columnLabel = ({ table, column }) => `${table}.${column}`;
 export const normalizeAddress = (text) => String(text).trim().toLowerCase();
 
 /** Whether `text`, once trimmed, is one address: something@something, no space, no control character. */
-export const isAddress = (text) => typeof text === "string" && /^[^@\s\p{Cc}]+@[^@\s\p{Cc}]+$/u.test(text.trim());
+const isAddress = (text) => typeof text === "string" && /^[^@\s\p{Cc}]+@[^@\s\p{Cc}]+$/u.test(text.trim());
 
 /**
  * `preprod/contact-columns.json` parsed and checked: `{ value }` (null when the file is
@@ -163,25 +163,24 @@ export const liveDatabases = (configs) => [...new Set(configs.flatMap(({ config 
 
 /**
  * check-env's reading of the declaration, which needs the files alone:
- * `{ ok, declares, lines: [{ ok, reason }] }`. `declares` says whether any column is to be
- * rewritten, which is when a seed needs the owner's address.
+ * `{ ok, lines: [{ ok, reason }] }`.
  */
 export function checkContactColumns(cloneDir, configs) {
   const listed = readContactColumns(cloneDir);
   const databases = liveDatabases(configs);
   const problems = coverageProblems(listed, databases);
-  if (problems.length > 0) return { ok: false, declares: false, lines: problems.map((reason) => ({ ok: false, reason })) };
+  if (problems.length > 0) return { ok: false, lines: problems.map((reason) => ({ ok: false, reason })) };
   const lines = databases.map((name) => {
     const entries = entriesFor(listed, name);
     return { ok: true, reason: entries.length === 0
       ? `${CONTACTS_FILE}: "${name}" declares no contact column, so its copy in pre-prod stays as copied`
       : `${CONTACTS_FILE}: in the pre-prod copy of "${name}", other people's addresses in ${entries.map(columnLabel).join(", ")} are replaced by placeholders` };
   });
-  return { ok: true, declares: declaresColumns(listed), lines };
+  return { ok: true, lines };
 }
 
 /** Where a run that lacks the owner's address can get it. No value is ever part of this. */
-export const OWNER_EMAIL_HOW = `in a job that declares "environment: ${PREPROD}", give the action the input "preprod-owner-email: \${{ secrets.${OWNER_EMAIL_SECRET} }}" (bootstrap --env ${PREPROD} --apply sets that secret); on the owner's machine it is read from the tool's config`;
+const OWNER_EMAIL_HOW = `in a job that declares "environment: ${PREPROD}", give the action the input "preprod-owner-email: \${{ secrets.${OWNER_EMAIL_SECRET} }}" (bootstrap --env ${PREPROD} --apply sets that secret); on the owner's machine it is read from the tool's config`;
 
 /** `raw` as the owner's address, trimmed and lower-cased; throws, without quoting it, when it is not one address. */
 export function ownerFromSecret(raw) {

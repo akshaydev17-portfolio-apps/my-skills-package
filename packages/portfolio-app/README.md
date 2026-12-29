@@ -680,17 +680,6 @@ know whether an app stores addresses, so a missing file or a missing entry is ne
 "none": only the explicit empty list passes. This reads files only and runs with `--files-only`
 too. A repo that binds no database needs no file.
 
-With `--repo`, for an app that declares a column, `check-env` also looks for the owner's
-address, which a seed needs. It passes when the run was given it (`PREPROD_OWNER_EMAIL` in the
-environment; the action's `preprod-owner-email` input) and it is one address, or when `gh` lists
-a secret of that name in the `preprod` environment. It refuses when the value is not one
-address, or when `gh` lists the environment's secrets and that name is not among them. When it
-was given no value and `gh` may not list the secrets, it prints a `·` line saying that it was
-not read, and does not refuse: that is the case of a pull request's job, which is given no
-environment secret, and whose own token has no permission that covers secrets (GitHub's
-workflow syntax page lists none, read 2026-12-29). `seed` and `migrate --env preprod` refuse
-without the address in every case, so nothing is copied on the strength of that line.
-
 For a Worker whose live routes are attached outside its config (a `--public` app), pass each
 live prefix as `--path`; the pre-prod routes are then checked against `<prefix>*`. A TOML config
 is refused: the tool reads JSON with comments only.
@@ -769,7 +758,8 @@ per-table counts are what a pre-prod run gives as a forecast of the same migrati
 every table and view of the twin, import the dump, replace other people's email addresses in the
 app's contact columns and prove it
 ([below](#contact-columns-no-address-but-the-owners-in-the-copy)), check the copy, run
-`preprod/after-seed.sql` from the app's repo if there is one, delete the dump. The dump carries
+`preprod/after-seed.sql` from the app's repo if there is one and prove the contact columns again,
+delete the dump. The dump carries
 prod's migrations table, so afterwards the twin is at exactly prod's schema level. If the
 import, the contact columns, the check or `after-seed.sql` fails, the twin is emptied again, so
 pre-prod never keeps a copy whose stored keys and addresses were not cleared; the next `migrate`
@@ -888,8 +878,12 @@ created again, word for word, by the same file.
 
 **The proof** follows at once. For each declared column the seed asks the twin for the values
 that are not their own row's placeholder and compares them with the owner's address: the count
-of values that are neither must be 0, or the seed fails and the twin is emptied. The log gets
-one line for each column and nothing else about it, no count, no value, no statement:
+of values that are neither must be 0, or the seed fails and the twin is emptied. When there is an
+`after-seed.sql`, the proof runs once more after it, so a statement there that stores another
+address in a declared column, a test user's for example, fails the seed too: such a row must use
+its own placeholder. The log gets
+one line for each column, from the last proof, and nothing else about it, no count, no value, no
+statement:
 
 ```
 seeded "demo-preprod" from a copy of prod: 5 table(s), 15 row(s); every table had the export's row count, 0 foreign-key violations
@@ -917,17 +911,22 @@ written where a later step could upload or cache it. The secret exists in `prepr
 `environment: production` is not given it and is refused.
 
 **A column prod does not have yet.** A seed copies prod's schema, and the declaration is the
-repo's. So a pull request that adds a column for an address declares it in the same change, and
-the first pre-prod deploy then finds the column missing from the copy with a migration pending:
-the seed prints `…: prod does not have it yet; migrate replaces and proves it once the pending
-migration has added it`, and after the migrations `migrate` replaces and proves **every**
-declared column again (`after the migration, contact columns: …: placeholders verified: yes`).
-It does all of them because a migration can move addresses: rename a column, or fill a declared
-column from one the declaration no longer names. If the migration fails while a declared
-column was still to come, the twin is emptied too: it may hold addresses under the old name.
-A declared name the database does not have is
-refused, and the twin emptied, at the seed when no migration is pending, and after the
-migrations when one was: a misspelt declaration does not pass as a column that is still to come.
+repo's, so a declared column can be missing from the copy: a pending migration adds it, a pending
+migration renames the old column to it, or the declaration is misspelt. In the last two the copy
+holds real addresses under another name, and the tool cannot tell the three apart. So:
+
+- **`seed` on its own fails**, whatever is pending, empties the twin and says to run
+  `migrate --env preprod`, or to correct the declaration.
+- **`migrate --env preprod` goes on**, because it applies the pending migrations and then replaces
+  and proves in the same run. A pull request that adds a column for an address declares it in the
+  same change; the first pre-prod deploy prints `…: prod does not have it yet; migrate replaces
+  and proves it once the pending migration has added it`, and after the migrations `migrate`
+  replaces and proves **every** declared column again (`after the migration, contact columns: …:
+  placeholders verified: yes`). It does all of them because a migration can move addresses:
+  rename a column, or fill a declared column from one the declaration no longer names. While a
+  declared column is still to come, anything that fails before that proof (a query, the restore
+  point, the migration, a check) empties the twin. So does a declared column that is still
+  missing when no migration is left to apply: a misspelt declaration never passes.
 
 **What this does not do.**
 
@@ -938,9 +937,9 @@ migrations when one was: a misspelt declaration does not pass as a column that i
   keeps its old copy until the next seed: run one after the upgrade (`seed` from the owner's
   machine, or the app's pre-prod deploy with its refresh input if its workflow has one).
 - Between the import and the rewrite, a few seconds, the twin holds the copied addresses, and a
-  deployed pre-prod Worker could read them, as during any seed. When a migration renames a
-  contact column, the old column holds them until that migration and the step after it have run,
-  in the same job.
+  deployed pre-prod Worker could read them, as during any seed. When `migrate` rehearses a
+  migration that renames a contact column, the old column holds them until that migration and the
+  step after it have run, in the same command.
 - A person who signs in on pre-prod, or types an address into it, stores a real address there.
   The proof runs only as part of a seed, so it does not fail for that.
 - With the owner's address wrong, the copy has no row of the owner's: every address is replaced,
@@ -1134,7 +1133,7 @@ deploy job runs, so an app's workflow needs no npm install:
 which reads its flags from `INPUT_*` environment variables: an input is never pasted into a
 shell line. An input is named after the flag it sets; a repeatable flag takes one value per
 line. The job needs Node 20 or newer; `migrate` and `seed` also download wrangler with `npx`.
-`migrate`, `seed` and `check-env` take one input that is not a flag, `preprod-owner-email`
+`migrate` and `seed` take one input that is not a flag, `preprod-owner-email`
 (`${{ secrets.PREPROD_OWNER_EMAIL }}`, in a job that declares `environment: preprod`): it
 reaches the tool as the environment variable `PREPROD_OWNER_EMAIL`, like the two credentials,
 and an app that declares no contact column leaves it out.
@@ -1221,9 +1220,8 @@ request that names `@v4.0.0`:
    `{ "time-track": [{ "table": "users", "column": "email", "id": "id" }] }`.
 2. **If it declares a column, passes the secret** to the `migrate` step of the pre-prod deploy
    job, and to a `seed` step if it has one:
-   `preprod-owner-email: ${{ secrets.PREPROD_OWNER_EMAIL }}`. The same input on the `check-env`
-   step of that job lets `check-env` confirm it before `migrate` needs it. The release job needs
-   nothing: `migrate --env production` does not read it.
+   `preprod-owner-email: ${{ secrets.PREPROD_OWNER_EMAIL }}`. No other step needs it, and the
+   release job needs nothing: `migrate --env production` does not read it.
 
 And once, from the owner's machine, for an app that declares a column: **re-run
 `bootstrap --env preprod --repo <owner/name> --clone <dir>`**, read the plan, and `--apply`. It
@@ -2292,10 +2290,6 @@ services accept them.
   - that GitHub gives the step the `preprod` environment's `PREPROD_OWNER_EMAIL` through the
     action's input, and that `bootstrap --env preprod --apply` sets it: `gh secret set` for this
     name was never run;
-  - whether a job's own token may list an environment's secret names. GitHub's page for those
-    endpoints names collaborator access and a classic token's `repo` scope and says nothing of a
-    job's token, and the workflow `permissions` it lists have none for secrets (both read
-    2026-12-29). `check-env` treats a refused list as "not read", not as "missing";
   - that an app's declaration names every column that holds an address. The tool was run on no
     app's database; time-track's `users.email` is from its builder's notes.
 - That a copied value equals the source's. The check counts tables and rows and runs the
