@@ -761,7 +761,7 @@ test("which columns are scanned follows what SQLite stores, not what a column de
 });
 
 test("a generated column that holds an address fails the seed, and nothing tells the app to declare it: the columns it is computed from are cleaned", async () => {
-  const CLEAN = 'a generated column cannot be changed: clean the columns it is computed from \\(declare them, or change them in preprod/after-seed\\.sql\\)';
+  const CLEAN = 'a generated column cannot be changed: change the columns it is computed from in preprod/after-seed\\.sql, which runs before the scan \\(declaring those columns helps only when one of them holds the whole address by itself, not half of it\\)';
   const values = { n: "41", b: "X'00FF'", a: "'plain'", who: "'nobody'", host: "'example.com'" };
   const refused = async (sc, command, message) => {
     const r = await command(sc);

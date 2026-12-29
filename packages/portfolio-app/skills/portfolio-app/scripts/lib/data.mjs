@@ -268,7 +268,7 @@ const tablesOf = (entries) => [...new Map(entries.map((e) => [foldName(e.table),
 const isGenerated = ({ hidden }) => hidden === 2 || hidden === 3;
 
 /** What to do about an address in a generated column, whether an entry names the column or not. */
-const CLEAN_SOURCES = `a generated column cannot be changed: clean the columns it is computed from (declare them, or change them in ${AFTER_SEED_FILE})`;
+const CLEAN_SOURCES = `a generated column cannot be changed: change the columns it is computed from in ${AFTER_SEED_FILE}, which runs before the scan (declaring those columns helps only when one of them holds the whole address by itself, not half of it)`;
 
 /**
  * Reads the tables of `entries` and returns `has(entry, column)`: whether the entry's table is
