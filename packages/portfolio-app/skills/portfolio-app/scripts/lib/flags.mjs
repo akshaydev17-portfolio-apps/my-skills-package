@@ -178,7 +178,7 @@ export function planFlip({ declaration, state, names, to, environment, emergency
     const after = shownBy(declaration, nextState(state, changes, {}));
     const unnamed = [...after].filter((name) => !before.has(name) && !wanted.includes(name));
     if (environment === PRODUCTION && unnamed.length > 0) {
-      problems.push(`${quote(unnamed)} ${unnamed.length > 1 ? "were" : "was"} off in ${where} and would be on after this: every switch that goes on in ${where} is named, on the owner's word for it. Add ${unnamed.map((n) => `--flag ${n}`).join(" ")}, or switch ${unnamed.length > 1 ? "them" : "it"} off first`);
+      problems.push(`${quote(unnamed)} ${unnamed.length > 1 ? "were" : "was"} off in ${where} and would be on after this: every switch that goes on in ${where} is named, on the owner's word for it. Add ${unnamed.map((n) => `--flag ${n}`).join(" ")}, or ${unnamed.every((n) => n in flags) ? `switch ${unnamed.length > 1 ? "them" : "it"} off first` : "roll back: a feature whose switch was removed cannot be switched off"}`);
     }
     for (const name of unnamed) {
       const because = dependenciesOf(flags, name).find((d) => changes.some((c) => c.name === d && c.to === "on"));
@@ -188,8 +188,12 @@ export function planFlip({ declaration, state, names, to, environment, emergency
     return { changes, already, problems };
   }
 
-  const from = (name) => (name in flags && before.has(name) ? "on" : "stored on");
+  const from = (name) => (before.has(name) ? "on" : "stored on");
   for (const name of wanted) {
+    if (!(name in flags) && before.has(name)) {
+      problems.push(`"${name}" was removed as a switch and its feature kept: it is always on in the commit ${where} is running, and no switch takes it away. Only a rollback or a new release does`);
+      continue;
+    }
     if (!(name in flags) && !(name in state.flags)) {
       problems.push(`"${name}" is not a switch of ${where}: neither its ${FLAGS_FILE} nor its store names it`);
       continue;

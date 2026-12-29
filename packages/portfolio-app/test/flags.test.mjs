@@ -541,6 +541,7 @@ test("flags release: a feature the release itself turns on must be named, with i
     const unnamed = await live.release(SHA_C);
     assert.equal(unnamed.code, 1);
     assert.match(unnamed.out, /"bill-search" was off in live and would be on after this/);
+    assert.match(unnamed.out, again.length > 1 ? /or roll back: a feature whose switch was removed cannot be switched off/ : /or switch it off first/);
     const named = await ok(live.release(SHA_C, ["--flag", "bill-search"]));
     assert.match(named.out, /\+ bill-search: off → on/);
     assert.deepEqual(await live.notes(), [ATTENDANCE, SEARCH].sort());
@@ -588,6 +589,28 @@ test("flags rolled-back to the release already recorded as live refuses a named 
   await ok(on(world, "production", ["bill-search"], ["--word", WORD]));
   assert.deepEqual(onNames(world, LIVE_STORE), ["bill-search"]);
   await assertServed(world, ["From A.", SEARCH]);
+});
+
+test("flags off refuses a switch that was removed with its feature kept: nothing is written and its line is still served", async () => {
+  // Stored on from before its removal, and never stored on at all: the feature is on either way.
+  for (const switchedOn of [true, false]) {
+    const world = flagsWorld();
+    const live = liveNotes(world);
+    await ok(live.release(SHA_A, switchedOn ? ["--flag", "bill-search"] : []));
+    live.runs(SHA_B, without("bill-search"), [REMOVED("bill-search")]);
+    await ok(live.release(SHA_B, switchedOn ? [] : ["--flag", "bill-search"]));
+    const before = JSON.stringify(world.site.kv.values[LIVE_STORE]);
+    const served = await live.notes();
+    assert.deepEqual(served, switchedOn ? [SEARCH] : []);
+    for (const why of [BROKEN, ["--word", "turn search off"]]) {
+      const refused = await off(world, "production", ["bill-search"], why);
+      assert.equal(refused.code, 1);
+      assert.match(refused.out, /✗ "bill-search" was removed as a switch and its feature kept: it is always on .* Only a rollback or a new release does/);
+      assert.doesNotMatch(refused.out, /AFTER-REPORT|already off/);
+    }
+    assert.equal(JSON.stringify(world.site.kv.values[LIVE_STORE]), before);
+    assert.deepEqual(await live.notes(), served);
+  }
 });
 
 test("flags report: a switch whose turn-on would bring another back is offered with that other one", async () => {

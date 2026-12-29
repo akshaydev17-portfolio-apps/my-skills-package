@@ -1164,6 +1164,9 @@ email address is refused.
 - A switch goes on only when the tool can read which commit the environment runs (every Worker
   on one tagged commit) and that commit's `flags.json` (from the clone: `git fetch` first)
   declares it. A switch-off is never held up by that: it uses the clone's `flags.json` if it must.
+- A switch that the running commit removed while keeping its feature (`"settled": "on"`) cannot be
+  switched off: the feature is always on in that code. `flags off` refuses and writes nothing. If
+  the feature is broken, roll the release back, or release a commit without it.
 - Whether something is broken is the owner's two questions: could someone do or see this
   correctly before and cannot now; or has something become visible or been sent that must not
   be. Yes to either: switch it off now and report after. Unfinished-looking, slow or disliked
@@ -1257,7 +1260,8 @@ the approved notes and the switches turned on with the release (each named, each
 rules of `flags on`), and updates the release notes. What was served under the release recorded
 before it is compared with what is served now, so a feature that the release itself turned on in
 live (`WOULD GO ON` in the view) must be named with `--flag` too, one whose switch was removed
-included; the command refuses until it is, or until it is switched off. `--env preprod` does the same for
+included; the command refuses until it is, or until it is switched off (or, when its switch was removed, until
+the release is rolled back). `--env preprod` does the same for
 pre-prod's store without a word, so the owner can read the notes on pre-prod before saying yes.
 
 **After a rollback**, once live runs the older commit:
