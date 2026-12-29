@@ -235,6 +235,21 @@ test("flags report: an app that records no versions reads as before, and its fir
   assert.equal(await reportGate(world), "release gate: passes as v1.0.0");
 });
 
+test("flags report: before live's first version, a new commit on pre-prod that is not recorded under one is never a bare pass", async () => {
+  const world = unversioned();
+  runs(world, "preprod", SHA_C);
+  await ok(record(world, "preprod", SHA_C, "v1.0.0"));
+  runs(world, "preprod", SHA_B);
+  const line = await reportGate(world);
+  assert.match(line, /^release gate: passes only without a version\. This commit is not recorded under a version on pre-prod yet, and a release under a version will be refused until it is recorded there: portfolio-app flags release --env preprod --sha b{40} --version vX\.Y\.Z --by <name> --note "<one line>"$/);
+  await ok(gate(world, SHA_B));
+  assert.equal((await gate(world, SHA_B, "v1.0.0")).code, 1, "as the line says");
+
+  await ok(record(world, "preprod", SHA_B, "v1.0.0"));
+  assert.equal(await reportGate(world), "release gate: passes as v1.0.0");
+  await ok(gate(world, SHA_B, "v1.0.0"));
+});
+
 test("flags report: a version live can no longer take refuses there as it does in release-gate", async () => {
   const world = unversioned();
   await ok(record(world, "preprod", SHA_B, "v1.0.0"));

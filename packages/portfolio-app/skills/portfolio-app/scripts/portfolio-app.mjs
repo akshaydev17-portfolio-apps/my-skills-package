@@ -1310,11 +1310,12 @@ async function flagsReportCommand(values, deps) {
     if (listed.code === 0) merged = parseMerged(listed.stdout);
     try {
       const sha = preprod.commit.sha;
-      const version = versionOf(await readRecord(cf, preprod.store.id), sha) ?? undefined;
+      const shown = await readRecord(cf, preprod.store.id);
+      const version = versionOf(shown, sha) ?? undefined;
       const { ok, as, checks } = await askReleaseGate({ cf, run: deps.run, repo, configs }, { sha, version });
-      gate = { ok, as, reasons: checks.filter((c) => !c.ok).map((c) => c.reason) };
+      gate = { ok, as, unrecorded: version === undefined && lastVersion(shown) !== null, reasons: checks.filter((c) => !c.ok).map((c) => c.reason) };
     } catch (err) {
-      gate = { ok: false, as: null, reasons: [`it could not be read: ${withoutAccount(err.message)}`] };
+      gate = { ok: false, as: null, unrecorded: false, reasons: [`it could not be read: ${withoutAccount(err.message)}`] };
     }
   }
   let sinceRelease = null;

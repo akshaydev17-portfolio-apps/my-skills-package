@@ -2712,7 +2712,8 @@ Both commands ask the same function:
 
 | the app | the line |
 |---|---|
-| records no versions | `release gate: passes`, as above |
+| records no versions, on pre-prod or in live | `release gate: passes`, as above |
+| pre-prod's record holds a version, but none for this commit, and live records none yet (an app's first version, when a fix put a new commit on pre-prod) | `release gate: passes only without a version.`, then that the commit is not recorded under a version on pre-prod yet, that a release under a version will be refused until it is, and the command that records it |
 | pre-prod's record holds the commit under a version live can take | `release gate: passes as v1.1.0`: start the release with that version |
 | live records versions, and pre-prod's record holds the commit under none | `release gate: REFUSES (…)`, with the reason and the command that records the version and its notes on pre-prod first |
 | any rule of the gate refuses, or a record cannot be read | `release gate: REFUSES (…)`, with each reason |
