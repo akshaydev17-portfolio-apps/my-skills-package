@@ -15,7 +15,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { CONTACTS_FILE, ownerAddress, proofSql, provesPlaceholders, readContactColumns, rewriteSql } from "../skills/portfolio-app/scripts/lib/contacts.mjs";
+import { CONTACTS_FILE, ownerAddress, placeholderFormSql, proofSql, provesPlaceholders, readContactColumns, rewriteSql } from "../skills/portfolio-app/scripts/lib/contacts.mjs";
 import { masked } from "../skills/portfolio-app/scripts/lib/data.mjs";
 import { parseConfig } from "../skills/portfolio-app/scripts/lib/local.mjs";
 import { parseJsonc } from "../skills/portfolio-app/scripts/lib/wrangler-config.mjs";
@@ -371,27 +371,29 @@ test("a copy whose addresses are not replaced yet is never offered as a restore 
   assert.equal(emails(replaced.twin)[2], "user-2@preprod.invalid", "a copy whose addresses were replaced is kept, and may be restored");
 });
 
-test("a migration that removes a contact column passes with its entry kept, and no real address was in the copy it ran on", async () => {
-  const drops = {
-    "the column": ["ALTER TABLE invites DROP COLUMN sent_to;\n", "invites\\.sent_to"],
-    "the table": ["DROP TABLE invites;\n", "invites\\.sent_to"],
+test("a migration may drop a contact column or its table, or rename its id column, with the entry kept, and no real address was in the copy it ran on", async () => {
+  const changes = {
+    "the column dropped": ["ALTER TABLE invites DROP COLUMN sent_to;\n", false],
+    "the table dropped": ["DROP TABLE invites;\n", false],
+    "the id column renamed": ["ALTER TABLE invites RENAME COLUMN code TO invite_code;\n", true],
   };
-  for (const [what, [sql, label]] of Object.entries(drops)) {
-    // The migration first records what it saw, so the twin shows what the dropped column held.
-    const sc = scene({ extraFiles: { "migrations/0003_drop.sql": `INSERT INTO audit (what) SELECT sent_to FROM invites WHERE sent_to <> '' ORDER BY code;\n${sql}` } });
+  for (const [what, [sql, stays]] of Object.entries(changes)) {
+    // The migration first records what it saw, so the twin shows what the column held.
+    const sc = scene({ extraFiles: { "migrations/0003_change.sql": `INSERT INTO audit (what) SELECT sent_to FROM invites WHERE sent_to <> '' ORDER BY code;\n${sql}` } });
     const r = await migrate(sc);
     assert.equal(r.code, 0, `${what}: ${r.out}`);
-    assert.match(r.out, new RegExp(`^  after the migration, contact columns: ${label}: removed by a migration, after the seed had replaced and proved it; keep its entry until the release has dropped it from live$`, "m"), what);
-    assert.match(r.out, /^  after the migration, contact columns: users\.email: placeholders verified: yes$/m, `${what}: the column that is left is proved`);
-    assert.deepEqual(rows(sc.twin, "SELECT what FROM audit ORDER BY id").map((x) => x.what), ["user-a1@preprod.invalid", "user-b2@preprod.invalid", "Owner@Example.com", "user-f6@preprod.invalid"], what);
-    assert.deepEqual(rows(sc.twin, "SELECT name FROM pragma_table_info('invites') WHERE name = 'sent_to'"), [], what);
+    const seen = ["user-a1@preprod.invalid", "user-b2@preprod.invalid", "Owner@Example.com", "user-f6@preprod.invalid"];
+    assert.deepEqual(rows(sc.twin, "SELECT what FROM audit ORDER BY id").map((x) => x.what), seen, what);
+    assert.equal(rows(sc.twin, "SELECT name FROM pragma_table_info('invites') WHERE name = 'sent_to'").length, stays ? 1 : 0, what);
+    if (stays) assert.deepEqual(rows(sc.twin, "SELECT sent_to FROM invites WHERE sent_to <> '' ORDER BY invite_code").map((x) => x.sent_to), seen, what);
+    assert.equal(/^  after the migration, contact columns: invites\.sent_to: placeholders verified: yes$/m.test(r.out), stays, what);
+    assert.match(r.out, /^  after the migration, contact columns: users\.email: placeholders verified: yes$/m, what);
     assertSaysNoValue(r.out);
   }
 
   const both = scene({ declared: declare(USERS, { ...USERS, column: "contact" }, INVITES), extraFiles: { "migrations/0003_rename.sql": "ALTER TABLE users RENAME COLUMN email TO contact;\n" } });
   const renamedToo = await migrate(both);
   assert.equal(renamedToo.code, 0, renamedToo.out);
-  assert.match(renamedToo.out, /users\.email: removed by a migration/);
   assert.match(renamedToo.out, /after the migration, contact columns: users\.contact: placeholders verified: yes/, "old and new name may both be declared until the release");
 
   const typoToo = scene({ declared: declare(INVITES, { ...USERS, column: "emial" }), extraFiles: { "migrations/0003_drop.sql": "DROP TABLE invites;\n" } });
@@ -401,32 +403,36 @@ test("a migration that removes a contact column passes with its entry kept, and 
   assert.deepEqual(rows(typoToo.twin, APP_TABLES), []);
 });
 
-test("a migration that moves addresses into a declared column leaves none there, whatever fails after it", async () => {
-  const fills = { "migrations/0003_fill.sql": "UPDATE users SET email = 'moved-' || id || '@example.com' WHERE id <> 1;\n" };
-  const replaced = { 1: "owner@example.com", 2: "user-2@preprod.invalid", 3: "user-3@preprod.invalid", 7: "user-7@preprod.invalid" };
+/** The lab's dump with a second address column on users, which no declaration here names. */
+const withLegacyEmail = lab.dump
+  .replace("  updated_at TEXT\n);", "  updated_at TEXT,\n  legacy_email TEXT\n);")
+  .replaceAll(/^INSERT INTO "users" \((.*)\) VALUES\((\d+),(.*)\);$/gm, `INSERT INTO "users" ($1,"legacy_email") VALUES($2,$3,'old$2@example.com');`);
 
-  const unchecked = scene({ extraFiles: fills });
-  answerQuery(unchecked, /^PRAGMA foreign_key_check$/, 2);
-  const r = await migrate(unchecked);
+test("a migration that copies addresses into a column the seed proved fails the run and empties the twin, before any later check", async () => {
+  const fill = { "migrations/0003_fill.sql": "UPDATE users SET email = legacy_email;\n" };
+  const sc = scene({ dump: withLegacyEmail, extraFiles: fill });
+  const r = await migrate(sc);
   assert.equal(r.code, 1);
-  assert.deepEqual(emails(unchecked.twin), replaced, "the foreign-key check could not run");
-  const again = await migrate(unchecked);
-  assert.equal(again.code, 0, again.out);
-  assert.deepEqual(emails(unchecked.twin), replaced, "and a re-run, with nothing pending, passes over no address");
+  assert.match(r.out, /^  contact columns: users\.email: placeholders verified: yes$/m, "the seed's own proof held");
+  assert.match(r.out, /contact columns: users\.email: placeholders verified: no; "demo-preprod" was emptied again/);
+  assert.doesNotMatch(r.out, /after the migration, contact columns/);
+  assert.deepEqual(rows(sc.twin, APP_TABLES), []);
+  assertSaysNoValue(r.out);
 
-  const next = { ...fills, "migrations/0004_bad.sql": "INSERT INTO no_such_table VALUES (1);\n" };
-  const halfway = scene({ extraFiles: next });
-  const failed = await migrate(halfway);
-  assert.equal(failed.code, 1);
-  assert.match(failed.out, /migrations apply on "demo-preprod" failed \(exit 1\):\n.*no such table: no_such_table/);
-  assert.deepEqual(emails(halfway.twin), replaced, "the migration after it failed");
+  const near = scene({ extraFiles: { "migrations/0003_near.sql": "UPDATE users SET email = 'user-@preprod.invalid' WHERE id = 2;\nUPDATE users SET email = 'ada@preprod.invalid' WHERE id = 3;\n" } });
+  assert.equal((await migrate(near)).code, 1, "the form is exact");
+  assert.deepEqual(rows(near.twin, APP_TABLES), []);
 
-  let rewrites = 0;
-  const unproved = scene({ extraFiles: next, stub: { afterFile: (name, twin) => name === "contacts.sql" && ++rewrites === 2 && twin.exec("UPDATE users SET email = 'ada@example.com' WHERE id = 2") } });
-  const both = await migrate(unproved);
+  const halfway = scene({ dump: withLegacyEmail, extraFiles: { ...fill, "migrations/0004_bad.sql": "INSERT INTO no_such_table VALUES (1);\n" } });
+  const both = await migrate(halfway);
   assert.equal(both.code, 1);
-  assert.match(both.out, /no such table: no_such_table[^]*users\.email: placeholders verified: no; "demo-preprod" was emptied again/, "both reasons are shown");
-  assert.deepEqual(rows(unproved.twin, APP_TABLES), []);
+  assert.match(both.out, /no such table: no_such_table[^]*users\.email: placeholders verified: no; "demo-preprod" was emptied again/, "a later migration failed: both reasons are shown");
+  assert.deepEqual(rows(halfway.twin, APP_TABLES), []);
+
+  const unchecked = scene({ dump: withLegacyEmail, extraFiles: fill });
+  answerQuery(unchecked, /^PRAGMA foreign_key_check$/, 2);
+  assert.equal((await migrate(unchecked)).code, 1);
+  assert.deepEqual(rows(unchecked.twin, APP_TABLES), [], "a foreign-key check that cannot run does not hide it");
 });
 
 test("when a migration that was to bring a declared column fails, the copy it left unreplaced is not kept", async () => {
@@ -475,6 +481,7 @@ test("names are quoted as SQLite quotes them, and a row with no id loses its add
   assert.equal(rewriteSql(odd, "o'neil@example.com"),
     `UPDATE "odd ""people""" SET "e mail" = ('user-' || "the id" || '@preprod.invalid') WHERE "e mail" IS NOT NULL AND trim("e mail") <> '' AND lower(trim("e mail")) <> 'o''neil@example.com' AND "e mail" IS NOT ('user-' || "the id" || '@preprod.invalid')`);
   assert.doesNotMatch(proofSql(odd), /example\.com/);
+  assert.doesNotMatch(placeholderFormSql(odd), /example\.com|the id/);
   assert.equal(provesPlaceholders([], OWNER), true, "no value left but placeholders");
   assert.equal(provesPlaceholders([{ v: OWNER }], OWNER), true);
   assert.equal(provesPlaceholders([{ v: OWNER }, { v: "ada@example.com" }], OWNER), false);
@@ -486,6 +493,7 @@ test("names are quoted as SQLite quotes them, and a row with no id loses its add
   for (let i = 0; i < 2; i++) sc.twin.exec(rewriteSql(odd, "o'neil@example.com"));
   assert.deepEqual(rows(sc.twin, `SELECT "the id" AS id, "e mail" AS v FROM "odd ""people"""`), [{ id: "k1", v: "user-k1@preprod.invalid" }, { id: null, v: null }, { id: "k3", v: "o'neil@example.com" }, { id: "k4", v: "   " }]);
   assert.equal(provesPlaceholders(rows(sc.twin, proofSql(odd)), "o'neil@example.com"), true);
+  assert.equal(provesPlaceholders(rows(sc.twin, placeholderFormSql(odd)), "o'neil@example.com"), true);
 });
 
 test("the declaration is read strictly: a misspelt key, a second mention or a placeholder built from an address is a problem, not a guess", () => {

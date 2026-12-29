@@ -152,8 +152,19 @@ export function proofSql(entry) {
 }
 
 /**
- * Whether `rows`, the answer to `proofSql`, show that the count of values that are neither the
- * owner's address nor their row's placeholder is 0: every value left is the owner's. Two
+ * The query of the proof after the migrations, for a column the seed has replaced and proved. A
+ * migration may have renamed or rebuilt the id column, so this names none: it gives up to two
+ * distinct values, as `proofSql` does, of the rows that hold something other than a placeholder
+ * of the form `user-<something>@preprod.invalid`.
+ */
+export function placeholderFormSql({ table, column }) {
+  const name = ident(column);
+  return `SELECT DISTINCT lower(trim(${name})) AS v FROM ${ident(table)} WHERE ${holdsValue({ column })} AND ${name} NOT GLOB ${literal(`user-?*@${PLACEHOLDER_DOMAIN}`)} LIMIT 2`;
+}
+
+/**
+ * Whether `rows`, the answer to `proofSql` or `placeholderFormSql`, show that the count of
+ * values that are neither the owner's address nor a placeholder is 0: every value left is the owner's. Two
  * distinct values are enough to know, since at most one of them can be the owner's.
  */
 export const provesPlaceholders = (rows, owner) => rows.every((row) => row.v === owner);

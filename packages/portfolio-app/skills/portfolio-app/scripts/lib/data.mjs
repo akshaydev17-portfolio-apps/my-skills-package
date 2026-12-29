@@ -10,8 +10,9 @@
 //   3. print the Time Travel bookmark (the point to restore to; none for a copy that lacks a
 //      declared contact column, which may hold addresses not replaced yet), then
 //      `wrangler d1 migrations apply`
-//   4. pre-prod only: replace and prove the declared contact columns again, also when a
-//      migration failed, since one before it may have been applied
+//   4. pre-prod only: replace and prove the declared contact columns the seed did not find, and
+//      check that those it proved still hold only placeholders and the owner's address; also
+//      when a migration failed, since one before it may have been applied
 //   5. `PRAGMA foreign_key_check` must come back empty; it runs when nothing was pending too,
 //      so re-running a step that failed on it fails again
 //   6. print each table's row count before and after
@@ -29,9 +30,9 @@
 // The contact columns come first of all, so the copy holds other people's addresses for as
 // short a time as a separate step allows. A seed copies prod's schema, and the declaration is
 // the repo's: a declared column the copy does not have fails a seed on its own. Only migrate
-// goes on, since it applies the pending migrations and then replaces and proves every declared
-// column once more in the same run (one the seed proved and a migration then removed is done); if anything fails before that, it empties the twin. For those two
-// steps seed prints one yes/no line per column and nothing else: no count, no value.
+// goes on, since it applies the pending migrations and then replaces and proves that column in
+// the same run; if anything fails before that, it empties the twin. For those two steps seed
+// prints one yes/no line per column and nothing else: no count, no value.
 // The dump carries prod's migrations table, so afterwards the twin is at exactly prod's
 // schema level (wrangler 4.152.0, local databases; test/fixtures/wrangler-d1-lab.json).
 // The dump holds real rows and may pass through a public CI log, so seed prints table and
@@ -51,7 +52,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { d1Bookmark, getD1 } from "./cloudflare.mjs";
 import { databasesOf } from "./configs.mjs";
-import { CONTACTS_FILE, columnLabel, entriesFor, foldName, proofSql, provesPlaceholders, rewriteSql } from "./contacts.mjs";
+import { CONTACTS_FILE, columnLabel, entriesFor, foldName, placeholderFormSql, proofSql, provesPlaceholders, rewriteSql } from "./contacts.mjs";
 import { dependenciesFirst, fold, orderDump, referencedTables } from "./dump.mjs";
 import { PREPROD, PRODUCTION, twinName } from "./env.mjs";
 import { D1_PLACEHOLDERS } from "./wrangler-config.mjs";
@@ -250,6 +251,19 @@ const labels = (entries) => entries.map(columnLabel).join(", ");
 /** What to do about a declared column that was not found. */
 const FIX_DECLARATION = "correct the entry if its name is misspelt or the column was renamed; take an entry out only when live no longer has its column, after the release that drops it";
 
+/** The tables `entries` name, each once. */
+const tablesOf = (entries) => [...new Map(entries.map((e) => [foldName(e.table), e.table])).values()];
+
+/** Reads the tables of `entries` and returns `has(entry, column)`: whether the entry's table is there with that column. */
+function readColumns(ctx, configPath, database, entries) {
+  const tables = tablesOf(entries);
+  if (tables.length === 0) return () => false;
+  const schema = querySets(ctx, configPath, PREPROD, database, tables.map((table) => `PRAGMA table_info(${ident(table)})`).join("; "), { quiet: true });
+  if (schema.length !== tables.length) throw new Error(`reading the tables of the contact columns of "${database}" gave ${schema.length} answer(s) to ${tables.length} question(s)`);
+  const columnsOf = new Map(tables.map((table, i) => [foldName(table), new Set(schema[i].map((column) => foldName(column.name)))]));
+  return (entry, column) => columnsOf.get(foldName(entry.table)).has(foldName(column));
+}
+
 /**
  * Replaces other people's addresses in the declared columns of a pre-prod database, then proves
  * it: per column, no value is left that is neither the owner's address nor its row's
@@ -266,23 +280,14 @@ const FIX_DECLARATION = "correct the entry if its name is misspelt or the column
  * dropped for the rewrite and made again, word for word, in the same file.
  */
 function replaceContacts(ctx, configPath, database, entries) {
-  if (entries.length === 0) return { lines: [], present: [], lagging: [] };
-  const tables = [...new Map(entries.map((e) => [foldName(e.table), e.table])).values()];
-  const schema = querySets(ctx, configPath, PREPROD, database, [
-    ...tables.map((table) => `PRAGMA table_info(${ident(table)})`),
-    `SELECT name, tbl_name, sql FROM sqlite_master WHERE type = 'trigger' AND lower(tbl_name) IN (${tables.map((table) => `lower(${literal(table)})`).join(", ")})`,
-  ].join("; "), { quiet: true });
-  if (schema.length !== tables.length + 1) throw new Error(`reading the tables of the contact columns of "${database}" gave ${schema.length} answer(s) to ${tables.length + 1} question(s)`);
-  const columnsOf = new Map(tables.map((table, i) => [foldName(table), new Set(schema[i].map((column) => foldName(column.name)))]));
-  const has = (entry, column) => columnsOf.get(foldName(entry.table)).has(foldName(column));
+  const has = readColumns(ctx, configPath, database, entries);
   const lagging = entries.filter((entry) => !has(entry, entry.column));
   const present = entries.filter((entry) => has(entry, entry.column));
   const noId = present.filter((entry) => !has(entry, entry.id));
   if (noId.length > 0) throw new Error(`${CONTACTS_FILE} builds the placeholder of ${labels(noId)} from an "id" column the table does not have (${noId.map((e) => `"${e.id}"`).join(", ")})`);
   if (present.length === 0) return { lines: [], present, lagging };
 
-  const rewritten = new Set(present.map((entry) => foldName(entry.table)));
-  const triggers = schema.at(-1).filter((trigger) => rewritten.has(foldName(trigger.tbl_name)));
+  const triggers = query(ctx, configPath, PREPROD, database, `SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND lower(tbl_name) IN (${tablesOf(present).map((table) => `lower(${literal(table)})`).join(", ")})`, { quiet: true });
   const scratch = mkdtempSync(join(tmpdir(), "portfolio-app-contacts-"));
   try {
     const file = join(scratch, "contacts.sql");
@@ -296,13 +301,13 @@ function replaceContacts(ctx, configPath, database, entries) {
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
-  return { lines: proveContacts(ctx, configPath, database, present), present, lagging };
+  return { lines: proveContacts(ctx, configPath, database, present, proofSql), present, lagging };
 }
 
-/** The proof alone, for columns the database has: a yes line per entry, or it throws. */
-function proveContacts(ctx, configPath, database, present) {
+/** The proof alone, for columns the database has, by the query `sqlOf` makes: a yes line per entry, or it throws. */
+function proveContacts(ctx, configPath, database, present, sqlOf) {
   if (present.length === 0) return [];
-  const proofs = querySets(ctx, configPath, PREPROD, database, present.map(proofSql).join("; "), { quiet: true });
+  const proofs = querySets(ctx, configPath, PREPROD, database, present.map(sqlOf).join("; "), { quiet: true });
   if (proofs.length !== present.length) throw new Error(`the check of the contact columns of "${database}" gave ${proofs.length} answer(s) to ${present.length} question(s)`);
   const unproved = present.filter((entry, i) => !provesPlaceholders(proofs[i], ctx.contacts.owner));
   if (unproved.length > 0) throw new Error(`contact columns: ${labels(unproved)}: placeholders verified: no`);
@@ -312,7 +317,7 @@ function proveContacts(ctx, configPath, database, present) {
 /**
  * Replaces one verified pre-prod database with a copy of its live one. A declared contact column
  * the copy does not have fails it, unless `migrationsFollow`: then the caller applies the pending
- * migrations and proves every declared column in the same run. Returns `{ lagging }`, those columns.
+ * migrations, then replaces and proves it in the same run. Returns `{ lagging }`, those columns.
  */
 async function seedDatabase(ctx, configPath, { source, target }, cloneDir, { migrationsFollow = false } = {}) {
   const scratch = mkdtempSync(join(tmpdir(), "portfolio-app-seed-"));
@@ -347,7 +352,7 @@ async function seedDatabase(ctx, configPath, { source, target }, cloneDir, { mig
         const cleared = wrangler(ctx, configPath, PREPROD, ["d1", "execute", target.name, "--yes", "--file", afterSeed]);
         if (cleared.code !== 0) throw wranglerFailed(ctx, `${AFTER_SEED_FILE} failed on "${target.name}"`, cleared);
         counts = tableCounts(ctx, configPath, PREPROD, target.name, { quiet: true });
-        contact.lines = proveContacts(ctx, configPath, target.name, contact.present);
+        contact.lines = proveContacts(ctx, configPath, target.name, contact.present, proofSql);
       }
     });
   } finally {
@@ -363,21 +368,19 @@ async function seedDatabase(ctx, configPath, { source, target }, cloneDir, { mig
 }
 
 /**
- * After the migrations of a pre-prod database that was seeded in this run: each declared
- * contact column is replaced and proved once more. One that is gone was removed by a migration
- * if the seed had found and proved it; one of `missingAtSeed`, the columns the seed did not
- * find, was never there, and throws. A migration can
- * rename a column, or fill a declared one from a column the declaration no longer names, and
- * what it moved was not replaced by the seed. If this throws, the caller empties the database.
+ * After the migrations of a pre-prod database that was seeded in this run. The declared columns
+ * in `missingAtSeed`, which the seed did not find, are replaced and proved now, as a seed does
+ * it, and must exist. Those the seed proved are checked without their id column, as far as they
+ * still exist: every value is a placeholder or the owner's address, so a migration that wrote
+ * another address into one fails. If this throws, the caller empties the database.
  */
 function contactsAfterMigration(ctx, configPath, { source, target }, missingAtSeed) {
-  const entries = entriesFor(ctx.contacts.listed, source.name);
-  if (entries.length === 0) return;
-  const { lines, lagging } = replaceContacts(ctx, configPath, target.name, entries);
-  const neverFound = lagging.filter((entry) => missingAtSeed.includes(entry));
-  if (neverFound.length > 0) throw new Error(`${CONTACTS_FILE} names ${labels(neverFound)}, which "${target.name}" had neither before nor after the migrations: ${FIX_DECLARATION}`);
-  for (const line of lines) ctx.log(`  after the migration, ${line}`);
-  for (const entry of lagging) ctx.log(`  after the migration, contact columns: ${columnLabel(entry)}: removed by a migration, after the seed had replaced and proved it; keep its entry until the release has dropped it from live`);
+  const { lines, lagging } = replaceContacts(ctx, configPath, target.name, missingAtSeed);
+  if (lagging.length > 0) throw new Error(`${CONTACTS_FILE} names ${labels(lagging)}, which "${target.name}" had neither before nor after the migrations: ${FIX_DECLARATION}`);
+  const provedAtSeed = entriesFor(ctx.contacts.listed, source.name).filter((entry) => !missingAtSeed.includes(entry));
+  const has = readColumns(ctx, configPath, target.name, provedAtSeed);
+  const still = provedAtSeed.filter((entry) => has(entry, entry.column));
+  for (const line of [...proveContacts(ctx, configPath, target.name, still, placeholderFormSql), ...lines]) ctx.log(`  after the migration, ${line}`);
 }
 
 /** Fails on any row of `PRAGMA foreign_key_check`; `state` says what is true of the migrations by then. */

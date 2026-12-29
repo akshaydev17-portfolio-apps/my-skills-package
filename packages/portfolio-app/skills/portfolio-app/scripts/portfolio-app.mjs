@@ -127,7 +127,7 @@ pre-prod (preprod.<domain>, every app behind one sign-in app; the README has the
   portfolio-app migrate --env <preprod|production> [--clone <dir>] [--wrangler <path>…]
       Applies pending D1 migrations: bookmark, apply, foreign-key check, row counts. In
       preprod a pending migration first refreshes the database from prod, as seed does, and
-      every column of preprod/contact-columns.json is replaced and proved after it.
+      every column of preprod/contact-columns.json is proved again after it.
   portfolio-app seed --env preprod [--clone <dir>] [--wrangler <path>…]
       Replaces each pre-prod database with a copy of prod, replaces other people's email
       addresses in the columns of preprod/contact-columns.json with user-<id>@preprod.invalid

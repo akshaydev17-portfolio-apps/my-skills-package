@@ -747,8 +747,9 @@ wrong id pasted into `env.preprod` stops there, not at a dropped table.
 3. prints the D1 Time Travel bookmark (the point to restore to; not for a pre-prod copy that
    still [lacks a declared contact column](#contact-columns-no-address-but-the-owners-in-the-copy)) and runs
    `wrangler d1 migrations apply`;
-4. in `preprod`, replaces and proves the declared contact columns again, also when a migration
-   failed, since one before it may have been applied; if that fails, the database is emptied;
+4. in `preprod`, [proves the declared contact columns](#contact-columns-no-address-but-the-owners-in-the-copy)
+   after the migrations, also when a migration failed, since one before it may have been applied;
+   if that fails, the database is emptied;
 5. runs `PRAGMA foreign_key_check` and fails if it returns a row, saying that the migration
    was applied and is not rolled back. The check runs when nothing was pending too, so
    re-running a failed job does not pass over the violation;
@@ -879,7 +880,7 @@ such a column, and the seed with it. A trigger on a declared table would fire on
 change rows the copy must keep, so the triggers of those tables are dropped for the rewrite and
 created again, word for word, by the same file.
 
-**The proof** follows at once. For each declared column the seed asks the twin for the values
+**The proof** follows at once, and it is strict. For each declared column the seed asks the twin for the values
 that are not their own row's placeholder and compares them with the owner's address: the count
 of values that are neither must be 0, or the seed fails and the twin is emptied. When there is an
 `after-seed.sql`, the proof runs once more after it, so a statement there that stores another
@@ -924,30 +925,43 @@ holds real addresses under another name, and the tool cannot tell the three apar
   and proves in the same run. A pull request that adds a column for an address declares it in the
   same change; the first pre-prod deploy prints `…: prod does not have it yet; migrate replaces
   and proves it once the pending migration has added it`, and after the migrations `migrate`
-  replaces and proves **every** declared column again (`after the migration, contact columns: …:
-  placeholders verified: yes`). It does all of them because a migration can move addresses:
-  rename a column, or fill a declared column from one the declaration no longer names. While a
+  replaces that column and proves it strictly, as a seed does. While a
   declared column is still to come, anything that fails before that proof (a query, the
   migration, a check) empties the twin, and no Time Travel bookmark is printed: restoring to it
   would bring the unreplaced addresses back. Fix the migration and run `migrate` again, which
   seeds afresh. The twin is emptied too for a declared column that was
   found neither by the seed nor after the migrations: a misspelt declaration never passes.
 
-**A column a migration removes.** An entry stays for as long as live has the column, since every
-seed copies it. So a pull request that drops a contact column, or its table, leaves the entry in
-place: `migrate --env preprod` replaces and proves the column in the seed, applies the migration,
-and says `after the migration, contact columns: …: removed by a migration, after the seed had
-replaced and proved it; …`, which is a success. **Remove the entry after the release that drops
+**After the migrations there are two proofs.** `migrate --env preprod` runs them straight after the
+migrations, and a failure of either empties the twin:
+
+- **a column the seed did not find** is replaced then, and gets the strict proof of the seed: each
+  value is the owner's address or its own row's placeholder;
+- **a column the seed replaced and proved** is not rewritten. It is checked without its `id`
+  column, which a migration may have renamed: each value is the owner's address or has the form
+  `user-<something>@preprod.invalid`. NULL and the empty string hold no address, as in the seed.
+  Any other value was written by a migration, for example from a column the declaration does not
+  name (`UPDATE users SET email = legacy_email`), and fails the run: declare that column too. If
+  the column or its table is gone, there is nothing left to check.
+
+Each column checked gets the line `after the migration, contact columns: …: placeholders
+verified: yes`.
+
+**When an entry may go.** An entry stays for as long as live has the column, since every seed
+copies it. So a pull request that drops a contact column, or its table, leaves the entry in place,
+and `migrate --env preprod` passes. **Remove the entry after the release that drops
 the column from live, and not before**: without it, every seed until then copies the real
 addresses into pre-prod, and nothing can notice. After that release the entry names a column no
 copy has, and the next seed fails until it is removed. A rename is the same: add the new name in
-the pull request that renames the column, and remove the old one after the release.
+the pull request that renames the column, and remove the old one after the release. An entry whose
+`id` column a migration renames keeps the old `id` until the release, and takes the new one after it.
 
 **What this does not do.**
 
 - It replaces what is in the declared columns and nothing else. An address inside free text, a
-  JSON value or a column nobody declared is copied as it is; the declaration is the app's to
-  keep right, and the proof proves the declared columns only.
+  JSON value or a column nobody declared is copied as it is, and an address a migration writes
+  into a column that is not declared is not seen. The declaration list is what the rule covers;
+  it is the app's to keep right.
 - The rule takes hold at a seed. A twin that was seeded before the app declared its columns
   keeps its old copy until the next seed: run one after the upgrade (`seed` from the owner's
   machine, or the app's pre-prod deploy with its refresh input if its workflow has one).
