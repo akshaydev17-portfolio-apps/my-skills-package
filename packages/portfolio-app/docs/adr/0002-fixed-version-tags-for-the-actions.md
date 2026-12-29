@@ -43,6 +43,9 @@ That rule had three faults.
 4. **Dependabot proposes upgrades.** Each app repo turns on the `github-actions` updater. A new
    version here becomes a pull request there, which goes through that app's pre-prod and the
    owner's release word.
+   *Corrected on 2026-12-29: Dependabot offers a new version only once its tag is 3 days old,
+   unless the app excludes the dependency from that wait. Each app's Dependabot file excludes
+   the tool, and groups every other action into one pull request (RELEASING.md, "Dependabot").*
 5. **The actions' version is its own number**, separate from the `version` of the npm package
    in `package.json`. Cutting it publishes nothing to npm.
 6. **The first versions**: `v2.0.0` is the first with feature switches. `v1.0.0` is the commit
@@ -111,5 +114,8 @@ That rule had three faults.
 - How Dependabot reads the tags was read in its source and documentation, not yet seen in a run
   against this repository (RELEASING.md lists what was read). The first upgrade pull request in
   an app is the check.
+  *Corrected on 2026-12-29: that reading missed the 3-day wait. Runs in site-themes on that day
+  found `v2.0.0` and held it back as too new; RELEASING.md, "Dependabot", says what was observed.
+  A run that offers the tool's upgrade is still the check.*
 - The moving `v1` stays at `39c475e` until no app names it. After that it can be left or
   deleted; it is not moved again.
