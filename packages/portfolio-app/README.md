@@ -928,8 +928,8 @@ config schema of two wrangler releases.
 
 **Every database says which of its columns hold a person's email address.** A seed copies live
 rows into pre-prod, so `check-env` also refuses a repo whose configs bind a D1 database unless
-`preprod/contact-columns.json` has an entry for it: the list of its contact columns and
-free-text columns, or an empty list for a database that stores no address
+`preprod/contact-columns.json` has an entry for it: the list of its contact columns, its
+free-text columns and its columns declared as not an address, or an empty list for a database that stores no address
 ([Contact columns](#contact-columns-no-address-but-the-owners-in-the-copy)). The tool cannot
 know whether an app stores addresses, so a missing file or a missing entry is never read as
 "none": only the explicit empty list passes. This reads files only and runs with `--files-only`
@@ -1182,7 +1182,9 @@ and a seed copies them. The owner's rule for every app is: in a pre-prod copy, e
 address of a person other than the owner is replaced by `user-<id>@preprod.invalid`, and the
 owner's own stays, so the owner signed in on pre-prod sees their own data. `.invalid` is a reserved name (RFC 2606): no
 mail can be delivered to it. An address inside free text, a note or a chat message, becomes
-`redacted@preprod.invalid` and the text around it stays. Names, times and every other column stay as copied, and every
+`redacted@preprod.invalid` and the text around it stays. A column whose values hold an `@` and are not addresses, a label
+that joins a model's name to the URL its calls go to, stays as copied and is held to a declared
+[shape](#the-shape-not-an-address). Names, times and every other column stay as copied, and every
 table keeps live's row count, so a migration is still rehearsed on the same rows.
 
 **The declaration** is `preprod/contact-columns.json` in the app's repo. It sits beside
@@ -1194,23 +1196,27 @@ machine can all read. It maps each live database name to its list:
 ```json
 { "time-track": [
   { "table": "users", "column": "email", "id": "id" },
-  { "table": "notes", "column": "body", "freeText": "what a person typed into a note, which may quote an address" }
+  { "table": "notes", "column": "body", "freeText": "what a person typed into a note, which may quote an address" },
+  { "table": "calls", "column": "endpoint", "notAddress": "a model's name, an @ and the URL it is called at", "pattern": "*@https://*" }
 ] }
 ```
 
-An entry is one of two kinds, and a column has at most one entry:
+An entry is one of three kinds, and a column has at most one entry:
 
 | entry | what the seed does with the column |
 |---|---|
 | `table`, `column`, `id` | a **contact column**: it stores an address. Every value but the owner's is replaced, and that is proved. `id` is the column of the same table the placeholder is built from: the row's primary key. It must be unique wherever `column` is, and must be neither a contact column nor a free-text column itself |
 | `table`, `column`, `freeText` | a column of **free text**, in which a person may have written an address: a note, a chat message. Every address inside the text but the owner's is [replaced in place](#the-redaction-free-text) by `redacted@preprod.invalid`, and the [scan](#the-scan-every-other-column) then looks at the column like any other. `freeText` is the reason, in words, on one line; an entry without one is refused. Not for a column that is `UNIQUE`, where two rows would get the same placeholder, nor for a [generated column](#the-scan-every-other-column) |
+| `table`, `column`, `notAddress`, `pattern` | a column whose values hold an `@` and are **not addresses**: `<model>@https://host/path`. Nothing in it is changed. The scan holds every value that is not NULL to its [shape](#the-shape-not-an-address): it matches `pattern` in full and does not read as a mailbox, or the seed fails. `notAddress` is the reason, in words, on one line; `pattern` is a `GLOB` that must itself spell out a URL scheme directly after its one `@`. An entry without a reason, without a pattern or with a loose one is refused |
 
 An app that stores no address writes the empty list, `{ "election-atlas": [] }`. A database with
-no entry is refused by `check-env`, `seed` and `migrate --env preprod`; an entry that is neither
-kind or both, one with a key of neither, a column named twice, or a file that is not this shape
+no entry is refused by `check-env`, `seed` and `migrate --env preprod`; an entry that is none of
+the kinds or two at once, one with a key of none, a column named twice, or a file that is not this shape
 is refused too. The file is JSON with comments. `check-env` prints each free-text column with
-its reason, so the pull request that declares a column shows why. Either kind needs the owner's
-address, which stays: a seed without it is refused.
+its reason, and each column declared as not an address with its pattern and its reason, so the
+pull request that declares a column shows why. A contact column or a free-text column needs the owner's
+address, which stays: a seed without it is refused. A file whose only entries are of the third
+kind needs it no more than an empty list does.
 
 **The rewrite** runs straight after the import, before the copy is checked and before
 `after-seed.sql`, inside the same failure envelope: if it fails, the twin is emptied. For each
@@ -1267,7 +1273,9 @@ a value there is shaped like an email address that is neither the owner's nor a 
 declare each in preprod/contact-columns.json, as a contact column ({ "table", "column", "id" })
 so that the whole value is replaced, or, when it is free text in which people may have written an
 address, as { "table", "column", "freeText": "<the reason>" } so that the addresses inside it
-are; "demo-preprod" was emptied again, …
+are, or, when its values hold an at sign and are not addresses (a model's name joined to a URL),
+as { "table", "column", "notAddress": "<the reason>", "pattern": "<their shape>" } so that the
+copy keeps them and each is held to that shape; "demo-preprod" was emptied again, …
 ```
 
 It names every such column of the database at once, table and column and nothing else: no
@@ -1294,7 +1302,9 @@ finding. They are narrower than "has an `@`" on purpose: `thanks @ada`, `https:/
 `RAM KUMAR @ PAPPU`, `admin@localhost` and `FIRST@ALIAS.Y` are not findings (election-atlas's
 published candidate lists write an alias in the last three forms). A file name such as
 `logo@2x.png` is one. A finding that is no address is answered like any other: the column is
-declared, and what looked like an address becomes a placeholder.
+declared, and what looked like an address becomes a placeholder. The one kind of value that is
+kept is a label of the form `<model>@https://host/path`, in a column declared as
+[not an address](#the-shape-not-an-address).
 
 The owner's address and placeholders are no finding wherever they stand, as a whole value or
 inside longer text, so `{"email":"<the owner's>"}` in a settings column needs no entry. Before
@@ -1326,6 +1336,7 @@ follows from that rule:
 | a virtual table (FTS5) | scanned where its text is stored: in the ordinary tables it keeps beside it, under their own names (`notes_fts_content.c0`). A seed never meets one, since D1 refuses to export a database that has one; a migration can make one |
 | SQLite's and Cloudflare's own tables (`sqlite_…`, `_cf_…`) | not scanned: the copy does not carry them |
 | a declared contact column | not scanned: it has the strict proof |
+| a column declared as not an address | read in the same pass, and held to its [shape](#the-shape-not-an-address) in place of the two patterns: every value of it would be a finding to them |
 
 The log gets the one line above for all these columns: not which free-text column held an
 address, and not how many, on a public repo or a private one. The tool cannot tell them apart in a way that lasts. GitHub gives a run
@@ -1410,6 +1421,125 @@ free-text columns) walks each value with a recursive query, one `@` at a time. I
   text somewhere else does not get an address past the seed: the scan runs after the redaction
   and the proof of the contact columns after the scan, so the seed fails and the twin is emptied.
 
+<a id="the-shape-not-an-address"></a>
+**The shape: a column that holds an `@` and no address.** quiz-app labels a model endpoint as
+the model's name joined by an `@` to the URL its calls go to, `<model>@https://host/path`, in
+a ledger column that is NULL for older rows and in a primary key. Every such value is a finding
+to the scan: a letter before the `@`, a letter after it and, later, the dot of the URL's host
+and two letters. Neither other kind of entry is true of it: a contact column would turn the
+label into `user-<id>@preprod.invalid`, and free text would redact a key the app groups on (and
+cannot be declared for a `UNIQUE` column at all). So the column is declared for what it is,
+with the shape its values have and the reason:
+
+```json
+{ "table": "evaluation_calls", "column": "endpoint",
+  "notAddress": "a model's name, an @ and the URL its calls go to", "pattern": "*@https://*/v1/messages" }
+```
+
+The copy keeps the column exactly as copied, and the entry excuses nothing: in the same pass
+that scans the other columns, every value of it is held to the rule below, and one value that
+breaks it fails the seed and empties the twin, as an address in an undeclared column does.
+
+*The pattern* is a `GLOB`, compared by SQLite with the whole value and with the case of its
+letters. D1 has no regular expressions; `GLOB` is built in and is what the scan's own patterns
+are, and `LIKE` would ignore the case of letters and read `_`, which names are full of, as "any
+character". Of `GLOB` a pattern takes `*` (any text, or none), `?` (one character) and
+characters that stand for themselves. `check-env`, `seed` and `migrate --env preprod` refuse,
+before anything is copied:
+
+| refused | why |
+|---|---|
+| a pattern that is not a line of text, or is empty | there is nothing to compare with |
+| one longer than 50 bytes | D1 refuses a longer `GLOB` pattern |
+| one that holds `[`: `[@https://]*`, `*[a-z]@https://*` | a character class. The first holds the text `@https://` and requires one character of a set; the tool reads what a pattern requires from its text, so it takes no class |
+| one made of `*` and `?` alone: `*`, `**`, `?*` | it names no character of a value, and `*` matches any text |
+| one that does not hold exactly one `@` with a URL scheme and `://` spelt out directly after it: `*@*`, `*@*.*`, `*@*://*`, `*@http?://*`, `*@example.com://*`, `*https://*`, `*@*@https://*` | it does not itself require what makes a value no address. The one such feature the tool knows is a scheme directly after the `@`: a letter, then letters, digits, `+` or `-`, with no `*` or `?` in it and no dot, so that `@example.com://` is none |
+
+`*@https://*` is the loosest pattern that is taken; `*@https://*/v1/messages` and
+`opus-*@https://api.example.com/v1/messages` say more. A pattern holds one `@` because `*`
+already stands for a model's name with an `@` of its own.
+
+*The rule for a value.* NULL passes. Any other value passes only when all four hold:
+
+1. **it is text**: a number or a `BLOB` fails, whatever it spells;
+2. **it matches the pattern in full**: an empty string, a label of another form
+   (`provider:model`), another scheme, the scheme in upper case or text behind the pattern's end
+   fails;
+3. **it does not read as a mailbox.** This rule is the tool's, and no pattern changes it. It is
+   made on the text after the value's *last* `@`: in a mailbox a host name stands there, and
+   here the scheme the pattern spells out must stand there, directly. Anything else after the
+   last `@` is read as a mailbox's host, so nothing behind the scheme can hold an `@`;
+4. **the text before the last `@` is not shaped like an email address**, by the
+   [scan's own two patterns](#the-scan-every-other-column), as no other column's value may be.
+   A model's name may hold an `@`; an address may not stand where the name does. The owner's
+   address and placeholders are no finding there, as in the scan.
+
+| value, with the pattern `*@https://*` | passes | by |
+|---|---|---|
+| `model@https://host.example/path` | yes | |
+| `name@20240620@https://host.example/path` | yes | rule 4: the name's own `@` has no dot and two letters behind it |
+| `a@b.c@https://x` | yes | rule 4: one character behind the dot is no address to the scan, here as in any column (`FIRST@ALIAS.Y`) |
+| `a@b.co@https://x`, `ada@example.com@https://host.example/path` | no | rule 4 |
+| `ask ada@example.com, then model@https://host.example/path` | no | rule 4 |
+| `user@host.tld`, `USER@HOST.TLD`, `用户@例子.中国`, `user@localhost` | no | rules 2 and 3: no scheme after the last `@` |
+| `user@host.tld/path`, `user@host.tld and more` | no | rules 2 and 3: trailing text does not make a host a scheme |
+| the owner's own address, a placeholder | no | rules 2 and 3: neither is a model endpoint |
+| `model@https://someone@host.tld/path`, `model@https://host.example/path?to=ada@example.com` | no | rule 3: the last `@` is not followed by the scheme |
+| `model@https://host.example/@handle` | no | rule 3, though it holds no address: the tool cannot tell |
+| `MODEL@https://HOST.EXAMPLE/PATH`, `模型@https://例子.中国/路径` | yes | case counts only where the pattern spells letters; the host may be in any script |
+| `MODEL@HTTPS://HOST.EXAMPLE/PATH`, `model@http://host.example/path` | no | rules 2 and 3: the scheme is compared as the pattern spells it |
+| `provider:model`, the empty string, `42`, a `BLOB` | no | rules 1 and 2 |
+
+A failure names the table and the column and nothing else: no value, no row, not how many, and
+not which of the rules:
+
+```
+contact columns: evaluation_calls.endpoint: declared shape verified: no:
+preprod/contact-columns.json declares it as "notAddress", and in "demo-preprod" a value there is
+not text of the declared pattern with the pattern's scheme directly after its last at sign and
+nothing shaped like an email address before it. If the column holds addresses, declare it as a
+contact column or as free text instead; if its values have another shape, correct the pattern;
+"demo-preprod" was emptied again, …
+```
+
+A seed that finds every value as declared prints one line for each such column, with no figure:
+`contact columns: evaluation_calls.endpoint: declared shape verified: yes`. An empty table and a
+column of NULLs are as declared.
+
+*When it runs, and a column the copy lacks.* The check is part of the scan, so it runs at the end
+of every seed and again after the migrations in `migrate --env preprod`, where a migration that
+writes an address, or any other value, into such a column fails the run. A declared column that
+no table of the copy stores is an error, as for a contact column: `seed` on its own fails and
+empties the twin, before the scan; the seed inside `migrate` prints `…: prod does not have it
+yet; its shape is verified once the pending migration has added it`, and the run fails after the
+migrations, or at once when none is pending, if the column is still not there. So a pull request
+that adds such a column declares it in the same change, and a misspelt entry never passes: the
+real column, which no entry then names, stops the copy too. A column a migration drops keeps
+its entry until the release, as a contact column does, and prints `nothing to verify`. When the
+migration that was to add the column fails, that failure is what is reported. An entry
+names a table's own column: a view stores nothing, and a virtual table's text is in the tables
+it keeps beside it. A generated column can be declared, since nothing is written to it.
+
+*What it costs, and what it does not do.* Nothing is read twice: the column is in the statement
+that scans its table. SQLite has no function for "the last `@`", so the tool takes it from
+`rtrim(value, <the value without its @>)`; that compares each character behind the last `@`
+with every character of the value, which is nothing for a label and slow for a long text, and
+is one more reason this kind is for labels. The statement of a table grows by about 700
+bytes for each such column; a table with many of them was not tried against D1's limits on
+one statement. Its limits:
+
+- **A model's name that the scan takes for an address fails**, and such a column cannot be
+  declared this way: `a@b.co`, `name@1.50`, `logo@2x.png` before the last `@`. The app then
+  stores the label another way, or clears the column in `preprod/after-seed.sql`.
+- **What the scan cannot see before the last `@`, this does not see either**: an address in
+  another script inside longer text, one stored as a `BLOB` (which fails here for being no text).
+- **It knows one feature that makes a value no address**, a URL scheme after the `@`. A column
+  of `react@18.2.0` or `logo@2x.png` has none and stays free text; another feature gets a rule
+  when an app first needs it.
+- **The pattern is the app's**, and `*@https://*` says little about the name or the path. Rules
+  3 and 4 hold whatever the pattern is; the reason and the pattern are in the pull request and in
+  `check-env`'s output for a reviewer to read.
+
 **The owner's address** reaches a run as `PREPROD_OWNER_EMAIL`. In a job it is a secret of the
 repo's GitHub `preprod` environment, which `bootstrap --env preprod --apply` sets
 ([above](#bootstrap---env-preprod-an-apps-twins)), handed to the step by the `seed` and
@@ -1457,10 +1587,13 @@ migrations, and a failure of any empties the twin:
 - **every other column** is [scanned](#the-scan-every-other-column) as at the end of a seed, the
   free-text columns redacted first, one that a migration added included, so
   an address a migration writes into a column the file does not name fails the run: declare it
-  in the pull request that adds the migration.
+  in the pull request that adds the migration;
+- **a column declared as not an address** is held to its [shape](#the-shape-not-an-address) by
+  that scan, and one the seed did not find must be there now.
 
 Each column checked gets the line `after the migration, contact columns: …: placeholders
-verified: yes`, and the scan its own line, with the same words in front.
+verified: yes`, and the scan its own line, with the same words in front, as does each column
+declared as not an address (`…: declared shape verified: yes`).
 
 **When an entry may go.** An entry stays for as long as live has the column, since every seed
 copies it. So a pull request that drops a contact column, or its table, leaves the entry in place,
@@ -1471,11 +1604,15 @@ copy has, and the next seed fails until it is removed. A rename is the same: add
 the pull request that renames the column, and remove the old one after the release. An entry whose
 `id` column a migration renames keeps the old `id` until the release, and takes the new one after it.
 A free-text entry follows the same order, but one whose column the copy lacks fails nothing.
+A not-an-address entry follows it too, and fails a seed like a contact column's when the copy
+lacks its column; taken out too early it copies nothing unseen, since the scan then stops the
+copy at that column.
 
 **What this does not do.**
 
 - It changes the declared columns and nothing else: a contact column's whole value, the addresses
-  inside a free-text column. In any other column an address fails the seed.
+  inside a free-text column. In any other column an address fails the seed, a column declared as
+  not an address included: that entry changes nothing and excuses nothing.
 - The scan finds what is shaped like an address, by the two patterns above. It does not see an
   address stored as a `BLOB`, one written in another script inside longer text, one with no dot
   and two characters after the `@`, or one that is encoded or split over two columns that no
@@ -1976,6 +2113,38 @@ Then the first versioned release, command by command:
 [A first versioned release](#a-first-versioned-release-with-a-block-from-before-versions).
 An app that takes the new version and not the new provider file still works: its page shows a
 version's lines under the day each was recorded, and shows no line from before versions.
+
+#### Moving an app to the version after v6.0.0: `notAddress`
+
+The third kind of entry in `preprod/contact-columns.json`, for a column whose values hold an
+`@` and are not addresses ([The shape](#the-shape-not-an-address)), comes with the first version
+cut after `v6.0.0`. By RELEASING.md's rule it would by itself be a minor; that version is a major
+one because of the release versions it also brings
+([Moving an app from version 6 to the next major version](#moving-an-app-from-version-6-to-the-next-major-version)).
+For `notAddress` no action input is removed or renamed, and no command refuses or needs anything
+it did not before. A file that was
+taken is taken and read as before, a file that was refused for holding `notAddress` or
+`pattern` was refused already, and for a column with no such entry the scan sends the statement
+it sent before. The rule names "a new action, input or command" as a minor; a new kind of entry
+in a file the tool reads is that kind of change, an addition that asks nothing of an app that
+does not use it. Printed lines changed in one place, which the rule does not count: the scan's
+message for an undeclared column now names the third kind of entry beside the other two. The
+owner sets the number when the version is cut.
+
+**An app with no such column changes nothing**: it names the new version or stays where it is.
+
+An app whose seed stops at a column of labels of the form `<model>@https://host/path`, as
+quiz-app's first pre-prod copy did, names the new version and, in the same pull request, declares
+each such column:
+
+```json
+{ "table": "evaluation_calls", "column": "endpoint",
+  "notAddress": "<why its values hold an @ and are not addresses>", "pattern": "*@https://*/v1/messages" }
+```
+
+and the same for a second column that holds the label (quiz-app's table keyed by it). No input,
+no secret and no bootstrap run goes with it. On an older version the entry is refused as a
+misspelt contact column, so the entry and the new version go in together.
 
 ## Feature switches
 
@@ -3384,6 +3553,16 @@ services accept them.
     import are counted like a query's. The figure in the text is the number of rows in the
     tables, by Cloudflare's definition of a row read; no run reported it;
   - how long the four wrangler calls of a scan take against a remote database.
+- The shape check of a column declared as not an address against a remote database, at all.
+  Its statements ran in SQLite (the tests) and, on 2026-12-30, on the local D1 of the real
+  wrangler 4.152.0: eight tables of made-up labels, one as declared (a plain label, a NULL, a
+  name with an `@` of its own, a host in another script) and seven with one more value each (an
+  address, an address where the name stands, one as the URL's user, a label with no `@`, an
+  empty string, another scheme, an address in another script). The scan's file ran, and its
+  answer was `0` for the first table's column and `1` for each of the others, as in SQLite. So
+  locally D1 takes `rtrim` with a set of characters, `substr`, and a `GLOB` against an app's
+  pattern inside the scan's `INSERT … SELECT`. Not shown: that a remote D1 does, and nothing
+  was run against quiz-app's data, live or copied.
 - The redaction of free text against a remote database, at all: that a remote D1 runs a recursive
   query inside an `UPDATE` from a file, what it counts for it, and how long it lets it run. If it
   refuses, the seed fails and the twin is emptied.

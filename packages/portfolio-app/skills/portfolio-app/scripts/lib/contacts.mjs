@@ -29,6 +29,15 @@
 // `redacted@preprod.invalid` and the rest of the text stays (`redactTableSql`). Then it is
 // scanned like any other column: no column is excused.
 //
+// A third kind of column holds an `@` and no address: a label that joins a model's name to the
+// URL its calls go to, `<model>@https://host/path`. Replacing it by a user's placeholder would
+// be false, and redacting it would rewrite a key the app groups on. It is declared with the
+// shape its values have and the reason in words:
+//   { "table": "calls", "column": "endpoint", "notAddress": "a model's name, an @, the URL it is called at", "pattern": "*@https://*" }
+// The copy keeps such a column as it is, and the scan holds every value of it to that shape
+// (`shapeBrokenSql`, and "the shape" below): a value that does not match the pattern, or that
+// reads as a mailbox, fails the seed as an address in an undeclared column does.
+//
 // How values are compared. The owner's address is trimmed and lower-cased; a stored value
 // counts as the owner's when `lower(trim(value))` equals it, which is how the apps store
 // addresses. SQLite's `lower` folds ASCII letters only and its `trim` removes spaces only, so
@@ -59,6 +68,7 @@ export const SCAN_TABLE = "_portfolio_app_contact_scan";
 
 const CONTACT_KEYS = ["table", "column", "id"];
 const FREE_TEXT_KEYS = ["table", "column", "freeText"];
+const NOT_ADDRESS_KEYS = ["table", "column", "notAddress", "pattern"];
 const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 /** A name that can be printed on one line: not empty, no control character. */
 const isName = (v) => typeof v === "string" && v !== "" && !/\p{Cc}/u.test(v);
@@ -72,6 +82,10 @@ export const columnLabel = ({ table, column }) => `${table}.${column}`;
 
 /** Whether an entry declares free text (addresses inside it redacted, then scanned) and not a contact column (replaced whole, proved). */
 export const isFreeText = (entry) => Object.hasOwn(entry, "freeText");
+/** Whether an entry declares a column whose values hold an `@` and are not addresses: kept as copied, each value held to the entry's pattern. */
+export const isNotAddress = (entry) => Object.hasOwn(entry, "notAddress");
+/** What an entry of each kind is called in a sentence. */
+const kindOf = (entry) => (isNotAddress(entry) ? "not-an-address" : isFreeText(entry) ? "free-text" : "contact");
 /** A reason in words: a line of text that is not empty once trimmed. */
 const isReason = (v) => typeof v === "string" && v.trim() !== "" && !/\p{Cc}/u.test(v);
 /** One name for a column, whatever the case of its letters: what two mentions of it are compared by. */
@@ -83,11 +97,50 @@ export const normalizeAddress = (text) => String(text).trim().toLowerCase();
 /** Whether `text`, once trimmed, is one address: something@something, no space, no control character. */
 const isAddress = (text) => typeof text === "string" && /^[^@\s\p{Cc}]+@[^@\s\p{Cc}]+$/u.test(text.trim());
 
+// --- the pattern of a notAddress entry ---------------------------------------------------
+//
+// The pattern is a GLOB, as SQLite compares it: against the whole value, with the case of its
+// letters. D1 has no regular expressions, and GLOB is what the scan's own patterns are; LIKE
+// ignores the case of ASCII letters and takes `_`, which names are full of, for "any
+// character". Of GLOB the tool takes `*` (any text, or none), `?` (one character) and
+// characters that stand for themselves. What it refuses, and why:
+//   - a pattern that is not a line of text, or is longer than 50 bytes: D1 refuses a longer one;
+//   - one that holds `[`: a character class would let the text `@https://` stand in a
+//     pattern without being required of a value (`[@https://]*` is one character of a set),
+//     and the tool reads what a pattern requires from its text;
+//   - one made of `*` and `?` alone: it names no character of a value, and `*` matches any text;
+//   - one that does not itself require what makes its values not addresses. The one such
+//     feature the tool knows is a URL scheme directly after the `@`: the pattern must hold
+//     exactly one `@`, with a scheme and `://` spelt out directly after it (`@https://`). A
+//     scheme here is a letter, then letters, digits, `+` or `-`: no `*`, no `?`, and no dot,
+//     so that `@example.com://` is none. `*@*`, `*@*.*`, `*@*://*` and `*@http?://*` are
+//     refused; `*@https://*` and `claude-*@https://*/v1/messages` are taken.
+
+/** D1 refuses a LIKE or GLOB pattern of more bytes. */
+export const PATTERN_BYTES = 50;
+const SCHEME_AFTER_AT = /@([A-Za-z][A-Za-z0-9+-]*:\/\/)/;
+
+/** `https://` for `*@https://*`: what a pattern accepted by `patternProblem` requires directly after the value's last `@`. */
+export const schemeOf = (pattern) => SCHEME_AFTER_AT.exec(pattern)[1];
+
+/** Why `pattern` cannot be the pattern of a notAddress entry, as the end of a sentence; null when it can. */
+export function patternProblem(pattern) {
+  if (typeof pattern !== "string" || pattern === "" || /\p{Cc}/u.test(pattern)) return `must be a GLOB pattern, a line of text that is not empty (as "*@https://*")`;
+  if (Buffer.byteLength(pattern) > PATTERN_BYTES) return `is longer than ${PATTERN_BYTES} bytes, and D1 refuses a longer GLOB pattern`;
+  if (pattern.includes("[")) return `holds "[": of GLOB a pattern here takes "*", "?" and characters that stand for themselves, and no character class`;
+  if (/^[*?]+$/.test(pattern)) return `names no character of a value, so it matches any text: it must spell out what the values hold, as "*@https://*" does`;
+  if (pattern.split("@").length !== 2 || !SCHEME_AFTER_AT.test(pattern)) {
+    return `does not itself require what makes a value no address: it must hold exactly one "@", with a URL scheme and "://" spelt out directly after it (as "*@https://*"; the scheme a letter, then letters, digits, "+" or "-", with no "*", "?" or dot in it)`;
+  }
+  return null;
+}
+
 /**
  * `preprod/contact-columns.json` parsed and checked: `{ value }` (null when the file is
  * absent), or `{ problem }`. `value` maps a live database name to its entries, each either
- * `{ table, column, id }` (a contact column) or `{ table, column, freeText }` (free text, with
- * the reason).
+ * `{ table, column, id }` (a contact column), `{ table, column, freeText }` (free text, with
+ * the reason) or `{ table, column, notAddress, pattern }` (values that hold an `@` and are not
+ * addresses, with the reason and their shape).
  */
 export function readContactColumns(cloneDir) {
   const path = join(cloneDir, CONTACTS_FILE);
@@ -104,6 +157,18 @@ export function readContactColumns(cloneDir) {
   for (const [database, entries] of Object.entries(raw)) {
     const where = (i) => `${CONTACTS_FILE}: entry ${i + 1} of "${database}"`;
     for (const [i, entry] of entries.entries()) {
+      if (isObject(entry) && isNotAddress(entry)) {
+        const other = ["id", "freeText"].filter((key) => Object.hasOwn(entry, key));
+        if (other.length > 0) return { problem: `${where(i)} has both "notAddress" and ${other.map((k) => `"${k}"`).join(" and ")}: a column carries one declaration, and one whose values are not addresses is neither replaced nor redacted` };
+        if (!isName(entry.table) || !isName(entry.column)) return { problem: `${where(i)} must name "table" and "column", each a non-empty name, beside its "notAddress"` };
+        if (!isReason(entry.notAddress)) return { problem: `${where(i)} gives no reason: "notAddress" must say in words, on one line, why the values of ${columnLabel(entry)} hold an "@" and are not addresses` };
+        if (!Object.hasOwn(entry, "pattern")) return { problem: `${where(i)} has no "pattern": a "notAddress" entry says what shape every value of ${columnLabel(entry)} has, as a GLOB pattern (as "*@https://*")` };
+        const refused = patternProblem(entry.pattern);
+        if (refused) return { problem: `${where(i)}: the "pattern" of ${columnLabel(entry)} ${refused}` };
+        const extra = Object.keys(entry).filter((key) => !NOT_ADDRESS_KEYS.includes(key));
+        if (extra.length > 0) return { problem: `${where(i)} has ${extra.map((k) => `"${k}"`).join(", ")}; a not-an-address entry holds "table", "column", "notAddress" and "pattern" and nothing else` };
+        continue;
+      }
       if (isObject(entry) && isFreeText(entry)) {
         if (Object.hasOwn(entry, "id")) return { problem: `${where(i)} has both "id" and "freeText": a column is either replaced whole by placeholders ("id") or redacted as free text ("freeText")` };
         if (!isName(entry.table) || !isName(entry.column)) return { problem: `${where(i)} must name "table" and "column", each a non-empty name, beside its "freeText"` };
@@ -112,17 +177,17 @@ export function readContactColumns(cloneDir) {
         if (extra.length > 0) return { problem: `${where(i)} has ${extra.map((k) => `"${k}"`).join(", ")}; a free-text entry holds "table", "column" and "freeText" and nothing else` };
         continue;
       }
-      if (!isObject(entry) || !CONTACT_KEYS.every((key) => isName(entry[key]))) return { problem: `${where(i)} must name "table", "column" and "id", each a non-empty name (or, for a column of free text, "table", "column" and "freeText": the reason it may hold addresses)` };
+      if (!isObject(entry) || !CONTACT_KEYS.every((key) => isName(entry[key]))) return { problem: `${where(i)} must name "table", "column" and "id", each a non-empty name (or, for a column of free text, "table", "column" and "freeText": the reason it may hold addresses); or, for a column whose values hold an "@" and are not addresses, "table", "column", "notAddress" (the reason) and "pattern"` };
       const extra = Object.keys(entry).filter((key) => !CONTACT_KEYS.includes(key));
       if (extra.length > 0) return { problem: `${where(i)} has ${extra.map((k) => `"${k}"`).join(", ")}; an entry holds "table", "column" and "id" and nothing else` };
     }
     for (const [i, entry] of entries.entries()) {
       if (entries.findIndex((other) => columnKey(other) === columnKey(entry)) !== i) return { problem: `${where(i)} names ${columnLabel(entry)} a second time` };
-      if (isFreeText(entry)) continue;
+      if (isFreeText(entry) || isNotAddress(entry)) continue;
       // The placeholder is built from the id column, so an address there would be copied into it.
       const source = entries.find((other) => columnKey(other) === columnKey({ table: entry.table, column: entry.id }));
       if (source) {
-        return { problem: `${where(i)} builds the placeholder from "${entry.id}", which is itself a ${isFreeText(source) ? "free-text" : "contact"} column of "${entry.table}"; name the row's primary key` };
+        return { problem: `${where(i)} builds the placeholder from "${entry.id}", which is itself a ${kindOf(source)} column of "${entry.table}"; name the row's primary key` };
       }
     }
   }
@@ -145,13 +210,19 @@ export function coverageProblems(listed, databases) {
 }
 
 /** The contact columns declared for one live database: those a seed replaces and proves. Empty when it declares none. */
-export const entriesFor = (listed, database) => (listed.value?.[database] ?? []).filter((entry) => !isFreeText(entry));
+export const entriesFor = (listed, database) => (listed.value?.[database] ?? []).filter((entry) => !isFreeText(entry) && !isNotAddress(entry));
 
 /** The free-text columns declared for one live database: those a seed redacts before it scans. */
 export const freeTextFor = (listed, database) => (listed.value?.[database] ?? []).filter(isFreeText);
 
-/** Whether any database of the declaration has a column to replace or to redact: either needs the owner's address. */
-export const declaresColumns = (listed) => Object.values(listed.value ?? {}).some((entries) => entries.length > 0);
+/** The columns declared for one live database as holding an `@` and no address: those a seed keeps as copied and holds to their pattern. */
+export const notAddressFor = (listed, database) => (listed.value?.[database] ?? []).filter(isNotAddress);
+
+/**
+ * Whether any database of the declaration has a column to replace or to redact: either needs
+ * the owner's address. A not-an-address entry does not: nothing in its column is the owner's to keep.
+ */
+export const declaresColumns = (listed) => Object.values(listed.value ?? {}).some((entries) => entries.some((entry) => !isNotAddress(entry)));
 
 /**
  * The owner's address from the tool's config, for `bootstrap --env preprod` and for a seed run
@@ -251,8 +322,10 @@ const BLANKS = "char(32, 9, 10, 13)";
  * else lower-cased, with the owner's address (when `owner` is known) and `@preprod.invalid`
  * replaced by their marks.
  */
-export function searchedSql(column, owner) {
-  const name = ident(column);
+export const searchedSql = (column, owner) => searchedTextSql(ident(column), owner);
+
+/** `searchedSql` for any SQL expression `name`, not a column alone. */
+function searchedTextSql(name, owner) {
   const lowered = owner ? `replace(lower(${name}), ${literal(owner)}, ${OWNER_MARK})` : `lower(${name})`;
   return `CASE WHEN typeof(${name}) = 'text' AND instr(${name}, '@') > 0 THEN replace(${lowered}, ${literal(PLACEHOLDER_AT)}, ${PLACEHOLDER_MARK}) END`;
 }
@@ -269,6 +342,48 @@ export function emailShapedSql(s, owner) {
   ].join(" OR ");
 }
 
+// --- the shape: a column declared as holding an `@` and no address -------------------------
+//
+// Such a column is not looked at by the two patterns above as a whole: every value of it has an
+// `@` with a letter before it, a letter after it and, later, a dot and two letters, the dot
+// being the URL's. It is held to its own rule instead, which is stricter where it matters. A
+// value that is not NULL passes only when all of these hold:
+//   text     SQLite stores it as text;
+//   pattern  it matches the entry's pattern in full, as GLOB compares: the case of letters counts;
+//   mailbox  it does not read as a mailbox. The rule is the tool's, and no pattern changes it.
+//            It is made on the text after the value's LAST `@`: in a mailbox a host name
+//            stands there (`user@host.tld`); here the scheme the pattern spells out must stand
+//            there, directly (`https://`). Anything else after the last `@` is read as a
+//            mailbox's host and fails: `user@host.tld`, `USER@HOST.TLD`, `用户@例子.中国`,
+//            `user@host.tld/path`, `user@host.tld and more`. So nothing after the scheme holds
+//            an `@`: `model@https://someone@host.tld/path` fails at its last `@`;
+//   before   the text before the last `@`, which may hold an `@` of its own (a model named
+//            `name@20240620`), is not shaped like an email address by the scan's own two
+//            patterns, as any other column's value is not: `a@b.co@https://host/path` and
+//            `ada@example.com, m@https://host/path` fail, `name@20240620@https://host/path`
+//            passes. The owner's address and placeholders are no finding there, as in the scan.
+// An empty string is a value: it matches no pattern the tool takes, and fails. NULL passes.
+//
+// Where the last `@` is: `rtrim(value, <the value without its @>)` takes every character but
+// `@` off the end, so what is left ends at the last `@`. Plain functions only: no subquery and
+// no recursion, like the scan's own statements.
+
+/** The number of characters of `name`, an SQL expression, up to and including its last `@`; 0 when it holds none. */
+const throughLastAtSql = (name) => `length(rtrim(${name}, replace(${name}, '@', '')))`;
+
+/** Whether the row's value of the column of `entry` is not text of the declared pattern with the pattern's scheme directly after its last `@`: 1 or 0, and 0 for NULL. */
+export function shapeBrokenSql(entry) {
+  const name = ident(entry.column);
+  const scheme = schemeOf(entry.pattern);
+  return `CASE WHEN ${name} IS NULL THEN 0 WHEN typeof(${name}) = 'text' AND ${name} GLOB ${literal(entry.pattern)} AND substr(${name}, ${throughLastAtSql(name)} + 1, ${scheme.length}) = ${literal(scheme)} THEN 0 ELSE 1 END`;
+}
+
+/** The text before the last `@` of the column's value, as the scan searches a value (`searchedSql`); NULL when the value is not text or holds no `@`. */
+export function beforeLastAtSql(column, owner) {
+  const name = ident(column);
+  return searchedTextSql(`CASE WHEN typeof(${name}) = 'text' AND instr(${name}, '@') > 0 THEN substr(${name}, 1, ${throughLastAtSql(name)} - 1) END`, owner);
+}
+
 /** D1 refuses the scan statement of a table with 75 columns (wrangler 4.152.0, local), so one statement takes this many. */
 export const SCAN_COLUMNS = 32;
 /** The free-text columns one UPDATE redacts: about 5,000 bytes each, of a statement's 100,000. */
@@ -283,11 +398,17 @@ export const scanParts = (plan) => plan.flatMap(({ table, columns }) => inGroups
  * The statement that scans one part of a table in one pass and writes one row of the answer:
  * the table's name, the part and, for each of `columns` in order, `1` when some row holds such
  * a value there and `0` when none does. It names no rowid, so a WITHOUT ROWID table is scanned
- * like any other.
+ * like any other. `shapeOf(table, column)` gives the not-an-address entry of a column, or
+ * nothing: for such a column the mark is `1` when some row's value breaks the shape (above).
  */
-export function scanTableSql({ table, part, columns }, owner) {
-  const searched = columns.map((column, i) => `${searchedSql(column, owner)} AS s${i}`);
-  const marks = columns.map((_, i) => `coalesce(max(${emailShapedSql(`s${i}`, owner)}), 0)`);
+export function scanTableSql({ table, part, columns }, owner, shapeOf = () => null) {
+  const shapes = columns.map((column) => shapeOf(table, column) ?? null);
+  const searched = columns.flatMap((column, i) => (shapes[i]
+    ? [`${beforeLastAtSql(column, owner)} AS s${i}`, `${shapeBrokenSql({ ...shapes[i], column })} AS b${i}`]
+    : [`${searchedSql(column, owner)} AS s${i}`]));
+  const marks = columns.map((_, i) => (shapes[i]
+    ? `coalesce(max(b${i} OR coalesce(${emailShapedSql(`s${i}`, owner)}, 0)), 0)`
+    : `coalesce(max(${emailShapedSql(`s${i}`, owner)}), 0)`));
   return `INSERT INTO ${ident(SCAN_TABLE)} (name, part, flags) SELECT ${literal(table)}, ${part}, ${["''", ...marks].join(" || ")} FROM (SELECT ${searched.join(", ")} FROM ${ident(table)})`;
 }
 
@@ -346,14 +467,14 @@ export function redactTableSql(table, columns, owner) {
  * The file of a scan: `parts` as `scanParts` gives them, and before them the redaction of
  * `freeText`, `[{ table, columns }]`. The owner's address is in it, as in the rewrite's file
  * and nowhere else, so it is run as a file and its answer is read afterwards by
- * `SCAN_READ_SQL`, which names no address.
+ * `SCAN_READ_SQL`, which names no address. `shapeOf` is `scanTableSql`'s.
  */
-export function scanFileSql(parts, owner, freeText = []) {
+export function scanFileSql(parts, owner, freeText = [], shapeOf = () => null) {
   return `${[
     ...freeText.flatMap(({ table, columns }) => inGroups(columns, REDACT_COLUMNS).map((group) => `${redactTableSql(table, group, owner)};`)),
     `DROP TABLE IF EXISTS ${ident(SCAN_TABLE)};`,
     `CREATE TABLE ${ident(SCAN_TABLE)} (name TEXT NOT NULL, part INTEGER NOT NULL, flags TEXT NOT NULL);`,
-    ...parts.map((part) => `${scanTableSql(part, owner)};`),
+    ...parts.map((part) => `${scanTableSql(part, owner, shapeOf)};`),
   ].join("\n")}\n`;
 }
 
@@ -375,12 +496,14 @@ export function checkContactColumns(cloneDir, configs) {
   const lines = databases.flatMap((name) => {
     const entries = entriesFor(listed, name);
     const freeText = freeTextFor(listed, name);
+    const shapes = notAddressFor(listed, name);
     const replaced = entries.length > 0
       ? `in the pre-prod copy of "${name}", other people's addresses in ${entries.map(columnLabel).join(", ")} are replaced by placeholders; a seed fails if another column holds one`
       : `"${name}" declares no contact column${freeText.length > 0 ? "" : ", so its copy in pre-prod stays as copied"}; a seed fails if a column of it holds an email address`;
     return [
       { ok: true, reason: `${CONTACTS_FILE}: ${replaced}` },
       ...freeText.map((entry) => ({ ok: true, reason: `${CONTACTS_FILE}: in the pre-prod copy of "${name}", other people's addresses inside the free text of ${columnLabel(entry)} are redacted: ${entry.freeText.trim()}` })),
+      ...shapes.map((entry) => ({ ok: true, reason: `${CONTACTS_FILE}: in the pre-prod copy of "${name}", ${columnLabel(entry)} stays as copied: its values hold an "@" and are declared not to be addresses. A seed fails unless every value matches ${entry.pattern} with "${schemeOf(entry.pattern)}" directly after its last "@" and nothing shaped like an email address before it: ${entry.notAddress.trim()}` })),
     ];
   });
   return { ok: true, lines };
