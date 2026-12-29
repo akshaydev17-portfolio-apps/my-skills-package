@@ -34,7 +34,7 @@ const versionsOf = (record) => record.releases.map((r) => r.version).filter(isVe
 /** The version `sha` was recorded with, or null. */
 export const versionOf = (record, sha) => record.releases.find((r) => r.sha === sha)?.version ?? null;
 /** The commit recorded with `version`, or null. */
-export const holderOf = (record, version) => record.releases.find((r) => r.version === version)?.sha ?? null;
+const holderOf = (record, version) => record.releases.find((r) => r.version === version)?.sha ?? null;
 /** The highest version the record holds, live or rolled back, or null. */
 export const lastVersion = (record) => versionsOf(record).at(-1) ?? null;
 /** The first version this environment ever recorded, or null while it has none. The lines from before versions are headed with it. */

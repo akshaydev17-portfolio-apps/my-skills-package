@@ -2559,7 +2559,7 @@ that environment recorded it: `v1.0.0 · 30 December 2026`.
 |---|---|
 | a `--version` that is not `vX.Y.Z` (exit 2, before anything is read) | one form, so a version, its tag and its heading are the same text |
 | a version that is not higher than every version that environment has recorded, the versions of releases that were rolled back included | a version is given once, and its tag cannot be moved. On pre-prod alone, [a preview may move](#a-preview-that-moves) |
-| on pre-prod, the newest version on a newer commit, when live's record holds that version on any commit or cannot be read | live has released it, or may have |
+| on pre-prod, a version that is not higher than every version live has recorded, unless live recorded this same commit under it. This holds for every recording on pre-prod: a first one, a preview that moves, and a commit recorded again | live could not record the release under it. If live's record cannot be read, the command says so on a `!` line and records, except that a preview does not move |
 | another version for a commit that already has one | a release keeps the version it was first recorded with. Recorded again, with the same `--version` or with none, it is that version still |
 | a commit that has no version in the record and no `--version`, with notes or without, once that environment has recorded a version | a release also brings features' lines, so every release after the first version has one of its own to put them under |
 | a version for a commit that the other environment recorded under another version | one commit is one version, in pre-prod and in live. If the other environment's record cannot be read, the command says so on a `!` line and records |
@@ -2577,9 +2577,9 @@ the day of the preview and live's the day the release was recorded.
 **A preview that moves.** If the owner asks for a fix after reading pre-prod's page, the commit
 with the fix is recorded there under the same version:
 `flags release --env preprod --sha <the new commit> --version v1.0.0 --note "…"`. The newest
-version pre-prod has recorded moves to a newer commit in this way as long as live's record does
-not hold it on any commit. A lower version never moves, and on live no version ever does. In the
-same write:
+version pre-prod has recorded moves to a newer commit in this way as long as it is
+higher than every version live has recorded, or live recorded that same new commit under it. A
+lower version never moves, and on live no version ever does. In the same write:
 
 - the older commit keeps its place in pre-prod's record, without a version;
 - the notes recorded on it under that version are withdrawn, and the command prints them. **Give

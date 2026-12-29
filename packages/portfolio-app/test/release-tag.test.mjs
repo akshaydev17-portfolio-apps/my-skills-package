@@ -222,11 +222,11 @@ test("release-tag refuses a version that is not the recorded one, and one no rec
 test("release-tag refuses a version live's record could not take, though pre-prod recorded it", async () => {
   const repo = repository();
   const world = appOn(repo.second);
-  await record(world, repo, "production", repo.second, "v2.0.0");
-  // Pre-prod's store is its own, and holds a lower version for the next commit.
+  // Pre-prod previews v1.5.0 on the next commit; live then records v2.0.0 on the one it runs.
   runs(world, "preprod", repo.third);
-  runs(world, "production", repo.third);
   await record(world, repo, "preprod", repo.third, "v1.5.0");
+  await record(world, repo, "production", repo.second, "v2.0.0");
+  runs(world, "production", repo.third);
   const r = await tag(world, repo, repo.third, "v1.5.0");
   assert.equal(r.code, 1, r.out);
   assert.match(r.out, /✗ v1\.5\.0 is not higher than v2\.0\.0, the last version recorded in live: .*, so live could not record this release under it/);

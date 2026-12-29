@@ -551,7 +551,7 @@ test("a version does not move on pre-prod once live recorded it, nor a lower one
   delete world.site.kv.values[LIVE_STORE].releases;
 
   await ok(live.release(SHA_A, ["--version", "v1.0.0", "--note", PAGE], { now: DAY_2 }));
-  await refusesB("v1.0.0", /✗ live has recorded a{40} as v1\.0\.0, so it no longer moves to another commit in pre-prod: this release needs a version higher than v1\.0\.0/);
+  await refusesB("v1.0.0", /✗ v1\.0\.0 is not higher than v1\.0\.0, the last version recorded in live: .*, so live could not record this release under it/);
 
   // The next version is previewed on B. It may move; the one below it may not.
   await ok(preprod.release(SHA_B, ["--version", "v1.1.0", "--note", "From B."], { now: DAY_2 }));
@@ -564,6 +564,53 @@ test("a version does not move on pre-prod once live recorded it, nor a lower one
 
   live.runs(SHA_C);
   await refused(live.release(SHA_C, ["--version", "v1.0.0"]), 1, /✗ v1\.0\.0 is not higher than v1\.0\.0, the last version recorded in live/);
+});
+
+test("pre-prod records only a version live could still take: not one live holds on another commit, and not a lower one", async () => {
+  const world = flagsWorld();
+  const preprod = side(world, "preprod");
+  const live = side(world, "production");
+  // Live alone recorded A.
+  await ok(live.release(SHA_A, ["--version", "v1.0.0", "--note", PAGE], { now: DAY_1 }));
+  const empty = preprod.values();
+  for (const version of ["v1.0.0", "v0.9.0"]) {
+    await refused(preprod.release(SHA_B, ["--version", version, "--note", "From B."]), 1, new RegExp(`✗ ${version.replaceAll(".", "\\.")} is not higher than v1\\.0\\.0, the last version recorded in live: .*, so live could not record this release under it`));
+    assert.equal(preprod.values(), empty, "a refusal writes nothing");
+  }
+  // Under a higher version B is recorded on pre-prod, and then on live.
+  await ok(preprod.release(SHA_B, ["--version", "v1.1.0", "--note", "From B."], { now: DAY_2 }));
+  live.runs(SHA_B);
+  await ok(live.release(SHA_B, ["--version", "v1.1.0", "--note", "From B."], { now: DAY_3 }));
+  assert.deepEqual(await read(live), [["v1.1.0 · 2 February 2027", ["From B."]], ["v1.0.0 · 30 December 2026", [PAGE]]]);
+});
+
+test("pre-prod records the commit live holds under live's version, also one below live's last, and when its own preview moves there", async () => {
+  const world = flagsWorld();
+  const preprod = side(world, "preprod");
+  const live = side(world, "production");
+  preprod.runs(SHA_C);
+  await ok(preprod.release(SHA_C, ["--version", "v1.0.0", "--note", "From C."], { now: DAY_1 }));
+  await ok(live.release(SHA_A, ["--version", "v1.0.0", "--note", PAGE], { now: DAY_1 }));
+  live.runs(SHA_B);
+  await ok(live.release(SHA_B, ["--version", "v1.1.0", "--note", "From B."], { now: DAY_2 }));
+  preprod.runs(SHA_A);
+  await ok(preprod.release(SHA_A, ["--version", "v1.0.0", "--note", PAGE], { now: DAY_3 }));
+  assert.deepEqual(await read(preprod), [["v1.0.0 · 2 February 2027", [PAGE]]]);
+  await ok(preprod.release(SHA_A, ["--note", "More."], { now: DAY_3 + 60_000 }));
+  assert.deepEqual(await read(preprod), [["v1.0.0 · 2 February 2027", ["More.", PAGE]]]);
+});
+
+test("a commit recorded again on pre-prod is held to the same rule, with --version or without", async () => {
+  const world = flagsWorld();
+  const preprod = side(world, "preprod");
+  const live = side(world, "production");
+  await ok(preprod.release(SHA_B, ["--version", "v1.0.0", "--note", "From B."], { now: DAY_1 }));
+  await ok(live.release(SHA_A, ["--version", "v1.0.0", "--note", PAGE], { now: DAY_2 }));
+  const before = preprod.values();
+  for (const extra of [["--version", "v1.0.0"], []]) {
+    await refused(preprod.release(SHA_B, [...extra, "--note", "More."]), 1, /✗ v1\.0\.0 is not higher than v1\.0\.0, the last version recorded in live/);
+  }
+  assert.equal(preprod.values(), before);
 });
 
 // --- a feature's line ------------------------------------------------------------------------
