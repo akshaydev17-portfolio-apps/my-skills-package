@@ -41,10 +41,10 @@ test("there is one composite action for each command a deploy job runs, and for 
 });
 
 test("actions/check-env passes the config that states everything and refuses the one that states nothing", () => {
-  const passed = run("check-env", { domain: "example.com", clone: ".", wrangler: "t2.wrangler.jsonc" });
+  const passed = run("check-env", { domain: "example.com", clone: ".", wrangler: "t2.wrangler.jsonc", "files-only": "true" });
   assert.equal(passed.code, 0, passed.stdout + passed.stderr);
   assert.match(passed.stdout, /demo-frontend-preprod shares nothing with demo-frontend/);
-  const refused = run("check-env", { domain: "example.com", wrangler: "t1.wrangler.jsonc" });
+  const refused = run("check-env", { domain: "example.com", wrangler: "t1.wrangler.jsonc", "files-only": "true" });
   assert.equal(refused.code, 1);
   assert.match(refused.stdout, /\[C2\].*inherits the LIVE ones/);
   assert.equal(refused.inputs.clone, ".", "the default checkout is the job's working directory");
@@ -53,7 +53,7 @@ test("actions/check-env passes the config that states everything and refuses the
 test("actions/check-env: a repeatable input takes one value per line, and a value cannot become a flag", () => {
   const twoCrons = fixtureText("t2.wrangler.jsonc").replace('"crons": ["* * * * *"]', '"crons": ["* * * * *", "0 3 * * *"]').replace('"crons": []', '"crons": ["* * * * *", "0 3 * * *"]');
   const clone = cloneWith({ "wrangler.jsonc": twoCrons });
-  const given = { domain: "example.com", clone, wrangler: "wrangler.jsonc" };
+  const given = { domain: "example.com", clone, wrangler: "wrangler.jsonc", "files-only": "true" };
   assert.equal(run("check-env", given).code, 1, "two crons on in pre-prod, none allowed");
   assert.equal(run("check-env", { ...given, "allow-cron": "* * * * *" }).code, 1, "one allowed is not both");
   const both = run("check-env", { ...given, "allow-cron": "* * * * *\n0 3 * * *\n" });
@@ -100,7 +100,7 @@ test("actions/seed is pre-prod only without being told, and release-gate takes t
 });
 
 test("credentials are required inputs and reach the tool under the names a job's environment uses", () => {
-  for (const name of ACTION_COMMANDS.filter((n) => n !== "check-env")) {
+  for (const name of ACTION_COMMANDS.filter((n) => !["check-env", "flags-check"].includes(n))) {
     const loaded = action(name);
     assert.throws(() => runAction(loaded, { with: {}, cwd: FIXTURES }), /is required/, `${name} does not run without its required inputs`);
     assert.equal(loaded.runs.steps[0].env.CLOUDFLARE_API_TOKEN, "${{ inputs.cloudflare-api-token }}", name);
@@ -108,5 +108,7 @@ test("credentials are required inputs and reach the tool under the names a job's
     assert.equal(loaded.inputs["cloudflare-api-token"].required, true, name);
   }
   assert.ok(!("cloudflare-api-token" in action("check-env").inputs), "check-env needs no token");
+  assert.ok(!("cloudflare-api-token" in action("flags-check").inputs), "flags-check needs no token");
+  assert.equal(action("check-env").runs.steps[0].env.GH_TOKEN, "${{ inputs.github-token }}", "check-env reads the repo's environments with the job's own token");
   assert.equal(action("release-gate").runs.steps[0].env.GH_TOKEN, "${{ inputs.github-token }}");
 });

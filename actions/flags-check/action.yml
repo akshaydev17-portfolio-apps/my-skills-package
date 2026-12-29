@@ -1,0 +1,18 @@
+# `portfolio-app flags check`, run from this repository's own copy of the tool: no npm install.
+# Inputs reach the tool as environment variables, never as text in the shell line.
+# The job needs Node 20 or newer on its PATH, and a checkout of the app (the tracked files are searched).
+name: portfolio-app flags check
+description: "Refuse a flags.json with a malformed entry, an unknown dependency or a cycle, a switch the code reads but does not declare, and a declared switch nothing reads. Reads files only; needs no token."
+inputs:
+  clone:
+    description: "The checkout of the app's repo."
+    required: false
+    default: "."
+runs:
+  using: composite
+  steps:
+    - name: portfolio-app flags check
+      shell: bash
+      env:
+        INPUT_CLONE: ${{ inputs.clone }}
+      run: node "$GITHUB_ACTION_PATH/../../packages/portfolio-app/skills/portfolio-app/scripts/portfolio-app.mjs" action flags-check

@@ -15,6 +15,12 @@ It also holds the part of the site's pre-prod copy that is the same for every ap
 config cannot touch anything live, the D1 migrate and seed steps, and the reading of which
 commit each Worker runs that gates a release and drives a rollback.
 
+And it holds the shared part of feature switches (the [Feature switches](#feature-switches)
+section): the `flags.json` an app declares its switches in, the check its CI runs, a key-value
+store for each app and environment, the commands that turn a switch and record on whose word,
+the view the owner reads before a release, the record behind each app's release-notes page, and
+the OpenFeature provider an app's Worker reads switches through.
+
 Ships one skill (`skills/portfolio-app/SKILL.md`) and the script it drives
 (`skills/portfolio-app/scripts/portfolio-app.mjs`), which is also the package's `portfolio-app`
 bin, so it runs with or without an agent. Works with Claude Code, Codex, Gemini and DSH; the
@@ -333,7 +339,8 @@ than showing a value. The tag is not a secret; no token or secret value is ever 
 
 Without `--apply`, the command prints the plan and changes nothing: planning makes Cloudflare
 `GET`s (with the setup token read from the keychain), `gh` reads, `git remote get-url`, and an
-*existence* check on the deploy-token keychain entry only. Exit codes: `0`
+*existence* check on the deploy-token keychain entry only. For a repo with a `flags.json` it also
+reads the deploy token, to list the account's key-value stores with it. Exit codes: `0`
 ok, `1` a step failed, `2` usage error or a conflict in the plan.
 
 **What it refuses or leaves alone.**
@@ -557,6 +564,16 @@ each, plans:
   holds the service token. With `--access-vars`, `ACCESS_AUD` (the whole-host app's) and
   `ACCESS_TEAM_DOMAIN`, in `preprod` only.
 - **Worker secrets**: those the app lists in `preprod/secrets.json`.
+- **Branch restriction**: the GitHub environments `preprod` and `production` are set to take
+  jobs from the `main` branch only (a custom branch policy with the one entry `main`). Both hold
+  the deploy token, so without it a workflow file on any branch could name the environment and
+  deploy. An environment that already takes jobs from `main` only is left alone. One that has
+  reviewers or a wait timer, or lists other branches, is not changed: the plan shows a `!` and
+  it is set by hand in the repo's Settings → Environments (GitHub's API page does not say
+  whether the call that sets the policy keeps reviewers, and the tool removes no entry).
+  `production` is restricted here and not by the live `bootstrap`, whose runs are pinned.
+- **Switch store**: `<repo>-flags-preprod`, when the clone has a `flags.json`
+  ([Feature switches](#the-stores)).
 
 It creates no Access app and no route. The whole-host sign-in app must already exist and be
 sound, or the plan is a conflict that names `bootstrap-site`. `--public`, `--public-path`,
@@ -588,6 +605,7 @@ the Worker; that version carries no commit tag. So set secrets before the deploy
 ```sh
 portfolio-app check-env [--domain <host>] [--clone <dir>] [--wrangler <path>…] [--path /<prefix>…]
                         [--allow-cron "<expr>"…] [--allowed-destination <email>…]
+                        [--repo <owner/name>] [--files-only]
 ```
 
 Wrangler copies some keys from the top level of a config into an environment that does not
@@ -595,7 +613,7 @@ state them (`routes`, `triggers`, `workers_dev`, `preview_urls` among them) and 
 binding and no var. An `env.preprod` that states nothing therefore deploys a Worker named
 `<name>-preprod` that takes over the live routes and runs the live cron
 (`test/fixtures/wrangler-resolved.json` is wrangler's own reading of such a config). `check-env`
-reads the config file itself, needs no token, and refuses unless:
+reads the config file itself, needs no Cloudflare token, and refuses unless:
 
 | rule | `env.preprod` must |
 |---|---|
@@ -607,16 +625,32 @@ reads the config file itself, needs no token, and refuses unless:
 | C6 | hold no var or `define` value naming the live hostname (`HOME_ORIGIN` excepted: the shell's link home) |
 | C7 | give any `send_email` binding `destination_address` or `allowed_destination_addresses`, within `--allowed-destination` (default: the config's `allowedEmails`) |
 | C8 | (the top level) name no `-preprod` resource |
+| C9 | bind no key-value store but `FLAGS`, the app's switch store: once, with a real id (32 hex characters, not a placeholder, no `preview_id`) that is not the live `FLAGS` id of any config in the repo. The top level is held to the same, and every config of a repo binds the same store in each environment. |
 
 Two more refusals keep the rules honest. An environment may not set its own `name` or
 `account_id`. And a key the check has no rule for is refused by name, at the top level and in
-the environment: KV, queues, Durable Objects and the rest get a rule when an app first uses
-them, not a silent pass. `test/check-env.test.mjs` holds the check's key lists against the
+the environment: queues, Durable Objects, a key-value store other than `FLAGS` and the rest get
+a rule when an app first uses them, not a silent pass. `test/check-env.test.mjs` holds the check's key lists against the
 config schema of two wrangler releases.
 
 For a Worker whose live routes are attached outside its config (a `--public` app), pass each
 live prefix as `--path`; the pre-prod routes are then checked against `<prefix>*`. A TOML config
 is refused: the tool reads JSON with comments only.
+
+**The two GitHub environments take jobs from `main` only.** With `--repo <owner/name>`,
+`check-env` also asks GitHub (through `gh`, so it needs `GH_TOKEN` or a logged-in `gh`) how the
+environments `preprod` and `production` are restricted, and exits 1 unless each has a custom
+branch policy with exactly one entry, the branch `main`. An environment that does not exist,
+takes jobs from any branch, from every protected branch, from any other or further branch or
+tag, or that cannot be read, fails. The `check-env` action passes the job's own repository and
+token by default, so an app's pull-request job checks it without being told; `files-only:
+"true"` (`--files-only`) reads the configs alone. Without `--repo` the command reads files only
+and says the environments were not read. For a public repo both readings answer with no token
+at all (tried against `election-atlas` on 2026-12-29), so any job's token can make them. Not
+verified: that a job's default `GITHUB_TOKEN` may read them in a private repository whose
+workflow grants `contents: read` alone. GitHub's page says "Anyone with read access to the
+repository can use this endpoint"; if a job is refused, the check fails and says the
+environment could not be read.
 
 ### `check-access --env`: the sign-in layout, asked of the API
 
@@ -772,6 +806,23 @@ GitHub makes such a record for any job that declares an environment, whatever th
   Run those from the owner's machine, or in a job that declares `environment: production`, which
   holds the same narrow deploy token.
 
+**A release needs the owner's word; the gate is not enough.** Since 2026-12-29 a release to
+live runs only on the owner's explicit word for that release. `release-gate` passing means the
+commit *may* be released; it does not start a release, and nothing in this tool or in an app's
+workflows may release because the gate passed. The fleet reports "ready for release" with the
+view of [`flags report`](#flags-report-what-the-owner-reads-before-a-release), stops, and runs
+`release.yml` only when the owner says so. A release that is broken in live is the exception in
+the other direction: it is rolled back at once to the last released version, with
+`rollback --env production --apply` and no approval first, and reported to the owner after;
+"broken" is the two questions under [Turning a switch](#turning-a-switch). That needs no word
+because it only ever returns to a version the owner already approved. Every other `--apply`
+needs the owner's approval of its plan, a rollback for any other reason or to any other version
+included. And the two GitHub environments that hold the deploy token,
+`preprod` and `production`, take jobs from the `main` branch only: `bootstrap --env preprod`
+sets that, `check-env --repo` fails when it is missing, and it was set by hand on
+`election-atlas` and `site-themes` on 2026-12-29 (read back that day: a custom branch policy
+with the one entry `main` on all four environments).
+
 `rollback` finds, for each Worker, the version tagged with the commit among the 100 newest (as
 far back as Cloudflare lets a rollback reach) and makes it the one serving, in the order of
 `--wrangler` (by path when the configs are discovered). If any Worker has no such version it
@@ -792,10 +843,10 @@ The shared steps are published from this repository as composite actions, one pe
 deploy job runs, so an app's workflow needs no npm install:
 
 ```yaml
-- uses: akshaydev17-portfolio-apps/my-skills-package/actions/check-env@v1
+- uses: akshaydev17-portfolio-apps/my-skills-package/actions/check-env@v2
   with:
     domain: <the site's hostname>
-- uses: akshaydev17-portfolio-apps/my-skills-package/actions/check-access@v1
+- uses: akshaydev17-portfolio-apps/my-skills-package/actions/check-access@v2
   with:
     env: ${{ inputs.environment }}
     domain: <the site's hostname>
@@ -804,17 +855,508 @@ deploy job runs, so an app's workflow needs no npm install:
 ```
 
 `actions/` holds `check-env`, `check-access`, `migrate`, `seed`, `verify-deploy`, `status`,
-`release-gate` and `rollback`. Each runs this package's script from the action's own checkout
+`release-gate`, `rollback` and `flags-check`. Each runs this package's script from the action's own checkout
 (`$GITHUB_ACTION_PATH/../../packages/portfolio-app/…`) as `portfolio-app action <command>`,
 which reads its flags from `INPUT_*` environment variables: an input is never pasted into a
 shell line. An input is named after the flag it sets; a repeatable flag takes one value per
 line. The job needs Node 20 or newer; `migrate` and `seed` also download wrangler with `npx`.
-`release-gate` needs `contents: read` and `deployments: read` on the job's token. There is no action for `bootstrap`
-or `bootstrap-site`, which need the setup token, and none for `verify`.
+`release-gate` needs `contents: read` and `deployments: read` on the job's token. `check-env`
+reads the repo's two environments with the job's token unless `files-only` is `"true"`.
+`flags-check` needs a checkout and no token. There is no action for `bootstrap`
+or `bootstrap-site`, which need the setup token, none for `verify`, and none for the commands
+that turn a switch, which must not run in a job that declares `preprod` or `production`.
 
-`@v1` is a moving tag the repository owner creates and moves by hand (RELEASING.md); it does
+`@v2` is a moving tag the repository owner creates and moves by hand (RELEASING.md); it does
 not exist until the owner creates it. Until then, and for a workflow that must not move, use a
 full commit sha in its place.
+
+#### Moving an app from `@v1` to `@v2`
+
+Feature switches and the branch restriction go out under `@v2`. `@v1` stays where it is, so an
+app that still uses it sees no change until its own workflows name `@v2`. Before they do:
+
+- **The GitHub environments `preprod` and `production` both exist in the app's repo, and each
+  takes jobs from the `main` branch only.** `check-env` under `@v2` reads them and fails
+  otherwise. `bootstrap --env preprod --repo <owner/name> --apply` sets it. To move first and
+  restrict later, pass `files-only: "true"` to the `check-env` step.
+- **The `check-env` job can read those environments**: `gh` on its PATH (GitHub's own runners
+  have it), and a token that may read the repo's environments. The action passes the job's own
+  token and repository; `github-token` and `repo` replace them. With `files-only` neither is
+  needed.
+
+Nothing else refuses more or needs more than under `@v1`. On one point `check-env` refuses
+less: `@v1` refuses every key-value binding, and `@v2` accepts `FLAGS` under rule C9. So an app
+moves to `@v2` before it, or in the same pull request as, it binds a switch store.
+`flags-check` exists only under `@v2`; it needs a checkout and no token.
+
+## Feature switches
+
+Code for an unfinished feature is merged to `main` behind a switch that is off, so `main` stays
+releasable while the feature is built, judged in pre-prod, tuned, or scratched. A switch is
+turned on in pre-prod freely and in live only on the owner's word. The part that is the same for
+every app is here: the file that declares switches, the check an app's CI runs, the two stores,
+the commands that turn a switch, the view the owner reads before a release, the release record
+behind each app's public release-notes page, and the reader an app's Worker uses.
+[ADR 0001](docs/adr/0001-feature-switches.md) records the decision.
+
+A dependency is held in three places, so no single mistake puts half a feature live: at merge
+(`flags check` refuses an unknown dependency or a cycle), at the flip (a switch does not go on
+while what it needs is off) and at every read (the reader serves a switch as off while what it
+needs is off, whatever the store says).
+
+### `flags.json`: the declaration
+
+One file at the root of the app's repo:
+
+```json
+{
+  "version": 1,
+  "flags": {
+    "mp-attendance": {
+      "description": "Each MP's attendance figures on their page.",
+      "release_note": "MP pages now show attendance figures.",
+      "default": "off",
+      "depends_on": [],
+      "added": "2026-12-30",
+      "pr": "https://github.com/<owner>/<repo>/pull/41",
+      "look_at": "/elections/india/mp/"
+    },
+    "mp-attendance-chart": {
+      "description": "Those figures as a chart.",
+      "release_note": "Attendance is also drawn as a chart.",
+      "default": "off",
+      "depends_on": ["mp-attendance"],
+      "added": "2026-12-30",
+      "pr": "https://github.com/<owner>/<repo>/pull/42"
+    }
+  },
+  "retired": [
+    { "name": "old-banner", "settled": "on", "removed": "2027-01-20", "pr": "https://github.com/<owner>/<repo>/pull/50" }
+  ]
+}
+```
+
+| field | what it is |
+|---|---|
+| the key | the switch's name: lower-case letters, digits and single hyphens. Never used twice (see `retired`). |
+| `description` | one sentence for the owner and reviewers: what the feature visibly changes. Public in a public repo. |
+| `release_note` | one sentence for visitors. It is what the app's release-notes page shows once the switch is on in live, and not before. |
+| `default` | always `"off"`. A switch is turned on in an environment's store, never in this file, so a merge cannot turn anything on. |
+| `depends_on` | the switches that must be on for this one to be on. Empty when it stands alone. |
+| `added`, `pr` | the date and the pull request that added it. |
+| `look_at` | optional: a path under the site where the feature shows. The release view turns it into a pre-prod address. |
+| `retired` | every switch that was removed: `settled` is `"on"` (the switch went, the feature stayed) or `"scratched"` (the feature was removed). |
+
+Any other field is refused. A sentence is one line of plain words, at most 200 characters,
+without `<` or `>`.
+
+### `flags check`: the merge check
+
+```sh
+portfolio-app flags check [--clone <dir>]
+```
+
+```yaml
+- uses: akshaydev17-portfolio-apps/my-skills-package/actions/flags-check@v2
+```
+
+It needs no token. It exits 1 on:
+
+- a file that is not JSON, a malformed entry, an unknown field, a `default` other than `"off"`;
+- a dependency on a switch the file does not declare, or on a retired one; a dependency cycle;
+- a name that is both a switch and retired;
+- a switch the code reads but the file does not declare (a retired one included);
+- a declared switch that nothing reads;
+- a read whose default is written as `true`.
+
+**How it knows what the code reads, and what it cannot know.** It searches the text of the
+tracked source files (`git ls-files`: `.js`, `.mjs`, `.cjs`, `.jsx`, `.ts`, `.tsx`, `.py`,
+`.vue`, `.svelte`, `.astro`; not tests, not `node_modules`, `dist`, `build`, and not the reader
+itself) for a call of the OpenFeature boolean evaluation whose first argument is a string
+literal: `getBooleanValue("name", …)`, `getBooleanDetails("name", …)`, and in Python
+`get_boolean_value("name", …)`, `get_boolean_details("name", …)`. It does not run or parse the
+code, so:
+
+- a call inside a comment or a string counts as a read;
+- a name built at run time (a variable, `` `mp-${kind}` ``, `"mp-" + kind`) cannot be seen. Such
+  a call is listed with a `·` and does not itself fail the check, but the switch it reads counts
+  as read by nothing. Write switch names as literals;
+- a read through an app's own wrapper is not seen: call the OpenFeature method where the switch
+  is read;
+- markup that depends on a switch is seen only through the code that reads the switch.
+
+A repo with no `flags.json` passes, unless its code already reads a switch. The job must run in a checkout: when the tracked files cannot be
+listed, the check fails instead of passing blind.
+
+### The stores
+
+Each app has one Workers KV namespace for each environment, named from the repo, never chosen:
+
+| | live | pre-prod |
+|---|---|---|
+| store | `<repo>-flags` | `<repo>-flags-preprod` |
+| binding in every Worker of the app that reads switches | `FLAGS`, at the top level | `FLAGS`, in `env.preprod` |
+
+```sh
+portfolio-app bootstrap --flags-only --repo <owner/name> --clone <dir> [--apply]                 # live
+portfolio-app bootstrap --env preprod --flags-only --repo <owner/name> --clone <dir> [--apply]   # pre-prod
+```
+
+The plan reads only. It lists the store (found, or to be created), whether each token can use
+it, and each Worker config's binding. A config that holds `REPLACE_AFTER_kv_create` (live) or
+`REPLACE_AFTER_kv_create_preprod` (pre-prod) as the id gets the real id written over it by
+`--apply`; a config with no binding yet is told the line to add. A config bound to some other
+store is a conflict. `--flags-only` does this step and nothing else, so it can be run on an app
+that is already live without re-planning its Access apps. A full `bootstrap`, with or without
+`--env preprod`, includes the step when the clone has a `flags.json`, and is unchanged otherwise.
+
+**The permission, and which token.** A store needs `Workers KV Storage: Edit` on the token that
+touches it, and the plan says so by name:
+
+- the **setup token** (keychain account `cloudflare-setup-token`) creates the store. Without the
+  permission the plan shows a `✗`, exits 2 and creates nothing;
+- the **deploy token** (keychain account `cloudflare-deploy-token`, and the
+  `CLOUDFLARE_API_TOKEN` secret of the two GitHub environments) turns switches and deploys the
+  Workers that bind the store. The plan shows a `!` when it cannot even list stores. A token
+  that may read but not write passes the plan: that is found at the first flip, which then
+  names the permission and the token again.
+
+`check-env` rule C9 holds the binding (see the table above): the only key-value binding is
+`FLAGS`; pre-prod restates it with a real id that is not the live id of any config in the repo;
+every config of the repo uses the same store in each environment. The flip commands check once
+more, against the account: they find the store by its derived name and refuse when a config
+binds `FLAGS` in that environment to any other id.
+
+What a store holds:
+
+| key | what | who reads it |
+|---|---|---|
+| `state` | `{ "version": 1, "flags": { "<name>": { "on": true, "since": "<time>", "entry": "<log id>" } }, "updated": "<time>" }` | the Workers, through the reader; the tool |
+| `release-notes` | the document behind the release-notes page | the Workers, through the reader; the tool |
+| `releases` | the release record: every release in the order it was first recorded, its notes (a withdrawn one with when and why), and which release is live | the tool |
+| `log/<time>-<id>` | one entry for each flip, release, recorded rollback and withdrawn note, written once | the tool |
+
+The store is not the app's database and not part of a Worker version. A database restore, a
+re-seed of pre-prod and a rollback of a Worker leave every switch and the whole log as they were.
+Nothing is ever deleted from a store: a retired switch's entry stays, so a rollback to code that
+still reads it finds it as it was.
+
+### The reader: an OpenFeature provider
+
+App code asks whether a switch is on through the [OpenFeature](https://openfeature.dev/)
+interface, and never reads the store itself, so a managed provider can replace this one later
+without a change to the app. The provider is one file with no imports,
+[`skills/portfolio-app/reader/flags-provider.mjs`](skills/portfolio-app/reader/flags-provider.mjs):
+copy it into the app as it is.
+
+```js
+import { OpenFeature } from "@openfeature/server-sdk";
+import declared from "../flags.json";
+import { createFlagsProvider } from "./flags-provider.mjs";
+
+let client;
+const flags = (env) => {
+  if (!client) {
+    OpenFeature.setProvider(createFlagsProvider({ declared, store: env.FLAGS }));
+    client = OpenFeature.getClient();
+  }
+  return client;
+};
+
+export default {
+  async fetch(request, env) {
+    if (await flags(env).getBooleanValue("mp-attendance", false)) { /* the new side */ }
+    /* the old side */
+  },
+};
+```
+
+What a read answers, every time:
+
+| situation | the switch reads as | `reason` |
+|---|---|---|
+| declared by this build, stored as on, everything it depends on on | **on** | `STATIC` (`CACHED` when this running copy read the store in the last 5 seconds) |
+| stored as off, or not stored at all | off | `STATIC` |
+| stored as on, a switch it depends on is off | off; `flagMetadata.cause` is `dependency`, `heldBy` names what is off | `STATIC` |
+| not declared by this build's `flags.json` (the store is ahead of the code, or the name is misspelt) | off | `STATIC` |
+| a dependency cycle (which `flags check` refuses) | off | `STATIC` |
+| the store cannot be reached, or holds something that is not the state document | **the last state this running copy read**; all off if it has read none | `STALE`, or `DEFAULT` |
+| no `FLAGS` binding | off | `DEFAULT` |
+| a switch asked for as a string, number or object | the caller's default, with OpenFeature's `TYPE_MISMATCH` | `ERROR` |
+
+The caller's default never decides a boolean read: the provider returns a value, not an error,
+in every case above, so `getBooleanValue("x", true)` is still off when x is off. An outage can
+make a newly turned-on feature disappear until the store answers again. It cannot bring back a
+feature this copy has seen switched off, and it never uses a saved copy of old states, which
+could undo an emergency switch-off. Each outage logs one line.
+
+**How long a flip takes to show.** The reader asks KV for `state` with `cacheTtl: 30` (the
+shortest KV allows) and reuses its own reading for 5 seconds. Cloudflare's documentation, as the
+design read it on 2026-12-29, says a write shows "usually immediately" where it lands and
+elsewhere within "up to 60 seconds" or the `cacheTtl`, and in general "up to 60 seconds or
+more". Plan on a minute or two. It was not measured: no store exists yet, and the local KV does
+not model the delay.
+
+**Probed before it was built on (2026-12-29).** `@openfeature/server-sdk` 1.23.0 with
+`@openfeature/core` 1.12.0, behind this provider, ran in workerd under `npx wrangler@4.152.0 dev
+--local` with a local KV namespace: nothing stored, a dependency held off, both on, a wrong
+type, an undeclared name, an unreadable state and a missing binding each answered as the table
+says. The SDK imports `async_hooks` and `node:events`, so the Worker sets `"compatibility_flags":
+["nodejs_compat"]`: with compatibility date 2024-01-01 and no flag the build failed on
+`async_hooks`; with 2026-10-10 it ran with and without the flag. What it costs in the bundle, by
+wrangler's `Total Upload` line for the same Worker with and without the SDK:
+
+| | plain | `--minify` |
+|---|---|---|
+| with the SDK | 53.28 KiB, gzip 11.39 KiB | 25.77 KiB, gzip 7.67 KiB |
+| the provider called directly | 7.76 KiB, gzip 2.80 KiB | 3.98 KiB, gzip 1.90 KiB |
+| the SDK's share | about 45.5 KiB, gzip 8.6 KiB | about 21.8 KiB, gzip 5.8 KiB |
+
+Not shown by the probe: a deployed Worker; KV's edge caching (the local one does not model it);
+a Worker built by OpenNext; a store call that throws (covered by a unit test with a fake store).
+`test/flags-provider.test.mjs` runs the provider behind the real SDK in CI, under Node.
+
+**A Python Worker** follows the same contract through the OpenFeature Python SDK
+(`openfeature-sdk`): a provider whose boolean resolution reads the one key `state` from the
+`FLAGS` binding as JSON with a cache of 30 seconds, treats only `"on": true` as on, serves a
+switch as off unless this build's `flags.json` declares it and every switch it depends on reads
+as on, returns a value and never an error for a boolean read, and on a store it cannot read
+serves the last state that running copy read, else all off. It is not implemented here, and
+whether `openfeature-sdk` loads in a Python Worker was not tried: the first app that needs it
+writes it, with the table above as its tests.
+
+**A page.** A switch that changes what a page shows is read in the Worker that serves the page
+or its data; the reader has no browser half. Nothing here adds a route: an app reads a switch
+inside the paths it already serves.
+
+### Turning a switch
+
+```sh
+portfolio-app flags status --env <env>
+portfolio-app flags on  --env <env> --flag <name>… --by <name> [--word "<the owner's words>"]
+portfolio-app flags off --env <env> --flag <name>… --by <name>
+                        [--word "<the owner's words>" | --broken "<what broke>" --seen <what showed it>]
+                        [--with-dependants]
+portfolio-app flags log --env <env> [--entry <id>]
+```
+
+They run in a clone of the app, read the deploy token as `status` does, and take `--repo` when
+the clone has no GitHub origin. `--by` (or `PORTFOLIO_APP_OPERATOR`) is the operator's name; an
+email address is refused.
+
+| command | environment | it requires | besides the write |
+|---|---|---|---|
+| on or off | pre-prod | nothing but `--by` | records who and when |
+| **on** | live | `--word`, the owner's words for it, quoted; every switch it depends on is on, or named in the same command; every other switch that would go on with it is named too; the commit live runs declares the switch | records the words, who, when and the commit live was running |
+| **off**, ordinary | live | `--word` | refuses while a switch that depends on it is stored as on, unless that one is named too or `--with-dependants` is passed |
+| **off**, emergency | live | `--broken` and `--seen`, no word | switches off every switch that depends on it in the same write; marks a report as owed; prints the after-report |
+
+- `--broken` and `--seen` are refused for `on`. There is no way to turn a switch on in live
+  without typing the owner's words. One sentence from the owner may cover a release and several
+  switches; every switch is named, and the same words are recorded against each command.
+- A dependency that is off is never turned on for the caller. On live every switch that goes on
+  is one the owner named. That is judged by what is served, before and after: a switch that is
+  stored as on but held off by a dependency would come back on with that dependency, so the
+  command refuses until it is named too, or switched off. The word it once had does not carry
+  over. On pre-prod nothing needs naming, and the plan and the log show each one that comes back.
+- The plan and the log entry list every switch whose served state changes. "Switches on", in the
+  output and the after-report, is what the running commit serves; when that commit or its
+  `flags.json` cannot be read, the list is of what is stored as on and says so.
+- A switch goes on only when the tool can read which commit the environment runs (every Worker
+  on one tagged commit) and that commit's `flags.json` (from the clone: `git fetch` first)
+  declares it. A switch-off is never held up by that: it uses the clone's `flags.json` if it must.
+- A switch that the running commit removed while keeping its feature (`"settled": "on"`) cannot be
+  switched off: the feature is always on in that code. `flags off` refuses and writes nothing. If
+  the feature is broken, roll the release back, or release a commit without it.
+- Whether something is broken is the owner's two questions: could someone do or see this
+  correctly before and cannot now; or has something become visible or been sent that must not
+  be. Yes to either: switch it off now and report after. Unfinished-looking, slow or disliked
+  is not broken, and waits for the owner's word.
+- One command is one write: the log entry, the state and the release notes go to the store in
+  one request, and the state is read back. If the store answers with other switches on than
+  were written, the command says so and exits 1.
+
+The after-report says, in order: what was switched off and when; what was seen; what else went
+off with it; which commit live runs and which switches are on; what was not touched; the exact
+command that puts it back, which needs the owner's word; what happens next.
+`flags log --env production --entry <id>` prints it again. In an emergency the dependants go off
+with the switch. When the running commit's `flags.json` has a faulty entry, a switch-off still
+goes through and says so first: a dependant with a faulty entry is not found by it.
+
+Flips are run from the fleet's machine. A job that declares the `preprod` or `production`
+environment makes a GitHub deployment record, and the release gate reads the newest one, so a
+flip must not run in such a job (the same reason `status` and `rollback` do not, above).
+
+Honest limits. The tool records what the operator typed; it cannot prove the owner said it. Two
+operators flipping in the same second can overwrite each other's state (each log entry is kept).
+
+### `flags report`: what the owner reads before a release
+
+```sh
+portfolio-app flags report [--repo <owner/name>] [--clone <dir>]
+```
+
+It reads only: the commit each environment runs, the release gate for pre-prod's commit, the
+`flags.json` of each commit, both stores, and live's log. It prints plain text for the
+ready-for-release message:
+
+```
+owner/demo: what a release would do. Read 2027-01-20 12:00 UTC.
+
+Pre-prod is running   bbbbbbb   deployed 2027-01-20 09:10 UTC
+                      release gate: passes
+Live is running       aaaaaaa   deployed 2027-01-12 18:02 UTC
+
+A release would move live from aaaaaaa to bbbbbbb. 2 merged changes:
+    - open every seat's MP page
+    - add attendance figures behind a switch
+  Everything in that list that is not behind a switch below goes live with the release.
+
+Features behind a switch
+  Feature               What a visitor will see                       Pre-prod   Live now   After this release
+  bill-search           A search box on each state's bill list.       OFF        -          OFF                  code arrives, stays off
+  mp-attendance         Each MP's attendance figures on their page.   ON         OFF        OFF                  code is already live, switched off
+  mp-attendance-chart   Those figures as a chart.                     ON         OFF        OFF                  code is already live, switched off
+
+The release turns nothing on. To turn a feature on in live, name it.
+  Can be turned on after this release:   mp-attendance; mp-attendance-chart (only together with, or after, mp-attendance)
+  Cannot be turned on yet:               bill-search (off in pre-prod, so it has not been judged)
+Since the last release:                  no emergency switch-off
+Candidates for removal (the owner decides; the tool removes nothing): none
+Look here (pre-prod):
+    mp-attendance: https://preprod.<domain>/elections/india/mp/
+```
+
+"After this release" is live's own stored states read against the new commit's `flags.json`. A
+release flips no switch, but it can still change what is on, and the view says so with a warning:
+
+- `WOULD GO ON`: the feature is not on in live now and would be after the release. Its switch is
+  still stored as on there (live was rolled back past its code, or the new commit drops the
+  dependency that held it off), or the new commit removes the switch and keeps the feature. ON
+  in live needs the owner's word, so such a release runs only if the owner's words name the
+  feature. "The release turns nothing on" is printed only when there is no such row;
+- `WOULD GO OFF`: a switch that is on in live gains a dependency that is off there.
+
+A switch whose turn-on would bring a held one back on is listed with that one, because both must
+be named. When the clone does not have the commit an environment runs (`git fetch`, then run it
+again), or that commit's `flags.json` does not pass `flags check`, the view says so and describes
+no release. The merged changes are the first-parent commit subjects between the two commits, from the clone.
+
+**Candidates for removal** are listed, never acted on: a switch on in live for 14 days without a
+switch-off, and a switch off in both places for 30 days. Removing a switch is a pull request
+that takes the wrapping out of the code and moves the entry to `retired`, and it happens only
+on the owner's word.
+
+### The release record and the release-notes page
+
+After `release.yml` has finished and live runs the commit:
+
+```sh
+portfolio-app flags release --env production --sha <commit> --by <name> --word "<the owner's words>" \
+    [--note "<one approved line for a change that has no switch>"…] [--flag <name>…]
+```
+
+It refuses unless every live Worker runs that commit. It records, in one log entry, the commit,
+the approved notes and the switches turned on with the release (each named, each under the
+rules of `flags on`), and updates the release notes. What was served under the release recorded
+before it is compared with what is served now, so a feature that the release itself turned on in
+live (`WOULD GO ON` in the view) must be named with `--flag` too, one whose switch was removed
+included; the command refuses until it is, or until it is switched off (or, when its switch was removed, until
+the release is rolled back). `--env preprod` does the same for
+pre-prod's store without a word, so the owner can read the notes on pre-prod before saying yes.
+
+**After a rollback**, once live runs the older commit:
+
+```sh
+portfolio-app flags rolled-back --env production --to <commit> --by <name> \
+    [--word "<the owner's words>" [--flag <name>…] | --broken "<what broke>" --seen <what showed it>]
+```
+
+It rolls nothing back; it records that an earlier release is live again. The notes recorded for
+every release after it are withdrawn: they leave the public document in the same write and stay
+in the release record, marked with when and why. They are served again only if the release they
+belong to is itself recorded as live again with `flags release`; a new release that contains the
+same change gives its note again. "After" is the order in which releases were first recorded, not
+git's. A commit the record has never seen is refused, so record the release that is live when an
+app gets its store. A switch that goes on because the older code is back must be named, as in a
+release, or switched off first; `--flag` needs the owner's words. When the older commit is still
+the one recorded as live, because the release that went away was never recorded, there is nothing
+to record, and `--flag` is refused: use `flags on`.
+
+**One wrong note** is withdrawn by itself, with a reason, and logged like a flip:
+
+```sh
+portfolio-app flags withdraw-note --env <env> --note "<the note, word for word>" --reason "<why>" --by <name>
+```
+
+It stays in the record and does not come back when its release is recorded again. Its replacement
+is a new `--note` on `flags release` for the commit that is live, approved like any other. A
+feature's line is not such a note: it comes from `flags.json` and goes with its switch.
+
+```sh
+portfolio-app flags notes --env <env>     # what the page serves
+```
+
+When the running commit or its `flags.json` cannot be read, it says so on stderr, because the
+page may then differ.
+
+```json
+{
+  "entries": [
+    { "date": "2027-01-20", "note": "MP pages open for every seat." },
+    { "date": "2027-01-20", "note": "MP pages now show attendance figures." }
+  ],
+  "updated": "2027-01-20T12:00:00Z"
+}
+```
+
+What is in it, and what never is:
+
+- a release's approved `--note` lines, from the day they were recorded, until they are withdrawn;
+- for each switch that is **on in live**, its `release_note`, from the day it was turned on. The
+  lines are worked out again from the store and the running commit's `flags.json` at every flip
+  and every `flags release`, so a feature that was held off, or rolled back, and is on again has
+  its line again. When the running commit cannot be read, a switch-off takes away its own lines
+  and touches no other;
+- a switch that is off in live, or whose code is not yet released, does not appear: not its
+  name, not its description, not its note. A switch that is switched off, for any reason, loses
+  its line in the same write. `test/flags.test.mjs` and `test/flags-provider.test.mjs` hold this;
+- no switch is named in what is served, not even one that is on;
+- a retired switch keeps its line while the running commit lists it with the feature kept
+  (`"settled": "on"`), and loses it when the feature was scratched. After a rollback to a commit
+  that still declares the switch, the switch decides again. `retired` holds no `release_note`,
+  so a feature that had no line when its switch was removed gets one only as a `--note`.
+
+It is filtered twice: when the tool writes the document, and again when it is served, where a
+feature's line is shown only while its switch reads as on in that running copy, or that build
+lists it as retired with the feature kept. So a state
+changed outside the tool cannot leave a line behind.
+
+**The page an app adds.** One route under the app's own path, for example
+`/elections/release-notes/`, public like the rest of a public app, served by the app's Worker
+from `await provider.releaseNotes()` (the provider object `createFlagsProvider` returned). It
+never reads the log. No site-wide route is added, and the page in pre-prod shows pre-prod's
+notes behind pre-prod's sign-in. The page itself is the app's to write; election atlas is first.
+
+### What is not built yet
+
+Parts of the approved design that this version leaves out, so nobody relies on them:
+
+- **A recorded check before a live turn-on.** The design has a pre-prod deploy job record that
+  its hosted checks passed under the states live will have, the release gate require that
+  record, and a live turn-on require one for that switch. None of that exists: `release-gate`
+  has its three rules, and `flags on --env production` requires the owner's words, the
+  dependencies and the declaration only. Until it does, the fleet checks pre-prod with the
+  switch on before asking for the word.
+- **The per-request override** by which a hosted check asks pre-prod for "as live will be".
+- **`rollback`'s part**: it takes no `--broken`/`--seen`, prints no after-report, does not switch
+  off what was turned on since the version it returns to, and does not record itself. After a
+  rollback, run `flags status --env production`, switch off, as an emergency, any switch whose
+  feature the older code does not finish, then run `flags rolled-back`. Until that is run, the
+  notes of the release that went away are still served.
+- **A reader for pages and for Python**, and a command that copies the reader into an app or
+  checks an app's copy against this one.
+- **The `Flag:` line** of a pull request, and any check of it.
 
 ## One-time machine setup
 
@@ -847,7 +1389,7 @@ and its value is never written to a file, a log line or the plan output.
 | service | account | token | used for |
 |---|---|---|---|
 | `portfolio-app` | `cloudflare-setup-token` | broad setup token; permissions below | Cloudflare API calls from this machine only |
-| `portfolio-app` | `cloudflare-deploy-token` | the narrow deploy token the sub-apps' CI deploys with | sent to GitHub as `CLOUDFLARE_API_TOKEN`; and, on this machine, the pre-prod commands that read, migrate, set a pre-prod Worker's secrets or roll back |
+| `portfolio-app` | `cloudflare-deploy-token` | the narrow deploy token the sub-apps' CI deploys with | sent to GitHub as `CLOUDFLARE_API_TOKEN`; and, on this machine, the pre-prod commands that read, migrate, set a pre-prod Worker's secrets or roll back, and the `flags` commands. For an app with switches it also needs `Workers KV Storage: Edit`: the `flags` commands write the store with it, and it deploys Workers that bind the store |
 | `portfolio-app` | `preprod-checks-client-id`, `preprod-checks-client-secret` | the pre-prod service token's two values | written by `bootstrap-site --env preprod --apply`; sent to a repo's `preprod` environment as `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET` |
 
 The setup token's permissions, as the Cloudflare dashboard names them. Some reads name a missing
@@ -866,6 +1408,7 @@ after fixing the token resumes safely, since every step only fills in what is mi
 | Zone · Zone · Read, on the site's zone | `--public`: finding the zone id for the routes |
 | Zone · Workers Routes · Edit, on the site's zone | `--public`: listing, creating and replacing (deleting the old pair of) the route |
 | Account · Workers Scripts · Read | `--public`: checking the Worker is deployed before routing to it |
+| Account · Workers KV Storage · Edit | `bootstrap --flags-only`, and any `bootstrap` of a repo with a `flags.json`: finding and creating the app's switch store. Without it the plan shows a `✗` naming this permission and this token |
 | Account · Access: Service Tokens · Edit | `bootstrap-site --env preprod`: listing and creating the service token. A token that lacks it can pass the plan and be refused at `--apply`: see "Run for real, reported by the operator" under the pre-prod research notes |
 
 Create each once (the `-w` with no value makes `security` prompt for it, so it stays out of
@@ -1219,3 +1762,35 @@ services accept them.
 - That each app's own `access_check.py` and `check-access --env production` agree: the three
   rules were written from those scripts' intent and pass on the live layout, but were not
   compared with the scripts case by case.
+
+### Feature switches (read and probed 2026-12-29)
+
+- **Workers KV through the API** (the API reference, read 2026-12-29). `GET` and `POST
+  /accounts/{id}/storage/kv/namespaces` list and create a namespace (`{ id, title }`; `per_page`
+  up to 1000; a taken title is a 400). `GET …/namespaces/{ns}/values/{key}` returns the raw
+  value, not the usual envelope. `PUT …/namespaces/{ns}/bulk` takes `[{ key, value }]`, up to
+  10,000 pairs, and answers `{ successful_key_count, unsuccessful_keys }`; the tool writes a
+  flip's log entry, state and notes in one such request and fails when any key is listed as
+  unsuccessful. `GET …/namespaces/{ns}/keys?prefix=` lists names, 1000 a page, by cursor. The
+  page for the value read does not say what a missing key answers; the tool takes a 404 to mean
+  "not stored", which is how the API has answered elsewhere and is not verified against this
+  account.
+- **The permission's name.** The dashboard's token permission is "Workers KV Storage", with
+  Read and Edit; the API reference calls the same thing "Workers KV Storage Write". The tool
+  prints `Workers KV Storage: Edit`. The namespace list accepts a token with Read, so the plan
+  cannot tell Read from Edit on the deploy token.
+- **KV limits that matter here** (the limits page): one write a second to the same key, so two
+  flips of one app in one second can collide; a value up to 25 MiB; `cacheTtl` at least 30
+  seconds. What status a too-fast write gets is not stated there.
+- **Nothing was created or written on the account.** No store exists yet; the supervisor
+  creates them with the owner's approval. So every key-value answer in the tests is written
+  from the reference, not recorded, and these are unverified against the live API: the 404 for
+  a missing key, the shape of the bulk answer, and that the deploy token may write once it has
+  the permission.
+- **GitHub environments** (`gh api`, read-only, on `election-atlas` and `site-themes`,
+  2026-12-29): an environment restricted to `main` reads as `deployment_branch_policy:
+  { protected_branches: false, custom_branch_policies: true }`, a `protection_rules` entry of
+  type `branch_policy`, and `…/deployment-branch-policies` listing one `{ name: "main", type:
+  "branch" }`. The calls that set it (`PUT …/environments/{env}`, `POST
+  …/deployment-branch-policies`) are from the REST reference and were not run.
+- **The OpenFeature SDK in workerd**: see [The reader](#the-reader-an-openfeature-provider).

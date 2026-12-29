@@ -7,7 +7,7 @@
   "main": "lib/index.js",
   "bin": { "portfolio-app": "skills/portfolio-app/scripts/portfolio-app.mjs" },
   "exports": { ".": "./lib/index.js", "./package.json": "./package.json" },
-  "files": ["lib", "skills", "plugin.json", ".claude-plugin/plugin.json", "cordis.patch.yml", "README.md"],
+  "files": ["lib", "skills", "docs", "plugin.json", ".claude-plugin/plugin.json", "cordis.patch.yml", "README.md"],
   "scripts": { "test": "node --test test/*.test.mjs" },
   "engines": { "node": ">=20", "dsh": ">=0.1.0-rc.6" },
   "repository": { "type": "git", "url": "git+https://github.com/akshaydev17-portfolio-apps/my-skills-package.git",
