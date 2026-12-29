@@ -1798,10 +1798,11 @@ read of the tables that have a free-text column.
 
 `seed` and `migrate` print no figure about the data from the first version cut after `v5.0.0`
 ([What `seed` and `migrate` print](#what-seed-and-migrate-print-no-figure-about-the-data)). By
-the letter of RELEASING.md's rule that is a patch: the command line gains nothing, no action
-input is added, removed or renamed, and no command refuses more or needs more. Printed lines did
-change, which that rule does not count. The owner sets the number when the version is cut. What
-changes is what the two commands print:
+the letter of RELEASING.md's rule that change alone is a patch: the command line gains nothing, no
+action input is added, removed or renamed, and no command refuses more or needs more. Printed
+lines did change, which that rule does not count. A version that also holds the Workers step is a
+major one ([below](#moving-an-app-from-version-5-to-the-next-major-version)). The owner sets the
+number when the version is cut. What changes is what the two commands print:
 
 | up to `v5.0.0` | from the version after `v5.0.0` |
 |---|---|
