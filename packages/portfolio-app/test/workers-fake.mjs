@@ -6,7 +6,7 @@
 // Worker, by endpoint; each read (or write) takes the next one, and when a list is used up the
 // truth is answered:
 //   { services: [false, true, false], workers: [false], subdomain: [], writes: [false], list: [false],
-//     deployments: [false] }
+//     deployments: [false], versions: [false] }
 // `false` is "This Worker does not exist" (404, error 10007) whatever the truth, `true` is
 // found, "down" is a 500. `state.lagOnCreate` is the same shape, given to every Worker an
 // upload creates, so the lag starts when the Worker is made.
@@ -119,7 +119,7 @@ export async function answerWorkers(state, method, path, init = {}) {
   // A Worker's deployments and versions, for an account modelled by helpers.mjs alone (preprod-helpers.mjs answers its own).
   const served = record ?? DEPLOYED;
   if (sub === "deployments" && method === "GET") return read(name, "deployments", () => ({ deployments: served.deployments }));
-  if (sub === "versions" && !id && method === "GET") return exists(state, name) ? found({ items: served.versions }) : notFound();
+  if (sub === "versions" && !id && method === "GET") return read(name, "versions", () => ({ items: served.versions }));
   if (sub === "versions" && id && method === "GET") {
     const version = record?.versions.find((v) => v.id === id);
     return version ? found(version) : notFound();

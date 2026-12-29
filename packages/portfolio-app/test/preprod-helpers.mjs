@@ -122,6 +122,7 @@ export function preprodFetch(state) {
         if (state.blindAfterDeploy) state.deploymentsUnreadable = true;
         return json(200, okBody(made));
       }
+      if (area === "versions" && !id && method === "GET" && state.workerLag?.[name]?.versions?.shift() === false) return json(recorded.missingWorker.status, clone(recorded.missingWorker.body));
       if (area === "versions" && !id && method === "GET") return json(200, { ...clone(recorded.versions), result: { items: found.versions } });
       if (area === "versions" && id && method === "GET") {
         const version = found.versions.find((v) => v.id === id);

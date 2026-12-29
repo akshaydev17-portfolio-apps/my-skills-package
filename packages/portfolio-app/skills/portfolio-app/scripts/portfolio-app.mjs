@@ -1254,7 +1254,7 @@ async function planLiveWorkersStep(values, deps, { cloneDir, config, actions: pl
       // The route step saw the Worker in the account's list, which is no evidence that the app is deployed.
       if (!found || found.unread || found.serves === "deploy") continue;
       Object.assign(route, { state: "info", later: true, ownRoute: false,
-        summary: `Worker "${route.script}" ${found.serves === "placeholder" ? "is still the placeholder bootstrap created" : found.serves === "unlisted" ? "serves a version that cannot be told from the placeholder" : "has no deploy that Cloudflare reports"}, and a route can only name a deployed Worker — re-run with --public after its first deploy to add ${route.pattern}` });
+        summary: `Worker "${route.script}" ${found.serves === "placeholder" ? "is still the placeholder bootstrap created" : found.serves === "unlisted" ? "serves a version that cannot be told from the placeholder" : "has no deploy the tool can confirm"}, and a route can only name a deployed Worker — re-run with --public after its first deploy to add ${route.pattern}` });
     }
   }
   return { actions, deployCf: lazyDeployCf };

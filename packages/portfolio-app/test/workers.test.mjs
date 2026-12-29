@@ -232,12 +232,14 @@ const PLACEHOLDER_VERSION = { id: "p", number: 1, annotations: { "workers/messag
 const secretVersion = (id) => ({ id, number: 2, annotations: { "workers/triggered_by": "secret" } });
 const ON = { enabled: true, previews_enabled: true };
 const OFF = { enabled: false, previews_enabled: false };
-/** `cf` whose list of a Worker's versions holds the `n` newest only, as Cloudflare's holds the 100 newest only. */
-const listingOnly = (cf, n) => ({ ...cf, fetch: async (url, init) => {
+/** `n` deploys newer than the ones a test is about. */
+const newer = (n) => Array.from({ length: n }, (_, i) => workerVersion(`new-${i}`, SHA_B));
+/** `cf` whose list of a Worker's versions holds the 100 newest only, as Cloudflare's does. */
+const listingNewest = (cf) => ({ ...cf, fetch: async (url, init) => {
   const res = await cf.fetch(url, init);
   if (!/\/versions$/.test(new URL(url).pathname)) return res;
   const body = await res.json();
-  return { ...res, json: async () => ({ ...body, result: { ...body.result, items: body.result.items.slice(0, n) } }) };
+  return { ...res, json: async () => (body.result ? { ...body, result: { ...body.result, items: body.result.items.slice(0, 100) } } : body) };
 } });
 
 test("what a Worker serves is read from its serving version, and a version made by a secret change counts as the one before it", async () => {
@@ -251,18 +253,22 @@ test("what a Worker serves is read from its serving version, and a version made 
     ["a version uploaded but not serving", [deployed, PLACEHOLDER_VERSION], { deployed: "p" }, "placeholder"],
     ["a gradual deployment of a real version", [deployed, PLACEHOLDER_VERSION], { deployed: ["p", "d"] }, "deploy"],
     ["no deployment", [PLACEHOLDER_VERSION], { deployed: null }, "unread"],
-    ["a serving version Cloudflare neither lists nor has", [PLACEHOLDER_VERSION], { deployed: "gone" }, "unlisted"],
+    // Fewer than 100 listed are all there are, so one that is missing is an answer that may still change.
+    ["a short list without the serving version", [PLACEHOLDER_VERSION], { deployed: "gone" }, "unread"],
+    ["an empty list", [], { deployed: "gone" }, "unread"],
+    ["a list of 99 without the serving version", newer(99), { deployed: "gone" }, "unread"],
+    ["a short list that ends in secret changes", [secretVersion("s2"), secretVersion("s1")], {}, "unread"],
+    ["a full list without the serving version, which cannot be read by its id", newer(100), { deployed: "gone" }, "unlisted"],
     // Cloudflare lists the newest versions only. A Worker rolled back a long way serves one the list no longer reaches.
-    ["a deploy the list no longer reaches, read by its id", [workerVersion("new", SHA_B), deployed], { deployed: "d", listed: 1 }, "deploy"],
-    ["the placeholder the list no longer reaches, read by its id", [workerVersion("new", SHA_B), PLACEHOLDER_VERSION], { deployed: "p", listed: 1 }, "placeholder"],
-    ["a secret change the list no longer reaches", [workerVersion("new", SHA_B), secretVersion("s"), deployed], { deployed: "s", listed: 1 }, "unlisted"],
-    ["a secret change whose earlier versions the list does not reach", [secretVersion("s2"), secretVersion("s1"), PLACEHOLDER_VERSION], { listed: 2 }, "unlisted"],
+    ["a deploy the list no longer reaches, read by its id", [...newer(100), deployed], { deployed: "d" }, "deploy"],
+    ["the placeholder the list no longer reaches, read by its id", [...newer(100), PLACEHOLDER_VERSION], { deployed: "p" }, "placeholder"],
+    ["a secret change the list no longer reaches", [...newer(100), secretVersion("s"), deployed], { deployed: "s" }, "unlisted"],
+    ["a secret change whose earlier versions the list does not reach", [...Array.from({ length: 100 }, (_, i) => secretVersion(`s-${i}`)), PLACEHOLDER_VERSION], {}, "unlisted"],
     ["a gradual deployment of a real version and one that cannot be found", [deployed, PLACEHOLDER_VERSION], { deployed: ["gone", "d"] }, "deploy"],
   ]) {
     const a = account();
-    const { listed, ...given } = options;
-    a.site.workers[NAME] = worker(versions, given);
-    assert.equal(await workerServes(listed ? listingOnly(a.cf, listed) : a.cf, NAME), expected, what);
+    a.site.workers[NAME] = worker(versions, options);
+    assert.equal(await workerServes(listingNewest(a.cf), NAME), expected, what);
   }
   assert.equal(await workerServes(account().cf, NAME), "unread", "no such Worker");
 });
@@ -307,15 +313,44 @@ test("a placeholder that the app deploys over between the plan and the apply kee
   assert.deepEqual(a.site.workers[NAME].subdomain, ON);
 });
 
-test("a Worker Cloudflare reports no deployment of is waited for, sent nothing, and fails the run after five minutes with the reason", async () => {
+const UNREAD = "Cloudflare reports no deployment of the Worker yet, or its list of versions does not yet hold the version the Worker serves (for one made by a secret change, the version before it too), so the tool cannot tell a placeholder from a real deploy";
+
+test("a versions list Cloudflare answers with 'no such Worker' is its lag: the plan shows a wait, not a conflict, and the wait rides it out", async () => {
   const a = account();
-  a.site.workers[NAME] = { ...worker([PLACEHOLDER_VERSION], { deployed: null }), subdomain: { ...ON } };
+  a.site.workers[NAME] = { ...worker([PLACEHOLDER_VERSION]), subdomain: { ...ON } };
+  a.site.workerLag = { [NAME]: { versions: [false, false] } };
+  const [action] = await plan(a);
+  assert.deepEqual([action.state, action.wait, action.serves], ["warn", true, "unread"]);
+  const c = clock();
+  assert.deepEqual(await apply(a, action, c), { created: false });
+  assert.equal(c.sleeps.length, 9, "five rounds, the versions list still lagging, and five more");
+  assert.deepEqual(a.site.workers[NAME].subdomain, OFF);
+  assert.deepEqual(workerUploads(a.site), []);
+
+  // The same right after a create whose first workers.dev write Cloudflare did not take.
+  const b = account();
+  b.site.lagOnCreate = { writes: [false], versions: [false] };
+  const [create] = await plan(b);
+  assert.deepEqual(await apply(b, create), { created: true });
+  assert.deepEqual(b.site.workers[NAME].subdomain, OFF);
+});
+
+for (const [what, record] of [
+  ["Cloudflare reports no deployment of", () => worker([PLACEHOLDER_VERSION], { deployed: null })],
+  ["that serves a version a short list does not hold", () => worker([PLACEHOLDER_VERSION], { deployed: "gone" })],
+]) test(`a Worker ${what} is waited for, sent nothing, and fails the run after five minutes with the reason`, async () => {
+  const a = account();
+  a.site.workers[NAME] = { ...record(), subdomain: { ...ON } };
   const [action] = await plan(a);
   assert.deepEqual([action.state, action.wait], ["warn", true]);
-  assert.equal(action.summary, `Worker "${NAME}" exists, but Cloudflare reports no deployment of it yet, so it cannot be told whether it is a placeholder or a real deploy — --apply uploads nothing and waits, for at most 300.0 s, until it does`);
+  assert.equal(action.summary, `Worker "${NAME}" exists, but ${UNREAD} — --apply uploads nothing and waits, for at most 300.0 s, until it can`);
   const c = clock();
   const started = c.now();
-  await assert.rejects(apply(a, action, c), /within 300\.0 s \(101 rounds asked; .*; Cloudflare reported no deployment of the Worker, so the tool could not tell a placeholder from a real deploy and wrote no setting of it\)\. Nothing was uploaded\./);
+  await assert.rejects(apply(a, action, c), (err) => {
+    assert.match(err.message, /^Cloudflare did not report Worker "demo-backend-preprod" on every endpoint a deploy asks, 5 rounds in a row, and what it serves, within 300\.0 s \(101 rounds asked; /);
+    assert.ok(err.message.includes(`; ${UNREAD}, and it wrote no setting of the Worker). Nothing was uploaded.`), err.message);
+    return true;
+  });
   assert.equal(c.now() - started, WORKER_WAIT.timeoutMs);
   assert.deepEqual(a.http.calls.filter(isWrite.http), []);
 });
@@ -325,9 +360,9 @@ const UNLISTED = `Worker "${NAME}" exists, but the version it serves is not amon
   "If the app is deployed there, deploy it again (its newest version then serves and is listed) and run this command again; " +
   "if you do not know what it serves, look at the Worker's deployments in the Cloudflare dashboard first";
 
-test("a Worker whose serving version cannot be found is a conflict in the plan, with the reason and what to do: nothing waits and nothing is written", async () => {
+test("a Worker whose serving version is not among 100 listed and cannot be read is a conflict in the plan, with the reason and what to do: nothing waits and nothing is written", async () => {
   const a = account();
-  a.site.workers[NAME] = { ...worker([deployedWorker().versions[0]], { deployed: "gone" }), subdomain: { ...ON } };
+  a.site.workers[NAME] = { ...worker(newer(100), { deployed: "gone" }), subdomain: { ...ON } };
   const [action] = await plan(a);
   assert.deepEqual([action.state, action.wait, action.unlisted], ["conflict", undefined, true]);
   assert.equal(action.summary, UNLISTED);
@@ -335,7 +370,7 @@ test("a Worker whose serving version cannot be found is a conflict in the plan, 
 
   // The whole command: exit 2 before anything is applied, and it does not sleep once.
   const world = twoWorkerWorld();
-  world.site.workers["demo-backend-preprod"] = { ...worker([deployedWorker().versions[0]], { deployed: "gone" }), subdomain: { ...ON } };
+  world.site.workers["demo-backend-preprod"] = { ...worker(newer(100), { deployed: "gone" }), subdomain: { ...ON } };
   let slept = 0;
   const out = [];
   const http = preprodFetch(world.site);
@@ -353,7 +388,7 @@ test("a Worker whose serving version stops being findable after the plan ends th
   a.site.workers[NAME] = { ...worker([PLACEHOLDER_VERSION]), subdomain: { ...ON } };
   const [action] = await plan(a);
   assert.deepEqual([action.state, action.wait], ["ok", true]);
-  a.site.workers[NAME] = { ...worker([deployedWorker().versions[0]], { deployed: "gone" }), subdomain: { ...ON } };
+  a.site.workers[NAME] = { ...worker(newer(100), { deployed: "gone" }), subdomain: { ...ON } };
   const c = clock();
   await assert.rejects(apply(a, action, c), (err) => err.message === UNLISTED);
   assert.equal(c.sleeps.length, 4, "the five rounds that show the Worker is there, and no more");
@@ -851,7 +886,7 @@ test("a public app's route is not attached to a Worker that is still the placeho
   world.site.workerLag = { "election-atlas": { workers: [false], deployments: [false] } };
   const lagging = await publicBootstrap("--apply");
   assert.equal(lagging.code, 0, lagging.out);
-  assert.match(lagging.out, /· Worker "election-atlas" has no deploy that Cloudflare reports, and a route can only name a deployed Worker/);
+  assert.match(lagging.out, /· Worker "election-atlas" has no deploy the tool can confirm, and a route can only name a deployed Worker/);
   assert.deepEqual(world.site.routes.map((r) => r.script), ["home-site"], "still no route");
   assert.equal(workerUploads(world.site).length, 1);
 

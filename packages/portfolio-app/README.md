@@ -737,7 +737,7 @@ is not a fix.
   and reads only as a fallback on a first deploy). The Worker counts as reported after
   **5 rounds in a row** in which all three found it, because the answers can alternate for a
   while. A not-found answer, or a request Cloudflare fails to answer, starts the count again,
-  and so does a Worker of which Cloudflare reports no deployment yet.
+  and so does a Worker of which Cloudflare does not say yet what it serves.
 - It gives up after **5 minutes** (300 s, or 101 rounds, whichever comes first) with exit 1,
   saying what each endpoint last answered. Nothing after the Workers step has run by then: no
   GitHub secret and no Worker secret is set in a pre-prod run. Run the same command again: a
@@ -779,8 +779,8 @@ of it. So the decision rests on reads:
 |---|---|---|
 | all three endpoints report it, and it serves a real deploy | `✓ exists … left exactly as it is` | nothing: no wait, no upload, no setting, not even the workers.dev one |
 | all three endpoints report it, and it still serves the placeholder | `✓ exists and still serves the placeholder` | uploads nothing; waits for the 5 rounds in a row; turns workers.dev and previews off if they are not |
-| all three endpoints report it, and no deployment of it | `! exists, but Cloudflare reports no deployment of it yet` | uploads nothing; waits until it does, for the 5 minutes at most, then as in the row that applies |
-| it exists, and the version it serves cannot be found | `✗` with the reason and what to do: a conflict, exit 2 | nothing: no wait, no upload, no setting, and nothing else of the run either |
+| all three endpoints report it, but there is no deployment of it, or the list of its versions is answered "no such Worker", or holds fewer than 100 without the version it serves (or the one a secret change was made on) | `! exists, but Cloudflare reports no deployment of the Worker yet, or its list of versions does not yet hold the version the Worker serves` | uploads nothing and writes no setting; waits until the tool can tell, for the 5 minutes at most, then as in the row that applies |
+| it exists, and the version it serves is not among 100 listed and cannot be read by its id, or was made by a secret change with nothing else before it in those 100 | `✗` with the reason and what to do: a conflict, exit 2 | nothing: no wait, no upload, no setting, and nothing else of the run either |
 | no endpoint reports it, and the account's list of Workers does not name it | `+ create …` | looks again, all four, immediately before the upload; uploads only if they still say no; then waits |
 | some endpoints report it, or only the list names it | `! exists, but Cloudflare does not report it everywhere yet` | uploads nothing; waits until all three report it; then turns workers.dev and previews off only on a placeholder |
 | a read fails (a server error, a refused token) | the run stops, or a conflict | nothing |
@@ -790,22 +790,27 @@ of it. So the decision rests on reads:
 versions (`…/versions`). A version whose message is the placeholder's is the placeholder. A
 version made by a secret change (`workers/triggered_by` is `secret`) may not keep that message,
 so it counts as what the version before it was. Any other version is a real deploy, and in a
-gradual deployment one such version is enough. When Cloudflare reports no deployment, the
-Worker does not count as deployed, no setting of it is written, and `--apply` waits for the
-deployment within the bounds above.
+gradual deployment one such version is enough.
 
-Cloudflare lists a Worker's 100 newest versions. A Worker that serves an older one (rolled
-back a long way) is read by that version's id, and is then a real deploy or the placeholder
-like any other. What is left is a serving version that cannot be told apart: Cloudflare
-neither lists it nor returns it by id, or it was made by a secret change and the versions
-before it are beyond the list. Waiting does not change that answer, so the tool does not wait:
-the plan shows a `✗` that says the Worker's serving version could not be found among the
-versions Cloudflare lists, that the tool therefore cannot tell a placeholder from a real
-deploy, and that nothing is written. It exits 2 before anything is applied. What to do: if
-the app is deployed there, deploy it again, after which its newest version serves and is
-listed, and run bootstrap again; if you do not know what the Worker serves, look at its
-deployments in the Cloudflare dashboard first. If the same thing turns up during a wait (the
-Worker changed after the plan), the wait stops at once with the same text.
+Cloudflare's answers may not say yet, because these reads can lag behind a create too: it
+reports no deployment, or answers the list of versions with "no such Worker", or lists fewer
+than 100 versions, which is all of them, without the one that serves or without the one a
+secret change was made on. Then the Worker does not count as deployed, no setting of it is
+written, and `--apply` waits, within the bounds above, until the answers agree.
+
+Cloudflare lists a Worker's 100 newest versions. When it lists 100, there may be older ones. A
+Worker that serves an older one (rolled back a long way) is read by that version's id, and is
+then a real deploy or the placeholder like any other. What is left is a serving version that
+cannot be told apart: it is not among the 100 and Cloudflare does not return it by id, or it
+was made by a secret change and the versions before it are beyond the list. Waiting does not
+change that answer, so the tool does not wait: the plan shows a `✗` that says the Worker's
+serving version could not be found among the versions Cloudflare lists, that the tool therefore
+cannot tell a placeholder from a real deploy, and that nothing is written. It exits 2 before
+anything is applied. What to do: if the app is deployed there, deploy it again, after which its
+newest version serves and is listed, and run bootstrap again; if you do not know what the
+Worker serves, look at its deployments in the Cloudflare dashboard first. If the same thing
+turns up during a wait (the Worker changed after the plan), the wait stops at once with the
+same text.
 
 `test/workers.test.mjs` holds the tests named `NEVER OVERWRITE`: a deployed Worker, one that
 appears between the plan and the apply, one reported in one place only, one named by the list
