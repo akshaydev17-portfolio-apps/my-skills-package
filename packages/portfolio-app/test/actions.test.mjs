@@ -75,6 +75,7 @@ test("each action hands its inputs to the command of its name: a bad value is re
     ["status", { env: "staging", ...CREDENTIALS }, /--env must be production or preprod, not "staging"/],
     ["release-gate", { sha: "abc1234", ...CREDENTIALS }, /--sha: "abc1234" is not a full 40-character commit sha/],
     ["release-gate", { sha: SHA_A, repo: "not a repo", ...CREDENTIALS }, /release-gate needs --repo <owner\/name>/],
+    ["release-gate", { sha: SHA_A, version: "1.0.0", ...CREDENTIALS }, /--version must be v and three numbers, as in v1\.0\.0, with nothing before or after: got "1\.0\.0"/],
     ["release-tag", { sha: "abc1234", version: "v1.0.0", ...CREDENTIALS }, /--sha: "abc1234" is not a full 40-character commit sha/],
     ["release-tag", { sha: SHA_A, version: "1.0.0", ...CREDENTIALS }, /--version must be v and three numbers, as in v1\.0\.0, with nothing before or after: got "1\.0\.0"/],
     ["release-tag", { sha: SHA_A, version: "v1.0.0", repo: "not a repo", wrangler: "t2.wrangler.jsonc", ...CREDENTIALS }, /release-tag needs --repo <owner\/name>/],
@@ -106,6 +107,10 @@ test("actions/seed is pre-prod only without being told, and release-gate takes t
   const gate = run("release-gate", { sha: "abc1234", ...CREDENTIALS });
   assert.equal(gate.inputs.repo, "owner/demo");
   assert.doesNotMatch(gate.stderr, /needs --repo/);
+  // The version is the release's, and an app that records none gives none: an empty input is no flag.
+  assert.equal(action("release-gate").inputs.version.required, false);
+  assert.equal(action("release-gate").runs.steps[0].env.INPUT_VERSION, "${{ inputs.version }}");
+  assert.doesNotMatch(run("release-gate", { sha: SHA_A, version: "", wrangler: "t2.wrangler.jsonc", ...CREDENTIALS }).stderr, /--version/);
 });
 
 test("actions/flags-record-check is pre-prod only without being told, and says where the checks ran by default", () => {

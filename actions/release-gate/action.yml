@@ -2,13 +2,16 @@
 # Inputs reach the tool as environment variables, never as text in the shell line.
 # The job needs Node 20 or newer on its PATH.
 name: portfolio-app release-gate
-description: "Pass only when the commit is on the default branch, GitHub's newest preprod deployment of it succeeded, and every pre-prod Worker is running it now."
+description: "Before a release, and before anything is deployed: pass only when the commit is on the default branch, GitHub's newest preprod deployment of it succeeded, every pre-prod Worker is running it now, and pre-prod's release record holds the commit under exactly the version the release is started with. It reads only."
 inputs:
   sha:
     description: "The full commit sha to release."
     required: true
+  version:
+    description: "The version the release is started with, as vX.Y.Z: the one pre-prod's release record holds this commit under (flags release --env preprod --version). Empty for an app that records no versions; refused as empty once live's record holds one."
+    required: false
   repo:
-    description: "owner/name of the app's repo."
+    description: "owner/name of the app's repo, which names its switch stores."
     required: false
     default: "${{ github.repository }}"
   clone:
@@ -35,6 +38,7 @@ runs:
       shell: bash
       env:
         INPUT_SHA: ${{ inputs.sha }}
+        INPUT_VERSION: ${{ inputs.version }}
         INPUT_REPO: ${{ inputs.repo }}
         INPUT_CLONE: ${{ inputs.clone }}
         INPUT_WRANGLER: ${{ inputs.wrangler }}

@@ -12,6 +12,7 @@ import assert from "node:assert/strict";
 import { fullSha, notRunning, planRollback, runningVersion, verifyDeploy } from "../skills/portfolio-app/scripts/lib/deploys.mjs";
 import { main } from "../skills/portfolio-app/scripts/portfolio-app.mjs";
 import { ACCOUNT, DEPLOY_TOKEN } from "./helpers.mjs";
+import { flagsFetch } from "./flags-helpers.mjs";
 import { SHA_A, SHA_B, cloneWith, fixtureText, isWrite, preprodFetch, preprodRun, preprodWorld, recorded, worker, workerVersion } from "./preprod-helpers.mjs";
 
 const REPO = "owner/demo";
@@ -73,7 +74,8 @@ function releasedWorld(sha = SHA_A) {
 const cloneDir = () => cloneWith({ "backend/wrangler.jsonc": BACK, "frontend/wrangler.jsonc": FRONT });
 
 async function cli(world, argv) {
-  const http = preprodFetch(world.site);
+  // With the key-value API on top: the release gate asks for the app's switch store, and this app has none.
+  const http = flagsFetch(world.site);
   const proc = preprodRun(world.local);
   const out = [];
   const code = await main([...argv, "--clone", cloneDir(), "--wrangler", "backend/wrangler.jsonc", "--wrangler", "frontend/wrangler.jsonc"],

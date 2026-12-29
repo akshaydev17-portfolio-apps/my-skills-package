@@ -11,12 +11,15 @@
 // also deployed at once was not observed). A Worker serving an untagged version reads as
 // "no commit tag", and the gate refuses it until the next tagged deploy.
 //
-// The release gate lets a commit go to prod only if all three hold, each read fresh:
+// The release gate's rules about the commit; it goes to prod only if all three hold, each read fresh:
 //   1. the commit is on the repo's default branch (GitHub compare)
 //   2. GitHub's newest `preprod` deployment record for that commit ended in success
 //   3. every pre-prod Worker of the app is running that commit right now
 // Rule 2 reads the newest record only, so it expects a deploy's jobs to run one after
 // another (`needs:`): then a failed job is the newest record, or stops the later ones.
+// `release-gate` and `flags report` add a fourth, about the version of the release; it reads the
+// release records and is written beside the rule it shares with `flags release`
+// (portfolio-app.mjs, askReleaseGate and versionGate).
 
 import { activeDeployment, deployWorkerVersion, getWorkerVersion, listWorkerVersions } from "./cloudflare.mjs";
 import { PREPROD } from "./env.mjs";
@@ -105,7 +108,7 @@ export function githubGate(run, repo, sha) {
   return checks;
 }
 
-/** All three gate rules: `{ ok, checks: [{ ok, reason }] }`. `workers` are the pre-prod Worker names. */
+/** The gate's three rules about the commit, not the one about the version: `{ ok, checks: [{ ok, reason }] }`. `workers` are the pre-prod Worker names. */
 export async function releaseGate({ cf, run }, { repo, sha, workers }) {
   const checks = githubGate(run, repo, sha);
   const cloudflare = await verifyDeploy(cf, workers, sha);
