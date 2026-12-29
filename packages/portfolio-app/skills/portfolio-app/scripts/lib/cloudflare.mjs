@@ -24,11 +24,16 @@
 
 const API = "https://api.cloudflare.com/client/v4";
 
+/** An API error names the path it failed on, and the path of an account call holds the account id: this is the message without it. */
+export const withoutAccount = (message) => String(message).replace(/\/accounts\/[0-9a-f]{32}/g, "/accounts/<account>");
+
 export async function cfRequest(cf, method, path, body) {
+  // A form (a Worker upload) is sent as it is: fetch writes its multipart Content-Type, boundary included.
+  const form = typeof FormData !== "undefined" && body instanceof FormData;
   const res = await cf.fetch(`${API}${path}`, {
     method,
-    headers: { Authorization: `Bearer ${cf.token}`, "Content-Type": "application/json" },
-    body: body === undefined ? undefined : JSON.stringify(body),
+    headers: { Authorization: `Bearer ${cf.token}`, ...(form ? {} : { "Content-Type": "application/json" }) },
+    body: body === undefined ? undefined : form ? body : JSON.stringify(body),
   });
   let json = null;
   try {
@@ -283,6 +288,58 @@ export async function listWorkerSecretNames(cf, script) {
 /** The value travels in the request body, and `cfRequest` never puts a body into an error. */
 export async function putWorkerSecret(cf, script, name, text) {
   await cfRequest(cf, "PUT", `${scriptPath(cf, script)}/secrets`, { name, text, type: "secret_text" });
+}
+
+// --- A Worker as a deploy reads it, and the upload that creates one ----------------------
+//
+// API shape (wrangler 4.177.0's source and Cloudflare's API reference, read 2026-12-29; README
+// "Research notes: a Worker that exists before its first deploy"):
+//   the three reads    `wrangler deploy` asks three endpoints about a Worker. It reads
+//                      GET /accounts/{id}/workers/services/{name} before it uploads (a Worker
+//                      "exists" when the answer has `default_environment.script`) and
+//                      GET …/workers/workers/{name} right after the upload. It writes
+//                      …/workers/scripts/{name}/subdomain after every upload, and reads it only
+//                      as its fallback on a first deploy. By the source each answers error
+//                      10007 for a Worker Cloudflare does not report (the services read also
+//                      10090), and wrangler does not retry that answer. This tool reads all
+//                      three with GET and takes HTTP 404 as that answer.
+//   upload             PUT …/workers/scripts/{name}, multipart/form-data: a `metadata` part
+//                      (JSON; `main_module` names the entry file) and one part per module, an
+//                      ES module as `application/javascript+module`. It creates the Worker or
+//                      REPLACES the one of that name: the reference documents no create-only
+//                      form, so "never over an existing Worker" is decided by reads before it.
+//   subdomain          POST …/workers/scripts/{name}/subdomain `{ enabled, previews_enabled }`
+//                      sets workers.dev and the preview addresses; the answer repeats both.
+
+/** A GET of each of the three endpoints a deploy asks about a Worker, by the short name the tool uses for each. */
+export const WORKER_READS = {
+  services: (cf, name) => `/accounts/${cf.accountId}/workers/services/${encodeURIComponent(name)}`,
+  workers: (cf, name) => `/accounts/${cf.accountId}/workers/workers/${encodeURIComponent(name)}`,
+  subdomain: (cf, name) => `${scriptPath(cf, name)}/subdomain`,
+};
+
+/** One of those reads: true when Cloudflare reports the Worker there, false when it answers that there is no such Worker. */
+export async function workerReportedOn(cf, endpoint, name) {
+  const json = await orNoWorker(() => cfRequest(cf, "GET", WORKER_READS[endpoint](cf, name)));
+  if (json === null) return false;
+  // The services read can answer for a name that has no script; wrangler reads that as "does not exist" too.
+  return endpoint === "services" ? Boolean(json.result?.default_environment?.script) : true;
+}
+
+/**
+ * Uploads one ES module as the Worker `name`. This call replaces a Worker that exists: the
+ * caller has made sure, immediately before, that Cloudflare reports none of that name.
+ */
+export async function uploadWorkerModule(cf, name, { module, source, compatibilityDate, message }) {
+  const form = new FormData();
+  form.set("metadata", JSON.stringify({ main_module: module, compatibility_date: compatibilityDate, annotations: { "workers/message": message } }));
+  form.set(module, new Blob([source], { type: "application/javascript+module" }), module);
+  return (await cfRequest(cf, "PUT", scriptPath(cf, name), form)).result;
+}
+
+/** Sets whether the Worker answers on workers.dev and on preview addresses: `{ enabled, previews_enabled }` as Cloudflare then has them. */
+export async function setWorkerSubdomain(cf, name, { enabled, previewsEnabled }) {
+  return (await cfRequest(cf, "POST", `${scriptPath(cf, name)}/subdomain`, { enabled, previews_enabled: previewsEnabled })).result ?? {};
 }
 
 export async function getD1(cf, databaseId) {

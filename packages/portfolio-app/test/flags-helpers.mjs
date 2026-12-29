@@ -187,7 +187,7 @@ export async function cli(main, world, argv, { env = {}, now = NOW } = {}) {
   const out = [];
   let tick = 0;
   const code = await main(argv, {
-    fetch: http.fetch, run: proc.run, log: (l) => out.push(l), error: (l) => out.push(l), env,
+    fetch: http.fetch, run: proc.run, log: (l) => out.push(l), error: (l) => out.push(l), env, sleep: async () => {},
     now: () => now + 1000 * tick++, randomBytes: (n) => Buffer.alloc(n, (draws += 1) % 256),
   });
   return { code, out: out.join("\n"), http, proc, world };

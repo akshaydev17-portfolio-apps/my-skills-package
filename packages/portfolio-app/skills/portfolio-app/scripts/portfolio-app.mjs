@@ -6,8 +6,8 @@
 //
 // and, for the pre-prod copy of the site (`--env preprod`):
 //
-//   portfolio-app bootstrap-site | bootstrap --env preprod | check-env | check-access | migrate | seed
-//                 | verify-deploy | status | release-gate | rollback | verify --env preprod
+//   portfolio-app bootstrap-site | bootstrap --env preprod | check-env | check-access | check-workers
+//                 | migrate | seed | verify-deploy | status | release-gate | rollback | verify --env preprod
 //
 // and, for feature switches (one key-value store for each app and environment):
 //
@@ -34,7 +34,7 @@ import {
 import { argvFromInputs } from "./lib/action-inputs.mjs";
 import { checkProductionAccess, inspectHostAccess, tokenExpiry } from "./lib/check-access.mjs";
 import { checkEnv, formatCheckEnv } from "./lib/check-env.mjs";
-import { listAccessApps, listAccessPolicies, listServiceTokens } from "./lib/cloudflare.mjs";
+import { listAccessApps, listAccessPolicies, listServiceTokens, withoutAccount } from "./lib/cloudflare.mjs";
 import { configProblem, loadWorkerConfigs, workersOf } from "./lib/configs.mjs";
 import { OWNER_EMAIL_SECRET, checkContactColumns, loadContacts, ownerAddress } from "./lib/contacts.mjs";
 import { migrateConfig, seedConfig } from "./lib/data.mjs";
@@ -54,6 +54,7 @@ import { cloneRepo } from "./lib/local.mjs";
 import { RELEASE_BRANCH, applyBranchRestriction, checkBranchRestriction, planBranchRestriction } from "./lib/branch-policy.mjs";
 import { applyPreprodBootstrap, formatPreprodPlan, planPreprodBootstrap } from "./lib/preprod.mjs";
 import { applySite, formatSitePlan, planSite } from "./lib/site.mjs";
+import { applyWorkers, checkWorkers, formatWorkersPlan, liveWorkerNames, planWorkers, servesPlaceholder } from "./lib/workers.mjs";
 
 const USAGE = `usage:
   portfolio-app bootstrap --repo <owner/name> --path /<prefix> [--public | --public-path <path>…]
@@ -63,7 +64,10 @@ const USAGE = `usage:
       and the GitHub "production" environment secrets. Each Access app it creates or finds
       is printed with its AUD tag (not a secret; the app's Worker checks Access tokens
       against it). It also restricts the GitHub environment "production" to jobs from the
-      main branch.
+      main branch, and creates each Worker of the clone that Cloudflare does not report, as
+      an inert placeholder (no route, workers.dev and previews off), then waits until
+      Cloudflare reports it: an app's first deploy must not be what creates its Workers. A
+      Worker that exists is left exactly as it is. This step uses the deploy token.
       --wrangler <path> names the Worker config when it is not backend/wrangler.jsonc:
       a path inside --clone (say shell/wrangler.jsonc). It replaces that file everywhere
       the tool reads or writes it. The D1 step replaces REPLACE_AFTER_d1_create or
@@ -100,8 +104,11 @@ pre-prod (preprod.<domain>, every app behind one sign-in app; the README has the
   portfolio-app bootstrap --env preprod --repo <owner/name> [--clone <dir>] [--wrangler <path>…]
                           [--access-vars] [--config <file>] [--apply]
       An app's pre-prod twins: D1 <db>-preprod (its id written into env.preprod), R2
-      <bucket>-preprod, the GitHub "preprod" environment with the deploy credentials and the
-      service token, and the Worker secrets listed in preprod/secrets.json. For an app that
+      <bucket>-preprod, each Worker <worker>-preprod that Cloudflare does not report (created
+      as an inert placeholder with no route, workers.dev and previews off, then waited for
+      until Cloudflare reports it; a Worker that exists is left exactly as it is), the GitHub
+      "preprod" environment with the deploy credentials and the service token, and the
+      Worker secrets listed in preprod/secrets.json. For an app that
       declares a column, contact or free text, it sets the secret PREPROD_OWNER_EMAIL from
       the config. It also restricts the GitHub environments "preprod" and "production" to jobs
       from the main branch. No Access app is created: the whole-host one must exist.
@@ -125,6 +132,11 @@ pre-prod (preprod.<domain>, every app behind one sign-in app; the README has the
       deploy. preprod: one app over the whole host, nothing else on it, no Bypass.
       production: each --protected-path asks for sign-in, and an app that lets anyone in
       holds nothing under --path but the --public-path destinations.
+  portfolio-app check-workers --env <preprod|production> [--repo <owner/name>] [--clone <dir>] [--wrangler <path>…]
+      Asks Cloudflare, on the three endpoints a deploy asks, whether every Worker the job
+      is about to deploy exists, and refuses when one does not, naming the bootstrap command
+      that creates it. It runs before migrate, so nothing is migrated for a deploy that
+      would have to create a Worker. Reads only: it never creates anything.
   portfolio-app migrate --env <preprod|production> [--clone <dir>] [--wrangler <path>…]
       Applies pending D1 migrations: bookmark, apply, foreign-key check, and which tables'
       row counts changed. In
@@ -473,6 +485,29 @@ async function verifyDeployCommand(values, deps) {
   return ok ? 0 : 1;
 }
 
+/**
+ * The guard a deploy job runs before migrate: every Worker it is about to deploy must exist
+ * already. A deploy must never be what creates a Worker (workers.mjs has the why).
+ */
+async function checkWorkersCommand(values, deps) {
+  if (values.env === undefined) throw new UsageError(`check-workers needs --env ${PREPROD} or --env ${PRODUCTION}`);
+  const environment = environmentArg(values);
+  const repo = values.repo === undefined ? "<owner/name>" : repoArg(values.repo, "check-workers");
+  const { configs } = workerConfigs(values, deps.run);
+  const { ok, results } = await checkWorkers(deployCf(values, deps), workersOf(configs, environment).map((w) => w.worker));
+  for (const r of results) deps.log(`${r.ok ? "✓" : "✗"} ${r.reason}`);
+  if (ok) {
+    deps.log(`${environment}: every Worker this job deploys exists, so the deploy creates none`);
+    return 0;
+  }
+  deps.log(`${environment}: refusing, before anything is migrated or deployed. A deploy must not be what creates a Worker: Cloudflare can answer "This Worker does not exist" about one it has just created, and wrangler stops there, after the database was migrated.`);
+  deps.log(`Create it from the owner's machine, which waits until Cloudflare reports it, then run this job again:`);
+  deps.log(environment === PREPROD
+    ? `  portfolio-app bootstrap --env ${PREPROD} --repo ${repo} --clone <dir> --apply`
+    : `  portfolio-app bootstrap --repo ${repo} --path /<prefix> --clone <dir> --apply   (with the app's other bootstrap flags, such as --public or --wrangler)`);
+  return 1;
+}
+
 async function statusCommand(values, deps) {
   const environment = environmentArg(values);
   const { configs } = workerConfigs(values, deps.run);
@@ -496,7 +531,6 @@ async function releaseGateCommand(values, deps) {
 }
 
 /** An API error names the path it failed on, and the path of an account call holds the account id. */
-const withoutAccount = (message) => String(message).replace(/\/accounts\/[0-9a-f]{32}/g, "/accounts/<account>");
 
 async function rollbackCommand(values, deps) {
   if (values.env === undefined) throw new UsageError(`rollback needs --env ${PREPROD} or --env ${PRODUCTION}`);
@@ -1153,7 +1187,7 @@ async function bootstrapPreprodCommand(values, deps) {
   if (hasConflict || store?.conflict) return 2;
   if (!values.apply) return 0;
   log("applying:");
-  await applyPreprodBootstrap({ cf, deployCf: lazyDeployCf, run, randomBytes: deps.randomBytes ?? randomBytes, log }, actions, opts);
+  await applyPreprodBootstrap({ cf, deployCf: lazyDeployCf, run, randomBytes: deps.randomBytes ?? randomBytes, sleep: deps.sleep ?? sleep, now: deps.now, log }, actions, opts);
   applyBranchRestriction({ run, log }, branches, repo);
   if (store) await applyFlagStore({ cf, log }, store.actions);
   log("done");
@@ -1196,6 +1230,35 @@ async function verifyCommand(values, { fetch, run, log }) {
   return ok ? 0 : 1;
 }
 
+/**
+ * The Workers step of a live `bootstrap`: the clone's live Workers, each against what
+ * Cloudflare reports. It is planned before the plan is printed, because it also decides one
+ * line of the route step: a route is not attached to a Worker that is still the placeholder.
+ * Returns `{ actions, deployCf, print() }`.
+ */
+async function planLiveWorkersStep(values, deps, { cloneDir, config, actions: plan }) {
+  let token = null;
+  // The config is already read: the deploy token comes from the job's environment or the keychain, as for every other command.
+  const lazyDeployCf = () => (token ??= { fetch: deps.fetch, ...deployCredentials({ run: deps.run, env: deps.env }, () => config) });
+  const note = (state, summary) => ({ step: "workers", kind: "worker", state, summary });
+  let actions;
+  if (plan.some((a) => a.state === "conflict")) {
+    actions = [note("info", "not looked at while the plan above has a conflict")];
+  } else {
+    const { names, notes } = liveWorkerNames(deps.run, cloneDir, values.wrangler);
+    actions = [...notes.map((n) => note("warn", n)), ...(await planWorkers({ deployCf: lazyDeployCf }, names))];
+    for (const route of plan.filter((a) => a.kind === "route" && a.state === "create" && a.script)) {
+      const found = actions.find((a) => a.name === route.script);
+      // The route step saw the Worker in the account's list. If it is still the placeholder, the app is not deployed.
+      if (found?.state !== "ok" && !found?.wait) continue;
+      if (!(await servesPlaceholder(lazyDeployCf(), route.script))) continue;
+      Object.assign(route, { state: "info", later: true, ownRoute: false,
+        summary: `Worker "${route.script}" is still the placeholder bootstrap created, and a route can only name a deployed Worker — re-run with --public after its first deploy to add ${route.pattern}` });
+    }
+  }
+  return { actions, deployCf: lazyDeployCf, print: () => formatWorkersPlan(actions, { environment: PRODUCTION }).split("\n").forEach((line) => deps.log(line)) };
+}
+
 async function bootstrapCommand(values, deps) {
   const { fetch, run, log } = deps;
   if (!values.repo || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(values.repo)) {
@@ -1219,22 +1282,33 @@ async function bootstrapCommand(values, deps) {
     public: values.public, publicPaths, config };
 
   const actions = await planBootstrap({ cf, run, fetch }, opts);
+  // An app's first deploy must not create its Workers: they are made here, where waiting for Cloudflare is safe.
+  let workers;
+  try {
+    workers = await planLiveWorkersStep(values, deps, { cloneDir, config, actions });
+  } catch (err) {
+    // The plan of everything else is still worth reading when Cloudflare fails to answer about a Worker.
+    log(formatPlan(actions, { ...opts, apply: false }));
+    throw err;
+  }
   // "production" holds the deploy token, so it takes jobs from main only (the owner's rule of 2026-12-29).
   const creating = actions.some((a) => a.kind === "gh-environment" && a.state === "create") ? [PRODUCTION] : [];
   const branches = planBranchRestriction(run, values.repo, { creating, environments: [PRODUCTION] });
-  const hasConflict = actions.some((a) => a.state === "conflict");
+  const hasConflict = actions.some((a) => a.state === "conflict") || workers.actions.some((a) => a.state === "conflict");
   log(formatPlan(actions, { ...opts, apply: values.apply && !hasConflict }));
   log(`Branch restriction (GitHub environment "${PRODUCTION}" of ${values.repo})`);
   for (const a of branches) log(`  ${{ ok: "✓", create: "+", warn: "!" }[a.state]} ${a.summary}`);
   // A repo that declares switches also gets its live switch store; any other repo gets what it always got.
   const store = await planFlagStoreStep(values, deps, { environment: PRODUCTION, repo: values.repo, cloneDir, setupCf: cf, only: false });
+  workers.print();
   if (hasConflict || store?.conflict) return 2;
   if (!values.apply) return 0;
 
   log("applying:");
-  await applyBootstrap({ cf, run, fetch, sleep, log }, actions, opts);
+  await applyBootstrap({ cf, run, fetch, sleep: deps.sleep ?? sleep, log }, actions, opts);
   applyBranchRestriction({ run, log }, branches, values.repo);
   if (store) await applyFlagStore({ cf, log }, store.actions);
+  await applyWorkers({ deployCf: workers.deployCf, sleep: deps.sleep ?? sleep, now: deps.now, log }, workers.actions);
   log("done");
   return 0;
 }
@@ -1284,6 +1358,7 @@ const COMMANDS = {
   "bootstrap-site": bootstrapSiteCommand,
   "check-env": checkEnvCommand,
   "check-access": checkAccessCommand,
+  "check-workers": checkWorkersCommand,
   migrate: migrateCommand,
   seed: seedCommand,
   "verify-deploy": verifyDeployCommand,
@@ -1298,7 +1373,7 @@ const COMMANDS = {
  * verify: it requests pages signed out, and Cloudflare has answered GitHub's runners with a
  * bare 403 there, so from CI the question goes to the API instead (check-access).
  */
-export const ACTION_COMMANDS = ["check-env", "check-access", "migrate", "seed", "verify-deploy", "status", "release-gate", "rollback", "flags-check", "flags-record-check"];
+export const ACTION_COMMANDS = ["check-env", "check-access", "check-workers", "migrate", "seed", "verify-deploy", "status", "release-gate", "rollback", "flags-check", "flags-record-check"];
 /** An action whose command is two words on the command line. */
 const ACTION_ARGV = { "flags-check": ["flags", "check"], "flags-record-check": ["flags", "record-check"] };
 

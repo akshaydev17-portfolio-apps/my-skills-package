@@ -86,6 +86,21 @@ each one only filling in what is missing:
    in the repo's Settings → Environments. [`check-env --repo`](#check-env-a-pre-prod-deploy-cannot-touch-a-live-resource)
    keeps failing until it is. This command never reads or changes the `preprod` environment;
    `bootstrap --env preprod` restricts both. `bootstrap --flags-only` does not do this step.
+4. **Workers.** The app's first deploy must not be what creates its Workers
+   ([why, and the rules](#workers-exist-before-their-first-deploy)). So the run looks for the
+   live Worker of the config it was given and of every other tracked `wrangler.jsonc` of the
+   clone, and prints its own block after the others:
+
+   ```
+   Workers (production)
+     + create Worker "graph-notes-backend" as an inert placeholder (no route, workers.dev and previews off) and wait until Cloudflare reports it, so that its first deploy does not create it
+   ```
+
+   `--apply` creates each missing one, last of all, and waits until Cloudflare reports it. A
+   Worker that exists shows `✓` and is sent nothing. This step asks and writes with the
+   **deploy token**, not the setup token, so the plan reads that token's value. While the
+   plan above has a conflict the block says `not looked at` and asks nothing.
+   `bootstrap --flags-only` does not do this step.
 
 ### `--public`: an app anyone can reach
 
@@ -106,7 +121,9 @@ says the two destinations will be reachable by anyone. The steps, in apply order
    it: see
    [The Worker route and its pass-through](#the-worker-route-and-its-pass-through)). A route
    can only name a deployed Worker (see the research notes), so before the first deploy the
-   plan says so and creates nothing here; re-run after that deploy to add the route. With
+   plan says so and creates nothing here; re-run after that deploy to add the route. The
+   placeholder Worker that the Workers step creates does not count as deployed: while the
+   Worker still serves it, the route line says so and no route is attached. With
    `--apply`, whenever the route exists or this run creates it, it waits until the route check
    passes, and stops before GitHub, deleting nothing, if it never does (a route this run created
    stays in place). The check, signed out: `/<prefix>?portfolio-app-verify=1` must answer with
@@ -357,10 +374,12 @@ record Cloudflare returns on create and list; if an answer has none the line say
 than showing a value. The tag is not a secret; no token or secret value is ever printed.
 
 Without `--apply`, the command prints the plan and changes nothing: planning makes Cloudflare
-`GET`s (with the setup token read from the keychain), `gh` reads, `git remote get-url`, and an
-*existence* check on the deploy-token keychain entry only. For a repo with a `flags.json` it also
-reads the deploy token, to list the account's key-value stores with it. Exit codes: `0`
-ok, `1` a step failed, `2` usage error or a conflict in the plan.
+`GET`s (with the setup token read from the keychain), `gh` reads, `git remote get-url` and
+`git ls-files`. It also reads the deploy token's value from the keychain, to ask Cloudflare
+with it whether each of the app's Workers exists (`GET` only) and, for a repo with a
+`flags.json`, to list the account's key-value stores. Before the Workers step existed, a plan
+only checked that the deploy-token entry was there. Exit codes: `0` ok, `1` a step failed,
+`2` usage error or a conflict in the plan.
 
 **What it refuses or leaves alone.**
 
@@ -394,7 +413,8 @@ ok, `1` a step failed, `2` usage error or a conflict in the plan.
     the prefix and is not `<domain>/<prefix>*` (`<domain>/work/*` for `/work/election-atlas`);
   - with `--public`, a setup token that may not read R2 buckets, the zone, its Worker routes
     or the Worker scripts (the line names the permission; see the keychain table);
-  - a missing deploy-token keychain entry.
+  - a missing deploy-token keychain entry, or a deploy token that Cloudflare refuses when it
+    is asked about the app's Workers.
 - **Reported but left alone (`!` or `·`):**
   - a policy whose emails differ from the config;
   - an exact-match Access app that is not attached to the policy;
@@ -516,15 +536,24 @@ The site has a private copy of itself at `preprod.<domain>`. Every app has a twi
 from the same commit and the same Worker config as the live one, so a change runs in pre-prod
 before it is released. The commands in this section are the part of that which is the same for
 every app. `verify` without `--env` is not changed by any of it, and `bootstrap` without
-`--env` in one place only: it now also restricts the GitHub environment `production` to `main`.
+`--env` in two places only: it now also restricts the GitHub environment `production` to
+`main`, and it makes sure the app's live Workers exist before the app's first deploy.
 `test/no-env-pinned.test.mjs` compares whole runs with ones recorded before pre-prod existed.
-A `bootstrap` run differs from its recording by exactly that step: two more printed lines after
-the plan (the block's heading and its one line), one more read
-(`gh api repos/<repo>/environments/production`), and with `--apply` two writes after the
-run's own (a `PUT` of the environment with the policy, a `POST` of the branch `main`) and one
-more printed line before `done`. The exit code, stderr, every HTTP call and the config written
-are as recorded, and so is every `verify` run; the test takes the step out, compares the rest
-with the recording whole, and compares the step with that list.
+A `bootstrap` run differs from its recording by exactly those two steps:
+
+- the branch restriction: two more printed lines after the plan (the block's heading and its
+  one line), one more read (`gh api repos/<repo>/environments/production`), and with `--apply`
+  two writes after the run's own (a `PUT` of the environment with the policy, a `POST` of the
+  branch `main`) and one more printed line;
+- the Workers step: the `Workers (production)` heading and one line for the Worker, a
+  `git ls-files` of the clone's Worker configs, one read of the deploy token's value, and
+  Cloudflare calls made with the deploy token: `GET`s for the plan, and with `--apply`, for a
+  Worker that does not exist, one upload, the write that turns workers.dev and previews off,
+  the polling reads, and three printed lines before `done`.
+
+The exit code, stderr, every HTTP call made with the setup token or to the site, and the config
+written are as recorded, and so is every `verify` run; the test takes the two steps out,
+compares the rest with the recording whole, and compares each step with that list.
 
 ### Names are derived
 
@@ -586,6 +615,10 @@ each, plans:
   for it, `--apply` writes the id there and nowhere else. If the config has no `env.preprod`
   yet, `--apply` prints the id for the pull request that adds it.
 - **R2**: finds or creates `<bucket>-preprod` for each bucket the config binds.
+- **Workers**: each `<worker>-preprod` that Cloudflare does not report is created as an inert
+  placeholder, and the run waits until Cloudflare reports it, so that the app's first pre-prod
+  deploy does not create it. A Worker that exists is left exactly as it is
+  ([Workers exist before their first deploy](#workers-exist-before-their-first-deploy)).
 - **GitHub**: the `preprod` environment; `CLOUDFLARE_API_TOKEN` (the narrow deploy token) and
   `CLOUDFLARE_ACCOUNT_ID`; `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET` when the keychain
   holds the service token. With `--access-vars`, `ACCESS_AUD` (the whole-host app's) and
@@ -600,7 +633,8 @@ each, plans:
   (`gh secret set PREPROD_OWNER_EMAIL --env preprod --repo <owner/name>`). A repo with a
   database and no declaration for it gets a `!` line saying that `check-env`, `seed` and
   `migrate --env preprod` refuse it.
-- **Worker secrets**: those the app lists in `preprod/secrets.json`.
+- **Worker secrets**: those the app lists in `preprod/secrets.json`, set in the same run that
+  creates the Worker.
 - **Branch restriction**: the GitHub environments `preprod` and `production` are set to take
   jobs from the `main` branch only (a custom branch policy with the one entry `main`). Both hold
   the deploy token, so without it a workflow file on any branch could name the environment and
@@ -613,7 +647,9 @@ each, plans:
 - **Switch store**: `<repo>-flags-preprod`, when the clone has a `flags.json`
   ([Feature switches](#the-stores)).
 
-It creates no Access app and no route. The whole-host sign-in app must already exist and be
+It creates no Access app and no route. The plan reads the deploy token's value, to ask
+Cloudflare about the Workers with it; without that token the plan is a conflict. The
+whole-host sign-in app must already exist and be
 sound, or the plan is a conflict that names `bootstrap-site`. `--public`, `--public-path`,
 `--path` and `--d1` are refused with `--env preprod`: there is no sign-in shape to choose and no
 name to give. Every name in the plan ends in `-preprod`.
@@ -631,12 +667,169 @@ that deploys it:
 | `"allowed-emails"` | the config's `allowedEmails`, comma-separated |
 | `"owner"` | a value only the owner has: reported with the `wrangler secret put` line, never set |
 
-A secret is set through the Workers API with the deploy token, once the pre-prod Worker exists
-(a secret needs a Worker to hold it, so the first run before the first deploy lists them as
-waiting). A secret that is already set is left alone, and no value is ever read from, or copied
-from, the live Worker. By Cloudflare's API reference, setting a secret creates a new version of
-the Worker; that version carries no commit tag. So set secrets before the deploy whose commit
-`verify-deploy` should see, or deploy again after.
+A secret is set through the Workers API with the deploy token, and a secret needs a Worker to
+hold it. The Workers step comes first in the same run, so by the time the secrets are set the
+Worker exists and Cloudflare reports it: a new app's secrets are set before its first deploy,
+by one `--apply`, with the same call an existing Worker always got. The plan line for such a
+secret ends in `(once the Workers step above has created it)`. An `"owner"` secret can be set
+with `wrangler secret put` as soon as that run is done. A secret that is already set is left
+alone, and that holds here too: a secret is set on a Worker whose secrets cannot be listed
+only when this run itself created that Worker, which is how it knows there is none. For a
+Worker that exists but that Cloudflare does not report everywhere yet, and for one that
+somebody else created between the plan and the apply, the line says the secret is left alone
+and to run again. No value is ever read from, or copied from, the live Worker. By Cloudflare's API
+reference, setting a secret creates a new version of the Worker; that version carries no commit
+tag. So set secrets before the deploy whose commit `verify-deploy` should see, or deploy again
+after.
+
+Not shown by any run: that a secret set on the placeholder is still there after the app's
+first deploy over it. It rests on wrangler's source, which keeps a Worker's secrets on every
+deploy. The call that sets a secret is also not one of the three reads the Workers step
+waits on, so it could still meet Cloudflare's lag right after a create; the run then stops
+with that error, and running it again sets the secret.
+
+### Workers exist before their first deploy
+
+**The fault.** Cloudflare's Workers API does not always report a Worker it has just created.
+`wrangler deploy` creates a missing Worker by uploading it, asks about it again within a
+second, and treats the answer *"This Worker does not exist on your account"* (HTTP 404, error
+10007) as fatal: it does not ask twice. On time-track's first pre-prod deploy that answer came
+half a second after Cloudflare had acknowledged the upload, the deploy step failed, and the
+pre-prod database had already been migrated. Every app's first deploy to an environment
+creates its Workers there, so every one was exposed to it. Running the job again passed, which
+is not a fix.
+
+**The rule.** A deploy job never creates a Worker. Two things hold it:
+
+1. **`bootstrap` creates the Workers and waits**, on the owner's machine, where waiting is safe
+   and nothing has been migrated. `bootstrap --env preprod` does it for each `<worker>-preprod`,
+   `bootstrap` without `--env` for each live Worker.
+2. **`check-workers` refuses**, in the deploy job and before `migrate`, to go on when
+   Cloudflare does not report a Worker the job is about to deploy.
+
+**What `--apply` does for a Worker that is not there.**
+
+- It uploads a placeholder through the script upload call
+  (`PUT /accounts/{id}/workers/scripts/{name}`): one ES module that answers 404 to everything
+  and makes no request of its own, with no binding, no secret, no cron and no route. Its
+  version carries the message `portfolio-app placeholder: created by bootstrap, replaced by
+  the app's first deploy`, which `status` prints. It is never made with the newer call that
+  creates a Worker without a script (`POST …/workers/workers`): by the investigation of the
+  failed deploy, wrangler 4.152.0 crashes on a Worker that has no script.
+- It turns workers.dev and preview addresses off on it
+  (`POST …/workers/scripts/{name}/subdomain` with both `false`), at once and, if Cloudflare
+  answers that write with "does not exist", again once the reads agree. It refuses to go on if
+  Cloudflare's answer does not say both are off.
+- It reads the three endpoints `wrangler deploy` asks about a Worker, in rounds, every
+  3 seconds: `workers/services/{name}` (wrangler's read before the upload; the Worker counts
+  only when the answer has a script), `workers/workers/{name}` (its read right after the
+  upload) and `workers/scripts/{name}/subdomain` (which wrangler writes after every upload,
+  and reads only as a fallback on a first deploy). The Worker counts as reported after **5 rounds in a row**
+  in which all three found it, because the answers can alternate for a while. A not-found
+  answer, or a request Cloudflare fails to answer, starts the count again.
+- It gives up after **5 minutes** (300 s, or 101 rounds, whichever comes first) with exit 1,
+  saying what each endpoint last answered. Nothing after the Workers step has run by then: no
+  GitHub secret and no Worker secret is set in a pre-prod run. Run the same command again: a
+  Worker Cloudflare reports anywhere gets no second upload, only the wait.
+- It prints what it measured, which is the only record of how long the lag lasts:
+
+  ```
+    + created Worker "time-track-backend-preprod" as an inert placeholder; waiting until Cloudflare reports it
+    ✓ Cloudflare reports Worker "time-track-backend-preprod" on all three endpoints a deploy asks: 5 rounds in a row, 27.0 s after the upload was acknowledged (10 rounds asked); not-found answers on the way: 7 (workers/services/<name> 2, workers/workers/<name> 3, workers/scripts/<name>/subdomain 1, the write that turns workers.dev off 1), the last 12.0 s in
+    + workers.dev and previews are off on Worker "time-track-backend-preprod"
+  ```
+
+  (That block is from a test with a scripted lag. No run against Cloudflare has printed one
+  yet.)
+
+**A Worker that exists is never uploaded to.** The upload call replaces a Worker of the same
+name, with its code and bindings, and Cloudflare's API reference documents no create-only form
+of it. So the decision rests on reads:
+
+| what Cloudflare says about the name | plan | `--apply` |
+|---|---|---|
+| all three endpoints report it | `✓ exists … left exactly as it is` | nothing: no upload, no setting, not even the workers.dev one |
+| no endpoint reports it, and the account's list of Workers does not name it | `+ create …` | looks again, all four, immediately before the upload; uploads only if they still say no; then waits |
+| some endpoints report it, or only the list names it | `! exists, but Cloudflare does not report it everywhere yet` | uploads nothing; waits until all three report it |
+| a read fails (a server error, a refused token) | the run stops, or a conflict | nothing |
+
+`test/workers.test.mjs` holds the tests named `NEVER OVERWRITE`: a deployed Worker, one that
+appears between the plan and the apply, one reported in one place only, one named by the list
+alone, a last look that fails, and whole runs of both bootstraps. The fake account's upload
+replaces a Worker as Cloudflare's does, and one test shows that it does, so an upload to an
+existing Worker would fail them.
+
+What reads cannot rule out: a Worker that someone else creates in the moment between the last
+look and the upload, or one created so recently that none of the four reads reports it yet.
+The upload would replace it. In practice that is a first deploy racing a bootstrap of the same
+new app, which `check-workers` makes impossible in the order this section sets (bootstrap
+first; the job refuses until it has run).
+
+**`check-workers`: the guard.**
+
+```sh
+portfolio-app check-workers --env <preprod|production> [--repo <owner/name>] [--clone <dir>] [--wrangler <path>…]
+```
+
+It is a command and action of its own (`actions/check-workers`), placed **before `migrate`** in
+a deploy job. It is not part of `check-env` or `check-access`: `check-env` reads files and
+GitHub settings and is given no Cloudflare token, on purpose, and `check-access` answers a
+different question (who may sign in) with a different permission, so a job that fails on one
+says which thing is wrong. It asks the same three endpoints, once, for each Worker the job
+deploys in that environment, and:
+
+- exits 0 when all three report every Worker;
+- exits 1 when one does not, naming the Worker, the endpoints, and the command that creates
+  it, with `--repo` filled in (the action passes the job's own repo):
+
+  ```
+  ✗ Worker "time-track-backend-preprod" is not reported by Cloudflare on workers/services/<name>, workers/workers/<name>, workers/scripts/<name>/subdomain
+  preprod: refusing, before anything is migrated or deployed. A deploy must not be what creates a Worker: …
+  Create it from the owner's machine, which waits until Cloudflare reports it, then run this job again:
+    portfolio-app bootstrap --env preprod --repo owner/time-track --clone <dir> --apply
+  ```
+
+- exits 1 as well when Cloudflare refuses the token or fails to answer: it does not guess.
+
+It sends `GET`s only and never creates anything. It asks once and does not wait: a Worker that
+was created by bootstrap has been reported for at least five rounds already, and a Worker
+reported in some places only is exactly the state a deploy must not start in.
+
+**The token.** Every call of the Workers step and of `check-workers` is made with the narrow
+deploy token, the one the deploy itself asks with, so the answer is the one the deploy will
+get. By Cloudflare's API reference the reads of `workers/workers/{name}` and
+`workers/scripts/{name}/subdomain` need *Workers Scripts Read*, which *Workers Scripts Edit*
+includes; the upload and the workers.dev write need *Workers Scripts Edit*. The reference does
+not document `workers/services/{name}` at all, so its permission is not stated anywhere.
+**This file does not list the deploy token's permissions**, so that it has them is not
+confirmed from documentation. What supports it, short of that: by wrangler's source every
+deploy reads `workers/services/{name}` and `workers/workers/{name}` and writes
+`…/scripts/{name}/subdomain` with that token, and the apps' deploys pass; `verify-deploy` and
+`status` read Worker deployments and versions with it in CI. The one request no deploy is known
+to have sent with it is the `GET` of `…/scripts/{name}/subdomain`, which the reference puts
+under *Workers Scripts Read*. A token that lacks a permission gets a `✗` that names it, in the
+plan and in the guard.
+
+**What no run has shown yet.** Nothing here has been sent to Cloudflare. Until an app's real
+first deploy over a placeholder:
+
+- that Cloudflare accepts the placeholder upload, and the workers.dev write, from the deploy
+  token;
+- that a Python Worker, deployed through `pywrangler`, deploys cleanly over a JavaScript
+  placeholder;
+- that wrangler's notice for such a Worker does not stop a CI deploy. Over a Worker last
+  changed through the API, wrangler 4.177.0 prints *"You are about to upload a Worker that was
+  last updated via the script API"* and asks for confirmation. Its source answers that
+  confirmation with yes when it is not interactive, and aborts with exit 1 only under
+  `--strict`. No deploy line in the workflows of time-track, election-atlas, site-themes,
+  quiz-app, graph-notes or ai-chat-archive passes `--strict` (read 2026-12-29; scripts called
+  from those workflows were not read). An app must not add it to a first deploy;
+- that the first deploy takes the path wrangler uses for a Worker that exists. For such a
+  Worker wrangler uploads a new version and then deploys it
+  (`POST …/scripts/{name}/versions`), where a first deploy used to be one `PUT`. By the
+  source, later deploys of the apps take that path already; a first deploy never has;
+- how long Cloudflare's lag lasts. The wait's 5 rounds and 5 minutes are a choice, not a
+  measurement: the one observed fault was half a second after the upload.
 
 ### `check-env`: a pre-prod deploy cannot touch a live resource
 
@@ -1428,8 +1621,11 @@ deploy job runs, so an app's workflow needs no npm install:
     cloudflare-account-id: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
 ```
 
-`actions/` holds `check-env`, `check-access`, `migrate`, `seed`, `verify-deploy`, `status`,
-`release-gate`, `rollback`, `flags-check` and `flags-record-check`. Each runs this package's script from the action's own checkout
+`actions/` holds `check-env`, `check-access`, `check-workers`, `migrate`, `seed`,
+`verify-deploy`, `status`, `release-gate`, `rollback`, `flags-check` and `flags-record-check`.
+`check-workers` goes before `migrate`, and before any step of the app's own that migrates
+([Workers exist before their first deploy](#workers-exist-before-their-first-deploy)). Each
+runs this package's script from the action's own checkout
 (`$GITHUB_ACTION_PATH/../../packages/portfolio-app/…`) as `portfolio-app action <command>`,
 which reads its flags from `INPUT_*` environment variables: an input is never pasted into a
 shell line. An input is named after the flag it sets; a repeatable flag takes one value per
@@ -1629,6 +1825,51 @@ know it prints with its numbers as `#`, and it returns the tool's exit code (tri
 with a copy of the script, not in time-track's CI, and before the lines about migrations lost
 their numbers; those were not tried). So the upgrade and the removal can be one pull request or
 two.
+
+#### Moving an app from version 5.0 to version 5.1
+
+The Workers step of both bootstraps and `check-workers` come with the first version cut after
+`v5.0.0`. By RELEASING.md's rule that is a minor version, `v5.1.0`: it adds an action and a
+command, no action input is removed or renamed, and no command an app's workflows run refuses
+or needs anything it did not before. An app that only changes its `uses:` lines to `@v5.1.0`
+behaves exactly as on `v5.0.0`. (`bootstrap` does change, and it is not an action: it runs
+from the owner's machine. From this version on its plan reads the deploy token's value and
+asks Cloudflare about the app's Workers with it, so a machine with no readable deploy token,
+or with one Cloudflare refuses for those reads, gets a conflict where it got none. If the
+owner counts that under "a command refuses or needs something it did not before", the version
+is a major one, `v6.0.0`; the steps below are the same either way.)
+
+What an app adds, in the pull request that names the new version:
+
+1. **The guard, before `migrate`**, in the job that deploys to pre-prod and in the one that
+   deploys to live. If the app migrates with a step of its own, the guard goes before that
+   step:
+
+   ```yaml
+   - uses: akshaydev17-portfolio-apps/my-skills-package/actions/check-workers@v5.1.0
+     with:
+       env: ${{ inputs.environment }}
+       cloudflare-api-token: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+       cloudflare-account-id: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+   ```
+
+   It needs a checkout and Node 20 or newer, like the other actions, and `wrangler` (one path
+   per line) when the app names its Worker configs elsewhere. For an app whose Workers exist,
+   which is every app that has deployed, it passes and changes nothing.
+2. **Nothing else, for an app that is already deployed in both environments.**
+
+And from the owner's machine, for an app that is **not yet deployed** in an environment:
+`bootstrap --env preprod --repo <owner/name> --clone <dir>` (or `bootstrap` without `--env` for
+live), read the plan, then `--apply`, **before the first deploy there**. That was already the
+order; the run now also creates the Workers and waits for them. An app whose bootstrap was run
+with an older version and that has not deployed yet runs it once more: the guard refuses the
+deploy, before anything is migrated, until it has, and prints the command. An app that lists
+`preprod/secrets.json` no longer runs bootstrap a second time after its first deploy: the same
+run sets the secrets.
+
+An app must not pass `--strict` to `wrangler deploy` or `pywrangler deploy` on a first deploy
+over a placeholder; none does today
+([what no run has shown yet](#workers-exist-before-their-first-deploy)).
 
 ## Feature switches
 
@@ -2288,7 +2529,7 @@ and its value is never written to a file, a log line or the plan output.
 | service | account | token | used for |
 |---|---|---|---|
 | `portfolio-app` | `cloudflare-setup-token` | broad setup token; permissions below | Cloudflare API calls from this machine only |
-| `portfolio-app` | `cloudflare-deploy-token` | the narrow deploy token the sub-apps' CI deploys with | sent to GitHub as `CLOUDFLARE_API_TOKEN`; and, on this machine, the pre-prod commands that read, migrate, set a pre-prod Worker's secrets or roll back, and the `flags` commands. For an app with switches it also needs `Workers KV Storage: Edit`: the `flags` commands and `rollback --broken` write the store with it, and it deploys Workers that bind the store |
+| `portfolio-app` | `cloudflare-deploy-token` | the narrow deploy token the sub-apps' CI deploys with | sent to GitHub as `CLOUDFLARE_API_TOKEN`; and, on this machine, the pre-prod commands that read, migrate, set a pre-prod Worker's secrets or roll back, the Workers step of both bootstraps (it asks whether each Worker exists and creates a missing one as a placeholder, which takes `Workers Scripts: Edit`, as every deploy does), and the `flags` commands. For an app with switches it also needs `Workers KV Storage: Edit`: the `flags` commands and `rollback --broken` write the store with it, and it deploys Workers that bind the store |
 | `portfolio-app` | `preprod-checks-client-id`, `preprod-checks-client-secret` | the pre-prod service token's two values | written by `bootstrap-site --env preprod --apply`; sent to a repo's `preprod` environment as `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET` |
 
 The setup token's permissions, as the Cloudflare dashboard names them. Some reads name a missing
@@ -2661,6 +2902,8 @@ services accept them.
 | `POST /d1/database`, `POST /r2/buckets` for a `-preprod` name | `bootstrap --env preprod --apply` |
 | `gh` setting the `preprod` environment's variables, and its secrets other than the two deploy secrets | `bootstrap --env preprod --apply` |
 | `PUT /workers/scripts/{name}/secrets` | `bootstrap --env preprod --apply` |
+| `PUT /workers/scripts/{name}` (the placeholder upload, multipart) and `POST /workers/scripts/{name}/subdomain` | the Workers step of `bootstrap --apply`, with and without `--env preprod` |
+| `GET /workers/services/{name}`, `GET /workers/workers/{name}`, `GET /workers/scripts/{name}/subdomain` | the Workers step of both bootstraps, and `check-workers`. wrangler sends all three on every deploy; this tool never has |
 | `POST /workers/scripts/{name}/deployments` | `rollback --apply` |
 | every `wrangler d1` command with `--remote` (export, execute, migrations apply) | `migrate`, `seed` |
 | `uses: akshaydev17-portfolio-apps/my-skills-package/actions/<x>@<ref>` from another repo for any action but `check-env` and `check-access` | an app's workflow (this repo's CI runs one by local path) |
@@ -2756,6 +2999,67 @@ services accept them.
 - That each app's own `access_check.py` and `check-access --env production` agree: the three
   rules were written from those scripts' intent and pass on the live layout, but were not
   compared with the scripts case by case.
+
+### A Worker that exists before its first deploy (read 2026-12-29; nothing run)
+
+What the Workers step and `check-workers` rest on. All of it was read; none of it was run
+against Cloudflare.
+
+**Observed, by the investigation of the failed deploy** (time-track's first pre-prod deploy):
+wrangler created `time-track-backend-preprod`, Cloudflare acknowledged the upload, and half a
+second later answered *"This Worker does not exist on your account [code: 10007]"* to
+wrangler's next request about it. The step failed after the pre-prod database had been
+migrated, and passed on a second run. The investigation named the cause (Cloudflare's reads
+lagging behind its own create; a known, intermittent upstream fault that the newest wrangler's
+fallback does not fully cover) and recommended the two parts built here.
+
+**Read in wrangler's source, version 4.177.0.**
+
+- Before the upload, `GET /accounts/{id}/workers/services/{name}`: the Worker exists when the
+  answer has `default_environment.script`; error 10007 or 10090 means it does not. If that
+  script's `last_deployed_from` is `api`, wrangler prints *"You are about to upload a Worker
+  that was last updated via the script API"* and asks to confirm.
+- The confirmation is answered yes when wrangler is not interactive (as in CI) and `--strict`
+  is not given; with `--strict` it logs an error and exits 1.
+- After the upload, `GET /accounts/{id}/workers/workers/{name}`, for the workers.dev setting.
+  It falls back to `GET …/workers/scripts/{name}/subdomain` on a 10007 only when this deploy
+  created the Worker. For a Worker that existed there is no fallback, and nothing retries.
+- Then `POST …/workers/scripts/{name}/subdomain` with `{ enabled, previews_enabled }`, after
+  every upload.
+- A Worker that exists, has no Durable Object migration to apply and is a module Worker is
+  deployed by uploading a version (`POST …/scripts/{name}/versions`) and then deploying it;
+  otherwise by `PUT …/scripts/{name}`. Either way the upload keeps the Worker's secrets
+  (`keep_bindings` of `secret_text` and `secret_key`: "Never delete secret bindings when
+  deploying").
+
+**Read in Cloudflare's API reference.**
+
+- The script upload is `PUT /accounts/{id}/workers/scripts/{name}`, `multipart/form-data`,
+  with a JSON `metadata` part whose `main_module` names the entry file, and one part per
+  module; an ES module part is `application/javascript+module`. `compatibility_date` is
+  "highly recommended". The metadata takes `annotations` (`workers/message`, `workers/tag`).
+- It documents no create-only form of that upload and no precondition on it: it creates the
+  Worker or replaces it.
+- The upload and the subdomain write accept a token with *Workers Scripts Write*. The reads of
+  `workers/workers/{name}` (the id "can be ID or name") and `…/scripts/{name}/subdomain`, and
+  the list of scripts, accept *Workers Scripts Read*.
+- `workers/services/{name}` is not in the reference.
+
+**Inferred, not read or run.**
+
+- That the annotations of an upload's metadata end up on the version it creates, which is how
+  the placeholder is told from a deployed Worker (`status`, and the `--public` route step).
+  wrangler sends `--tag` and `--message` the same way on a first deploy, and `verify-deploy`
+  reads the tag back from the version.
+- That every endpoint answers a Worker it does not have with HTTP 404. The tool reads any 404
+  from these three as "not found", whatever the error code. If one answered another status,
+  the plan would stop with that error, and the guard would fail the step: neither would create
+  or pass.
+- That the subdomain write without wrangler's `Cloudflare-Workers-Script-Api-Date` header
+  takes `previews_enabled`. The tool refuses to go on unless the answer says both are off.
+
+**What stays unproven** is listed under
+[Workers exist before their first deploy](#workers-exist-before-their-first-deploy).
 
 ### Feature switches (read and probed 2026-12-29)
 

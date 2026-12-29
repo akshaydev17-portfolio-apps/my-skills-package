@@ -5,6 +5,7 @@ import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { appUris } from "../skills/portfolio-app/scripts/lib/cloudflare.mjs";
+import { answerWorkers, recordedBody } from "./workers-fake.mjs";
 
 export const ACCOUNT = "0123456789abcdef0123456789abcdef";
 export const DOMAIN = "example.com";
@@ -121,7 +122,7 @@ export function fakeFetch(state) {
   const calls = [];
   const fetch = async (url, init = {}) => {
     const method = init.method ?? "GET";
-    calls.push({ url, method, body: init.body ? JSON.parse(init.body) : undefined, headers: init.headers });
+    calls.push({ url, method, body: init.body ? recordedBody(init.body) : undefined, headers: init.headers });
     const u = new URL(url);
 
     if (u.hostname !== "api.cloudflare.com") {
@@ -132,8 +133,10 @@ export function fakeFetch(state) {
         ? redirect(ACCESS_LOGIN)
         : siteAnswer(state, u);
     }
-    if (init.headers?.Authorization !== `Bearer ${SETUP_TOKEN}`) return denied();
     const path = u.pathname.replace("/client/v4", "");
+    // The deploy token is taken for one thing only: whether a Worker exists, and creating one (workers-fake.mjs).
+    if (init.headers?.Authorization === `Bearer ${DEPLOY_TOKEN}`) return (await answerWorkers(state, method, path, init)) ?? denied();
+    if (init.headers?.Authorization !== `Bearer ${SETUP_TOKEN}`) return denied();
     const deny = state.deny ?? [];
     const base = `/accounts/${ACCOUNT}`;
     const list = (items) => jsonResponse(200, { success: true, result: items, result_info: { page: 1, total_pages: 1 } });
@@ -229,6 +232,8 @@ export function fakeRun(state) {
     if (cmd === "git") {
       if (args.includes("rev-parse")) return state.configInRepo ? ok("true\n") : fail("fatal: not a git repository");
       if (args.includes("remote")) return state.remote ? ok(`${state.remote}\n`) : fail("error: No such remote 'origin'");
+      // The clone's tracked Worker configs, for the Workers step of a live bootstrap. None unless a test lists them.
+      if (args.includes("ls-files")) return state.lsFilesFails ? fail("fatal: not a git repository") : ok(`${(state.tracked ?? []).join("\n")}\n`);
     }
     if (cmd === "gh") {
       const env = state.github;

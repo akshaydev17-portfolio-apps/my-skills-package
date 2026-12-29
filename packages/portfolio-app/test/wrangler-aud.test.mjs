@@ -50,7 +50,7 @@ function cli(world, argv) {
   const proc = fakeRun(world.local);
   const out = [];
   const err = [];
-  return main(argv, { fetch: http.fetch, run: proc.run, log: (l) => out.push(l), error: (l) => err.push(l) })
+  return main(argv, { fetch: http.fetch, run: proc.run, log: (l) => out.push(l), error: (l) => err.push(l), sleep: async () => {} })
     .then((code) => ({ code, out: out.join("\n"), err: err.join("\n"), http, proc }));
 }
 
@@ -304,7 +304,7 @@ test("AUD: an answer without a tag says so rather than inventing one", async () 
   const proc = fakeRun(world.local);
   const out = [];
   const code = await main(["bootstrap", "--repo", REPO, "--path", PREFIX, "--clone", dir, "--config", writeConfig(), "--wrangler", "shell/wrangler.jsonc", "--apply"],
-    { fetch: noAud, run: proc.run, log: (l) => out.push(l), error: (l) => out.push(l) });
+    { fetch: noAud, run: proc.run, log: (l) => out.push(l), error: (l) => out.push(l), sleep: async () => {} });
   assert.equal(code, 0, out.join("\n"));
   assert.match(out.join("\n"), /AUD tag of Access app "chief-of-staff \(\/chief-of-staff\)" \(created\): not in Cloudflare's answer; read it from the app in the Zero Trust dashboard/);
 });

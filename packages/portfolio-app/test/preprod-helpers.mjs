@@ -9,6 +9,7 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ACCOUNT, DEPLOY_TOKEN, DOMAIN, SETUP_TOKEN, fakeFetch, fakeRun } from "./helpers.mjs";
+import { answerWorkers, recordedBody } from "./workers-fake.mjs";
 
 export const recorded = JSON.parse(readFileSync(new URL("./fixtures/cloudflare-recorded.json", import.meta.url), "utf8"));
 export const fixtureText = (name) => readFileSync(new URL(`./fixtures/${name}`, import.meta.url), "utf8");
@@ -84,7 +85,7 @@ export function preprodFetch(state) {
     const u = new URL(url);
     const bearer = init.headers?.Authorization;
     const token = bearer === `Bearer ${SETUP_TOKEN}` ? "setup" : bearer === `Bearer ${DEPLOY_TOKEN}` ? "deploy" : null;
-    const body = init.body ? JSON.parse(init.body) : undefined;
+    const body = init.body ? recordedBody(init.body) : undefined;
     calls.push({ url, method, body, token });
     if (u.hostname !== "api.cloudflare.com") return inner.fetch(url, init);
     if (!token) return json(403, { success: false, errors: [{ code: 10000, message: "Authentication error" }] });
@@ -132,6 +133,9 @@ export function preprodFetch(state) {
         return json(200, okBody({ name: body.name, type: "secret_text" }));
       }
     }
+    // Whether a Worker exists, and creating one: asked with the deploy token only.
+    const aboutWorker = token === "deploy" ? await answerWorkers(state, method, path, init) : null;
+    if (aboutWorker) return aboutWorker;
     const oneD1 = path.match(new RegExp(`^${base}/d1/database/([^/]+)$`));
     if (oneD1 && method === "GET") {
       const db = state.d1.find((d) => d.uuid === oneD1[1]);
