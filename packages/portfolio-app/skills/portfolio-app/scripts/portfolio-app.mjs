@@ -557,7 +557,8 @@ async function brokenRollbackCommand(values, deps, { environment, sha }) {
   const found = await readRollbackSwitches(ctx, { sha, before });
   logRollbackSwitches(deps, found, { repo, sha });
   const where = envName(environment);
-  const again = `portfolio-app rollback --env ${PRODUCTION} --to ${sha} --broken "<what broke>" --seen <what showed it> --by ${request.by} --apply`;
+  const by = JSON.stringify(request.by);
+  const again = `portfolio-app rollback --env ${PRODUCTION} --to ${sha} --broken "<what broke>" --seen <what showed it> --by ${by} --apply`;
   const confirmed = running.commit.sha === sha;
   if (!confirmed) deps.log(`! ${where} could not be confirmed to run ${sha} after the rollback (${running.commit.sha ? `it is running ${running.commit.sha}` : running.commit.problem}), so the release record is left as it is. Run the same command again: ${again}`);
   const logged = { released: sha, notes: [], rolled_back_from: before.commit.sha && before.commit.sha !== sha ? before.commit.sha : null, ...(rolled ? {} : { already_back: true }) };
@@ -601,8 +602,8 @@ async function brokenRollbackCommand(values, deps, { environment, sha }) {
     // The Workers are back; the store is not written. Say exactly what is left, and still give the report.
     const names = found.changes.map((c) => c.name);
     deps.log(`✗ the Workers are rolled back, but the switch store was NOT written: ${withoutAccount(err.message)}`);
-    if (names.length > 0) deps.log(`  NOT switched off: ${names.join(", ")}. Do it now: portfolio-app flags off --env ${PRODUCTION} ${names.map((n) => `--flag ${n}`).join(" ")} --by ${request.by} --broken "<what broke>" --seen <what showed it>`);
-    deps.log(`  Then record the rollback: portfolio-app flags rolled-back --env ${PRODUCTION} --to ${sha} --by ${request.by} --broken "<what broke>" --seen <what showed it>`);
+    if (names.length > 0) deps.log(`  NOT switched off: ${names.join(", ")}. Do it now: portfolio-app flags off --env ${PRODUCTION} ${names.map((n) => `--flag ${n}`).join(" ")} --by ${by} --broken "<what broke>" --seen <what showed it>`);
+    deps.log(`  Then record the rollback: portfolio-app flags rolled-back --env ${PRODUCTION} --to ${sha} --by ${by} --broken "<what broke>" --seen <what showed it>`);
     printUnsaved(found.state, { switches_note: names.length > 0 ? `NOT switched off, the store could not be written: ${names.join(", ")}` : "the store could not be written" }, "This report is not kept in the log: the store could not be written. Send it now.");
     return 1;
   }

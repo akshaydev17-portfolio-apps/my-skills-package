@@ -14,9 +14,11 @@ import { DECLARED, LIVE_STORE, PREPROD_STORE, REPO, cli, cloneOf, flagsFetch, fl
 
 const SHA_C = "c".repeat(40);
 const BROKEN = ["--broken", "MP pages are blank", "--seen", "https://example.com/demo/mp/"];
-const run = (world, argv, opts) => cli(main, world, [...argv, "--repo", REPO, "--clone", cloneOf(), "--config", writeConfig()], opts);
+const run = (world, argv, { clone = cloneOf(), repo = REPO } = {}) => cli(main, world, [...argv, "--repo", repo, "--clone", clone, "--config", writeConfig()]);
 const live = (world, argv) => run(world, ["flags", ...argv, "--env", "production", "--by", "first-mate"]);
-const rollback = (world, sha, extra = [...BROKEN, "--by", "first-mate"]) => run(world, ["rollback", "--env", "production", "--to", sha, ...extra]);
+const rollback = (world, sha, extra = [...BROKEN, "--by", "first-mate"], opts) => run(world, ["rollback", "--env", "production", "--to", sha, ...extra], opts);
+/** An app with no switches: no store, and no Worker config that binds FLAGS. */
+const unbound = () => ({ clone: cloneOf(DECLARED, { "wrangler.jsonc": wranglerText({ live: null, preprod: null }) }) });
 const ok = async (running) => { const r = await running; assert.equal(r.code, 0, r.out); return r; };
 const onNames = (world) => Object.entries(stored(world, LIVE_STORE, "state")?.flags ?? {}).filter(([, f]) => f.on).map(([n]) => n).sort();
 const APPLY = [...BROKEN, "--by", "first-mate", "--apply"];
@@ -218,7 +220,7 @@ function assertStoreUnread(r, error) {
   const third = report.split("\n").find((l) => l.startsWith("3. "));
   assert.match(third, /nothing yet\. Which switches are on is unknown, because the switch store could not be read: /);
   assert.match(third, error);
-  assert.match(third, /run: portfolio-app rollback --env production --to a{40} --broken "<what broke>" --seen <what showed it> --by first-mate --apply$/);
+  assert.match(third, /run: portfolio-app rollback --env production --to a{40} --broken "<what broke>" --seen <what showed it> --by "first-mate" --apply$/);
   assert.match(report, /4\. Live now: commit a{40}; which switches are on is unknown/);
   assert.match(report, /Send it now\.\)$/);
   assert.ok(!r.out.includes(ACCOUNT), "no account id is printed");
@@ -228,14 +230,14 @@ test("rollback --broken never waits on the store: an app with no switches whose 
   const world = flagsWorld({ stores: false });
   world.site.workers.demo = worker([workerVersion("v-b", SHA_B), workerVersion("v-a", SHA_A)]);
   world.site.kvDeny = { deploy: "all" };
-  const plan = await ok(rollback(world, SHA_A));
+  const plan = await ok(rollback(world, SHA_A, undefined, unbound()));
   assert.match(plan.out, /Switches: unknown, the switch store could not be read: the deploy token .* add "Workers KV Storage: Edit"/);
   assert.match(plan.out, /with --apply they are rolled back all the same/);
   assert.deepEqual(plan.http.calls.filter(isWrite), []);
-  assertStoreUnread(await rollback(world, SHA_A, APPLY), /the deploy token .* may not read the account's key-value stores — add "Workers KV Storage: Edit" to it/);
+  assertStoreUnread(await rollback(world, SHA_A, APPLY, unbound()), /the deploy token .* may not read the account's key-value stores — add "Workers KV Storage: Edit" to it/);
 
   world.site.kvDeny = {};
-  const again = await ok(rollback(world, SHA_A, APPLY));
+  const again = await ok(rollback(world, SHA_A, APPLY, unbound()));
   assert.match(again.out, /live is already running a{40}; nothing was changed/);
 });
 
@@ -272,6 +274,56 @@ test("rollback --broken with FLAGS bound to another store, or a store that is do
   assertStoreUnread(await rollback(down, SHA_A, APPLY), /service temporarily unavailable/);
 });
 
+test("rollback --broken under a repo name that has no store, while the Workers bind FLAGS, does not say that no switch is on", async () => {
+  const world = await brokenWorld();
+  const renamed = { repo: "owner/renamed" };
+  const error = /no switch store "renamed-flags" exists .* wrangler\.jsonc binds FLAGS in production/;
+  assert.match((await ok(rollback(world, SHA_A, undefined, renamed))).out, error);
+  const r = await rollback(world, SHA_A, APPLY, renamed);
+  assertStoreUnread(r, error);
+  assert.doesNotMatch(r.out, /has no switch store/);
+  await ok(rollback(world, SHA_A, APPLY));
+  assert.deepEqual(onNames(world), ["mp-attendance"], "with the repo the store was made for, the same command finishes");
+});
+
+test("rollback --broken: a log entry that cannot be read is never passed over for an older one", async () => {
+  // The newest entry of A's time live switched mp-attendance off; under B it was turned on again.
+  const switchedOff = async () => {
+    const world = flagsWorld();
+    world.site.workers.demo = worker([workerVersion("v-a", SHA_A)]);
+    await ok(live(world, ["release", "--sha", SHA_A, "--word", "release a with attendance", "--flag", "mp-attendance"]));
+    await ok(live(world, ["off", "--flag", "mp-attendance", ...BROKEN]));
+    const key = Object.keys(world.site.kv.values[LIVE_STORE]).filter((k) => k.startsWith("log/")).sort().at(-1);
+    goesLive(world, SHA_B);
+    await ok(run(world, ["flags", "release", "--env", "production", "--sha", SHA_B, "--word", "release b with attendance", "--flag", "mp-attendance", "--by", "first-mate"]));
+    return { world, key };
+  };
+  for (const garbled of ["{oops", "null", "{}"]) {
+    const { world, key } = await switchedOff();
+    const values = world.site.kv.values[LIVE_STORE];
+    const sound = values[key];
+    values[key] = garbled;
+    const r = await rollback(world, SHA_A, APPLY);
+    assertStoreUnread(r, /the store's "log\/2027-/);
+    assert.ok(r.out.includes(key), "the entry is named");
+    values[key] = sound;
+    await ok(rollback(world, SHA_A, APPLY));
+    assert.deepEqual(onNames(world), [], "what was off when A was last live goes off");
+  }
+});
+
+test("rollback --broken prints a name with a space so that the command can be pasted", async () => {
+  const by = [...BROKEN, "--by", "First Mate", "--apply"];
+  const unread = await brokenWorld();
+  unread.site.kvReadFails = true;
+  assert.match((await rollback(unread, SHA_A, by)).out, /run: portfolio-app rollback .* --by "First Mate" --apply\n/);
+  const refused = await brokenWorld();
+  refused.site.kvDeny = { deploy: "write" };
+  const { out } = await rollback(refused, SHA_A, by);
+  assert.match(out, /portfolio-app flags off .* --by "First Mate" --broken/);
+  assert.match(out, /portfolio-app flags rolled-back .* --by "First Mate" --broken/);
+});
+
 test("rollback --broken: when what live runs cannot be read after the Workers went back, the switches still go off and the report is printed", async () => {
   const world = await brokenWorld();
   world.site.blindAfterDeploy = true;
@@ -292,7 +344,7 @@ test("rollback --broken: when what live runs cannot be read after the Workers we
   const none = flagsWorld({ stores: false });
   none.site.workers.demo = worker([workerVersion("v-b", SHA_B), workerVersion("v-a", SHA_A)]);
   none.site.blindAfterDeploy = true;
-  const blind = await rollback(none, SHA_A, APPLY);
+  const blind = await rollback(none, SHA_A, APPLY, unbound());
   assert.equal(blind.code, 1, blind.out);
   assert.match(blind.out, /4\. Live now: commit unknown \(.*; the app has no switch store, so no switch is on/);
 });
@@ -344,8 +396,8 @@ test("rollback --broken: when the store refuses the write, the Workers are back,
   assert.equal(r.code, 1, r.out);
   assert.equal(deployments(r).length, 1, "the release is rolled back all the same");
   assert.match(r.out, /✗ the Workers are rolled back, but the switch store was NOT written: the deploy token .* may not write to the switch store "demo-flags" — add "Workers KV Storage: Edit" to it/);
-  assert.match(r.out, /NOT switched off: bill-search\. Do it now: portfolio-app flags off --env production --flag bill-search --by first-mate --broken "<what broke>" --seen <what showed it>/);
-  assert.match(r.out, /Then record the rollback: portfolio-app flags rolled-back --env production --to a{40} --by first-mate --broken/);
+  assert.match(r.out, /NOT switched off: bill-search\. Do it now: portfolio-app flags off --env production --flag bill-search --by "first-mate" --broken "<what broke>" --seen <what showed it>/);
+  assert.match(r.out, /Then record the rollback: portfolio-app flags rolled-back --env production --to a{40} --by "first-mate" --broken/);
   assert.match(r.out, /AFTER-REPORT: owner\/demo, live\./);
   assert.match(r.out, /3\. Switched off with it, because it was not on when aaaaaaa was last live: nothing \(NOT switched off, the store could not be written: bill-search\)/);
   assert.match(r.out, /4\. Live now: commit a{40}; switches on: bill-search, mp-attendance\n/);
@@ -369,16 +421,16 @@ test("rollback --broken is not held up by a clone that lacks the commit returned
 test("rollback --broken of an app with no switch store rolls back and still prints the report", async () => {
   const world = flagsWorld({ stores: false });
   world.site.workers.demo = worker([workerVersion("v-b", SHA_B), workerVersion("v-a", SHA_A)]);
-  const plan = await ok(rollback(world, SHA_A));
+  const plan = await ok(rollback(world, SHA_A, undefined, unbound()));
   assert.match(plan.out, /Switches: owner\/demo has no switch store, so there is none to switch off/);
-  const done = await ok(rollback(world, SHA_A, [...BROKEN, "--by", "first-mate", "--apply"]));
+  const done = await ok(rollback(world, SHA_A, APPLY, unbound()));
   assert.equal(deployments(done).length, 1);
   assert.deepEqual(kvWrites(done), []);
   assert.match(done.out, /1\. Rolled back at .* live went from b{40} back to a{40}\.\n2\. What was seen: "MP pages are blank"/);
   assert.match(done.out, /3\. Switched off with it, because it was not on when aaaaaaa was last live: nothing\n4\. Live now: commit a{40}; the app has no switch store, so no switch is on/);
   assert.match(done.out, /6\. To put it back, which needs the owner's word: a new release \(release\.yml\) of a commit that fixes it\n/);
   assert.match(done.out, /\(This report is not kept anywhere: the app has no switch store\. Send it now\.\)\ndone$/);
-  const twice = await ok(rollback(world, SHA_A, [...BROKEN, "--by", "first-mate", "--apply"]));
+  const twice = await ok(rollback(world, SHA_A, APPLY, unbound()));
   assert.match(twice.out, /live is already running a{40}; nothing was changed/);
   assert.doesNotMatch(twice.out, /AFTER-REPORT/);
 });

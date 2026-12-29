@@ -53,6 +53,8 @@ export function declarationAt(run, cloneDir, sha) {
   throw new Error(`the clone at ${cloneDir} does not have commit ${sha} (git fetch, then run again)`);
 }
 
+const missingStore = (repo, environment) => `no switch store "${storeName(repo, environment)}" exists — create it with: portfolio-app bootstrap ${environment === PREPROD ? "--env preprod " : ""}--flags-only --repo ${repo}`;
+
 /**
  * The store of `repo` in `environment`: `{ id, title, bound }`. `bound` counts the Worker
  * configs that bind it. Refuses when the store does not exist, and when a config binds
@@ -60,11 +62,11 @@ export function declarationAt(run, cloneDir, sha) {
  */
 export async function findStore(cf, { repo, environment, configs = [] }) {
   const store = await lookupStore(cf, { repo, environment, configs });
-  if (!store) throw new Error(`no switch store "${storeName(repo, environment)}" exists — create it with: portfolio-app bootstrap ${environment === PREPROD ? "--env preprod " : ""}--flags-only --repo ${repo}`);
+  if (!store) throw new Error(missingStore(repo, environment));
   return store;
 }
 
-/** As findStore, but null when the store does not exist: an app with no switches has none. */
+/** As findStore, but null when the store does not exist and no config binds FLAGS in that environment: an app with no switches. */
 export async function lookupStore(cf, { repo, environment, configs = [] }) {
   const title = storeName(repo, environment);
   let stores;
@@ -74,16 +76,16 @@ export async function lookupStore(cf, { repo, environment, configs = [] }) {
     throw permissionError(err, { token: DEPLOY_TOKEN, doing: "read the account's key-value stores" });
   }
   const store = stores.find((s) => s.title === title);
-  if (!store) return null;
   let bound = 0;
   for (const { file, config } of configs) {
     for (const entry of bindingsOf(config, environment).kv_namespaces ?? []) {
       if (entry?.binding !== FLAGS_BINDING) continue;
+      if (!store) throw new Error(`${missingStore(repo, environment)}. But ${file} binds ${FLAGS_BINDING} in ${environment}, so its Workers may read a store of another name: if the repo was renamed or --repo is wrong, pass the --repo that store was made for`);
       if (entry.id !== store.id) throw new Error(`${file} binds ${FLAGS_BINDING} in ${environment} to a store that is not "${title}"; the tool will not turn a switch the Workers do not read (check-env says what is wrong)`);
       bound += 1;
     }
   }
-  return { ...store, bound };
+  return store ? { ...store, bound } : null;
 }
 
 export const emptyState = () => ({ version: 1, flags: {}, updated: null });
@@ -388,18 +390,15 @@ function formatRollbackReport(entry, { repo }) {
  * `{ on: [<name>], entry }`, from the newest log entry written while live ran `sha`; `entry` is
  * null, and `on` empty, when the newest `limit` entries hold none. Every write to the store adds
  * an entry that names the commit live ran then and what was stored as on after it, so the
- * newest one for `sha` is the state at the end of its time live.
+ * newest one for `sha` is the state at the end of its time live. Throws when an entry on the
+ * way there cannot be read: it may be that newest one.
  */
 export async function lastLiveState(cf, storeId, sha, { limit = 200 } = {}) {
   const keys = (await listKeys(cf, storeId, LOG_PREFIX)).sort().slice(-limit).reverse();
   for (const key of keys) {
-    let entry = null;
-    try {
-      entry = await readKey(cf, storeId, key);
-    } catch {
-      // An entry that cannot be read says nothing.
-    }
-    if (isObject(entry) && entry.commit === sha && Array.isArray(entry.stored_on_after)) return { on: entry.stored_on_after, entry: entry.id ?? key.slice(LOG_PREFIX.length), read: keys.length };
+    const entry = await readKey(cf, storeId, key);
+    if (!isObject(entry) || entry.commit === undefined || !Array.isArray(entry.stored_on_after)) throw new Error(`the store's "${key}" could not be read as a log entry, and it may be the one that says which switches were on when ${sha.slice(0, 7)} was last live`);
+    if (entry.commit === sha) return { on: entry.stored_on_after, entry: entry.id ?? key.slice(LOG_PREFIX.length), read: keys.length };
   }
   return { on: [], entry: null, read: keys.length };
 }
