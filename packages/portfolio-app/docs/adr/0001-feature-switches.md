@@ -35,7 +35,8 @@ Trunk-based development with feature switches, built once in this tool.
 
 1. **Where a switch lives.** A Workers KV namespace for each app and environment, named from
    the repo: `<repo>-flags` and `<repo>-flags-preprod`, bound in the app's Workers as `FLAGS`.
-   It holds the on and off states, a log of every flip and release, and the release notes.
+   It holds the on and off states, a log of every flip and release, the release record, and the
+   release notes.
 2. **How it is read.** App code asks through the OpenFeature interface. This package supplies
    the provider behind it, one file with no imports that an app copies. Apps never read the
    store directly, so a managed provider can replace this one without a change to app code.
@@ -81,8 +82,8 @@ Decided against, and why:
   cannot today.
 - The store is outside the app's database and outside a Worker version, so a restore or a
   rollback changes no switch. The other side of that: a rollback does not switch off what was
-  turned on since the version it returns to. Until `rollback` does that itself, it is a step
-  the operator takes.
+  turned on since the version it returns to, nor withdraw that release's notes. Until `rollback`
+  does that itself, they are steps the operator takes (`flags off`, `flags rolled-back`).
 - Not built with this decision, and still wanted by the design: a recorded pre-prod check that
   the release gate and a live turn-on would require; the per-request override hosted checks
   would use for it; the reader for pages and for Python Workers. The README lists them.

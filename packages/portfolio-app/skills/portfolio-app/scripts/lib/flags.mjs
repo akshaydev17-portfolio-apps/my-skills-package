@@ -6,12 +6,13 @@
 //   - A switch cannot be on unless every switch it depends on is on. That is held three
 //     times: at merge (flags check), at a flip (here) and at every read (the provider).
 //   - pre-prod: on and off need nothing but the operator's name.
-//   - live, on: the owner's words for it, quoted. Every switch is named; a dependency that
-//     is off is never turned on for the caller.
+//   - live, on: the owner's words for it, quoted. Every switch that goes on is named: a
+//     dependency that is off is never turned on for the caller, and one that was held off
+//     does not come back by itself.
 //   - live, off: the owner's words, or, for something broken, what broke and what showed
 //     it. The emergency switches off everything that depends on it in the same write, and
 //     prints the report the owner is owed.
-//   - Every flip and every release writes one log entry that is never changed afterwards.
+//   - Every flip, release, recorded rollback and withdrawn note writes one log entry that is never changed afterwards.
 //   - The tool removes no switch. It lists the candidates; the owner decides.
 
 import { publicReleaseNotes, resolveFlags, retiredOn } from "../../reader/flags-provider.mjs";
@@ -19,7 +20,8 @@ import { notRunning, runningVersion } from "./deploys.mjs";
 import { PREPROD, PRODUCTION } from "./env.mjs";
 import { bindingsOf } from "./configs.mjs";
 import { FLAGS_FILE, dependantsOf, dependenciesOf, emptyDeclaration, parseFlagsFile } from "./flags-file.mjs";
-import { FLAGS_BINDING, LOG_PREFIX, NOTES_KEY, STATE_KEY, listKeys, listStores, permissionError, readKey, storeName, writeKeys } from "./flags-store.mjs";
+import { FLAGS_BINDING, LOG_PREFIX, NOTES_KEY, RELEASES_KEY, STATE_KEY, listKeys, listStores, permissionError, readKey, storeName, writeKeys } from "./flags-store.mjs";
+import { noteLines } from "./release-record.mjs";
 
 /** Days a switch has been on in live before it is listed as a candidate for removal; days off everywhere before the same. */
 export const SETTLED_ON_DAYS = 14;
@@ -86,6 +88,10 @@ export async function readState(cf, storeId) {
 const isStoredOn = (state, name) => isObject(state.flags[name]) && state.flags[name].on === true;
 /** The names stored as on, sorted. */
 export const storedOn = (state) => Object.keys(state.flags).filter((n) => isStoredOn(state, n)).sort();
+/** The switches a build with this declaration serves as on, sorted. */
+export const servedOn = (declaration, state) => [...resolveFlags(declaration.flags, state.flags)].filter(([, f]) => f.on).map(([n]) => n).sort();
+/** Every name whose feature that build shows: its switch is served as on, or was removed with the feature kept. */
+export const shownBy = (declaration, state) => new Set([...servedOn(declaration, state), ...retiredOn(declaration)]);
 
 /**
  * The one commit every Worker in `workers` is running: `{ sha, problem, deployedAt }`. `sha`
@@ -109,64 +115,86 @@ export async function runningCommit(cf, workers) {
 // ------------------------------------------------------------------------------------------
 // A flip.
 
-/** What a request to flip must carry, by environment and direction: a list of problems. */
-export function flipRequestProblems({ environment, to, word, broken, seen, by }) {
+/**
+ * What a request to write must carry, by environment and by what it does: a list of problems.
+ * `to` is "on" (a release too), "off", "rolled-back" or "withdraw".
+ */
+export function flipRequestProblems({ environment, to, word, broken, seen, reason, by }) {
+  const undoes = to === "off" || to === "rolled-back";
   const problems = [];
   if (!by) problems.push(`say who is running this: --by <name> (or PORTFOLIO_APP_OPERATOR)`);
   else if (/@/.test(by) || /[\u0000-\u001f]/.test(by) || by.length > 80) problems.push(`--by is a name on one line, not an email address`);
-  for (const [flag, value] of [["--word", word], ["--broken", broken], ["--seen", seen]]) {
+  for (const [flag, value] of [["--word", word], ["--broken", broken], ["--seen", seen], ["--reason", reason]]) {
     if (value !== undefined && (value.trim() === "" || /[\u0000-\u001f]/.test(value) || value.length > 500)) problems.push(`${flag} must be one line of at most 500 characters`);
   }
-  if (to === "on" && (broken !== undefined || seen !== undefined)) problems.push(`--broken and --seen are for switching off something broken; nothing is turned on by them`);
-  if (to === "off" && word !== undefined && (broken !== undefined || seen !== undefined)) problems.push(`give the owner's words (--word) or what broke (--broken and --seen), not both`);
-  if (to === "off" && (broken === undefined) !== (seen === undefined)) problems.push(`an emergency switch-off needs both --broken "<what broke>" and --seen <the address or check output that showed it>`);
+  if (!undoes && (broken !== undefined || seen !== undefined)) problems.push(`--broken and --seen are for switching off something broken; nothing is turned on by them`);
+  if (undoes && word !== undefined && (broken !== undefined || seen !== undefined)) problems.push(`give the owner's words (--word) or what broke (--broken and --seen), not both`);
+  if (undoes && (broken === undefined) !== (seen === undefined)) problems.push(`${to === "off" ? "an emergency switch-off" : "a rollback of something broken"} needs both --broken "<what broke>" and --seen <the address or check output that showed it>`);
+  if (to === "withdraw" && reason === undefined) problems.push(`say why the note is withdrawn: --reason "<why>"`);
   if (environment === PRODUCTION) {
     if (to === "on" && word === undefined) problems.push(`turning a switch on in live needs the owner's words for it: --word "<what the owner said>"`);
-    if (to === "off" && word === undefined && broken === undefined) problems.push(`switching off in live needs the owner's words (--word "<what the owner said>"), or, if it is broken, --broken "<what broke>" --seen <what showed it>`);
+    if (undoes && word === undefined && broken === undefined) problems.push(`${to === "off" ? "switching off in live" : "recording a rollback of live"} needs the owner's words (--word "<what the owner said>"), or, if it is broken, --broken "<what broke>" --seen <what showed it>`);
   }
   return problems;
 }
 
 /**
  * What turning `names` `to` on or off would change: `{ changes, already, problems }`.
- * `changes` is `[{ name, from, to, because? }]`; `because` names the switch a dependant was
- * switched off with. `declaration` is the flags.json of the commit the environment runs
- * (null when that could not be read, which stops a turn-on and not a switch-off).
+ * `changes` is `[{ name, from, to, because?, by_release? }]`, one for each switch whose served
+ * state changes. `because` names the switch it follows; `by_release` marks a change made by the
+ * code that went live and not by the store, which stays as it is. A switch turned off that was
+ * not known to be served is `from` "stored on".
+ * `declaration` is the flags.json of the commit the environment runs (null when that could not
+ * be read, which stops a turn-on and not a switch-off). `before` is what was shown until now:
+ * by the same commit, unless a release or a rollback is being recorded.
  */
-export function planFlip({ declaration, state, names, to, environment, emergency = false, withDependants = false }) {
+export function planFlip({ declaration, state, names, to, environment, emergency = false, withDependants = false, before = declaration ? shownBy(declaration, state) : new Set() }) {
   const problems = [];
   const changes = [];
   const already = [];
   const where = envName(environment);
   const flags = declaration?.flags ?? {};
   const wanted = [...new Set(names)];
-  if (wanted.length === 0) problems.push(`name the switch: --flag <name> (repeat it for more than one)`);
 
   if (to === "on") {
-    if (!declaration) problems.push(`cannot tell which switches ${where} has: its commit could not be read`);
-    for (const name of declaration ? wanted : []) {
+    if (!declaration) return { changes, already, problems: [`cannot tell which switches ${where} has: its commit could not be read`] };
+    const served = servedOn(declaration, state);
+    const kept = retiredOn(declaration);
+    for (const name of wanted) {
       if (!(name in flags)) {
         const retired = declaration.retired.find((r) => r.name === name);
-        problems.push(retired ? `"${name}" was retired; a retired switch is never turned on again` : `the commit ${where} is running does not declare "${name}" in ${FLAGS_FILE}`);
+        if (kept.has(name) && !before.has(name)) changes.push({ name, from: "off", to: "on", by_release: true });
+        else problems.push(retired ? `"${name}" was retired; a retired switch is never turned on again` : `the commit ${where} is running does not declare "${name}" in ${FLAGS_FILE}`);
         continue;
       }
-      const missing = dependenciesOf(flags, name).filter((d) => !wanted.includes(d) && !(d in flags && isStoredOn(state, d) && resolveFlags(flags, state.flags).get(d)?.on));
+      const missing = dependenciesOf(flags, name).filter((d) => !wanted.includes(d) && !served.includes(d));
       if (missing.length > 0) {
         problems.push(`"${name}" needs ${quote(missing)}, which ${missing.length > 1 ? "are" : "is"} off in ${where}: name ${missing.length > 1 ? "them" : "it"} in the same command (--flag ${missing[0]} --flag ${name}), or turn ${missing.length > 1 ? "them" : "it"} on first`);
         continue;
       }
-      if (isStoredOn(state, name)) already.push(name);
+      if (before.has(name)) already.push(name);
       else changes.push({ name, from: "off", to: "on" });
     }
+    const after = shownBy(declaration, nextState(state, changes, {}));
+    const unnamed = [...after].filter((name) => !before.has(name) && !wanted.includes(name));
+    if (environment === PRODUCTION && unnamed.length > 0) {
+      problems.push(`${quote(unnamed)} ${unnamed.length > 1 ? "were" : "was"} off in ${where} and would be on after this: every switch that goes on in ${where} is named, on the owner's word for it. Add ${unnamed.map((n) => `--flag ${n}`).join(" ")}, or switch ${unnamed.length > 1 ? "them" : "it"} off first`);
+    }
+    for (const name of unnamed) {
+      const because = dependenciesOf(flags, name).find((d) => changes.some((c) => c.name === d && c.to === "on"));
+      changes.push({ name, from: "off", to: "on", ...(because ? { because } : { by_release: true }) });
+    }
+    for (const name of before) if (!after.has(name)) changes.push({ name, from: "on", to: "off", by_release: true });
     return { changes, already, problems };
   }
 
+  const from = (name) => (name in flags && before.has(name) ? "on" : "stored on");
   for (const name of wanted) {
     if (!(name in flags) && !(name in state.flags)) {
       problems.push(`"${name}" is not a switch of ${where}: neither its ${FLAGS_FILE} nor its store names it`);
       continue;
     }
-    if (isStoredOn(state, name)) changes.push({ name, from: "on", to: "off" });
+    if (isStoredOn(state, name)) changes.push({ name, from: from(name), to: "off" });
     else already.push(name);
   }
   // What depends on a switch being turned off, and is stored as on, cannot stay on.
@@ -174,19 +202,20 @@ export function planFlip({ declaration, state, names, to, environment, emergency
     const dependants = dependantsOf(flags, name).filter((d) => isStoredOn(state, d) && !wanted.includes(d));
     if (dependants.length === 0) continue;
     if (emergency || withDependants) {
-      for (const dependant of dependants) if (!changes.some((c) => c.name === dependant)) changes.push({ name: dependant, from: "on", to: "off", because: name });
+      for (const dependant of dependants) if (!changes.some((c) => c.name === dependant)) changes.push({ name: dependant, from: from(dependant), to: "off", because: name });
     } else {
-      problems.push(`"${name}" is needed by ${quote(dependants)}, which ${dependants.length > 1 ? "are" : "is"} on in ${where}: name ${dependants.length > 1 ? "them" : "it"} too, or pass --with-dependants to switch ${dependants.length > 1 ? "them" : "it"} off with it`);
+      problems.push(`"${name}" is needed by ${quote(dependants)}, which ${dependants.length > 1 ? "are" : "is"} stored as on in ${where}: name ${dependants.length > 1 ? "them" : "it"} too, or pass --with-dependants to switch ${dependants.length > 1 ? "them" : "it"} off with it`);
     }
   }
   return { changes, already, problems };
 }
 
-/** The state after `changes`, each changed switch stamped with when and by which log entry. */
+/** The state after `changes`, each switch changed in the store stamped with when and by which log entry. */
 export function nextState(state, changes, { at, entry }) {
   const flags = { ...state.flags };
-  for (const change of changes) flags[change.name] = { on: change.to === "on", since: at, entry };
-  return { version: 1, flags, updated: changes.length > 0 ? at : state.updated };
+  const flips = changes.filter((c) => !c.by_release);
+  for (const change of flips) flags[change.name] = { on: change.to === "on", since: at, entry };
+  return { version: 1, flags, updated: flips.length > 0 ? at : state.updated };
 }
 
 // ------------------------------------------------------------------------------------------
@@ -202,18 +231,19 @@ export function nextState(state, changes, { at, entry }) {
  *     ("settled": "on") and loses it when the feature was scratched;
  *   - a switch the running commit does not know (after a rollback) keeps its line while it is
  *     stored as on. It is not served meanwhile: see publicReleaseNotes;
- *   - `changeNotes` (a release's approved lines for changes that have no switch) are added.
+ *   - the approved notes for changes that have no switch are the ones the release record
+ *     serves: a withdrawn one is not in the document at all.
  * `declaration` is the flags.json of the commit the environment runs, or null when that could
- * not be read: then only the lines of switches that are off go.
+ * not be read or is not sound: then, of the features, only the lines of switches that are off go.
  * `refresh` re-reads each feature line's words from the declaration (a release does that).
  */
-export function nextNotes(notes, { declaration, state, changes = [], changeNotes = [], commit = null, at, refresh = false }) {
+export function nextNotes(notes, { declaration, state, changes = [], record, at, refresh = false }) {
   const date = at.slice(0, 10);
   const flags = declaration?.flags ?? {};
   const kept = retiredOn(declaration);
   const scratched = new Set((declaration?.retired ?? []).filter((r) => r.settled === "scratched").map((r) => r.name));
   const resolved = resolveFlags(flags, state.flags);
-  const changedNames = new Set(changes.map((c) => c.name));
+  const changedNames = new Set(changes.filter((c) => !c.by_release).map((c) => c.name));
   const keepsLine = (name) => {
     if (changedNames.has(name) || scratched.has(name)) return false;
     if (resolved.has(name)) return resolved.get(name).on;
@@ -222,15 +252,13 @@ export function nextNotes(notes, { declaration, state, changes = [], changeNotes
   const stored = (isObject(notes) && Array.isArray(notes.entries) ? notes.entries : [])
     .filter((e) => isObject(e) && typeof e.note === "string" && typeof e.date === "string" && (e.kind === "change" || (e.kind === "feature" && typeof e.flag === "string")));
 
-  const lines = stored.filter((e) => e.kind === "change" || keepsLine(e.flag))
-    .map((e) => (refresh && e.kind === "feature" && flags[e.flag] ? { ...e, note: flags[e.flag].release_note } : e));
-  const listed = new Set(lines.filter((e) => e.kind === "feature").map((e) => e.flag));
+  const lines = stored.filter((e) => e.kind === "feature" && keepsLine(e.flag))
+    .map((e) => (refresh && flags[e.flag] ? { ...e, note: flags[e.flag].release_note } : e));
+  const listed = new Set(lines.map((e) => e.flag));
   const features = [...resolved].filter(([name, flag]) => flag.on && !listed.has(name))
     .map(([name]) => ({ date: typeof state.flags[name].since === "string" ? state.flags[name].since.slice(0, 10) : date, kind: "feature", flag: name, note: flags[name].release_note }));
-  const fresh = changeNotes.filter((note) => !lines.some((e) => e.kind === "change" && e.note === note && e.commit === commit))
-    .map((note) => ({ date, kind: "change", note, ...(commit ? { commit } : {}) }));
   // Newest first; lines of one day keep the order they were written in.
-  const entries = [...fresh, ...features, ...lines].map((e, i) => [e, i]).sort(([a, i], [b, j]) => b.date.localeCompare(a.date) || i - j).map(([e]) => e);
+  const entries = [...noteLines(record), ...features, ...lines].map((e, i) => [e, i]).sort(([a, i], [b, j]) => b.date.localeCompare(a.date) || i - j).map(([e]) => e);
   const changed = !isObject(notes) || JSON.stringify(entries) !== JSON.stringify(stored);
   return { doc: { version: 1, updated: changed ? at : notes.updated ?? at, entries }, changed };
 }
@@ -263,20 +291,30 @@ export async function readLog(cf, storeId, { limit = 20 } = {}) {
   return entries;
 }
 
-const describeChange = (c) => `${c.name}: ${c.from} → ${c.to}${c.because ? ` (it depends on ${c.because})` : ""}`;
+/** One change of a plan or a log entry, as a line. */
+export const describeChange = (c) => `${c.name}: ${c.from} → ${c.to}${c.because ? ` (it depends on ${c.because})` : c.by_release ? " (by the code that went live)" : ""}`;
 
 /** One log entry as lines a person reads. */
 export function formatEntry(entry) {
   if (entry.unreadable) return [`${entry.id}  (this entry could not be read)`];
   const lines = [`${entry.id}  ${entry.kind}  by ${entry.by}`];
   if (entry.kind === "release") lines.push(`    released ${entry.released}`);
+  if (entry.kind === "rollback") lines.push(`    rolled back to ${entry.released}`);
   for (const change of entry.changes ?? []) lines.push(`    ${describeChange(change)}`);
   for (const note of entry.notes ?? []) lines.push(`    note: ${note}`);
+  for (const note of entry.withdrawn ?? []) lines.push(`    withdrawn note: ${note}`);
+  for (const note of entry.restored ?? []) lines.push(`    note served again: ${note}`);
+  if (entry.reason) lines.push(`    reason: ${entry.reason}`);
   if (entry.word) lines.push(`    on the owner's word: "${entry.word}"`);
   if (entry.broken) lines.push(`    broken: "${entry.broken}"  seen: ${entry.seen}`);
   lines.push(`    ${envName(entry.environment)} was running ${entry.commit ?? `an unknown commit (${entry.commit_problem})`}`);
   return lines;
 }
+
+/** Which switches are on after an entry: what is served, or, when that is not known, what the store holds and that it is only that. */
+export const describeOn = (entry) => (entry.on_after
+  ? `switches on: ${entry.on_after.join(", ") || "none"}`
+  : `switches stored as on: ${entry.stored_on_after.join(", ") || "none"} (which of them it serves could not be read)`);
 
 /** The report the owner is owed after an emergency switch-off, from its log entry alone. */
 export function formatAfterReport(entry, { repo }) {
@@ -288,7 +326,7 @@ export function formatAfterReport(entry, { repo }) {
     `1. Switched off at ${utc(entry.at)}: ${named.join(", ")}`,
     `2. What was seen: "${entry.broken}" (${entry.seen})`,
     `3. Switched off with it, because it depends on it: ${dragged.length > 0 ? dragged.join(", ") : "nothing"}`,
-    `4. Live now: commit ${entry.commit ?? `unknown (${entry.commit_problem})`}; switches on: ${entry.on_after.length > 0 ? entry.on_after.join(", ") : "none"}`,
+    `4. Live now: commit ${entry.commit ?? `unknown (${entry.commit_problem})`}; ${describeOn(entry)}`,
     `5. Not touched: the app's data, every other switch, pre-prod, and the release itself (live runs the same commit as before).`,
     `6. To put it back, which needs the owner's word: portfolio-app flags on --env ${PRODUCTION} ${back.map((n) => `--flag ${n}`).join(" ")} --by <name> --word "<the owner's words>"`,
     `7. Next: the fix goes to main, then to pre-prod, then back to the owner.`,
@@ -296,42 +334,45 @@ export function formatAfterReport(entry, { repo }) {
 }
 
 // ------------------------------------------------------------------------------------------
-// Writing: one flip or one release, as one request to the store.
+// Writing: one flip, release, rollback or withdrawn note, as one request to the store.
 
 /**
- * Writes `changes` (and, for a release, its record) to the store: the log entry, the state
- * and the release notes go in one request. Returns `{ entry, state, notes }`. `declaration` is
- * the running commit's, or null when it could not be read.
+ * Writes one log entry of `kind` and what goes with it: the state after `changes`, the release
+ * record and the release notes, in one request. Returns `{ entry, state }`. `declaration` is the
+ * running commit's, or null when it could not be read or is not sound. `nextRecord`, given when
+ * and by which entry, returns the record after this entry and the notes it withdrew and restored
+ * (goLive, withdrawNote). `logged` is what else the entry holds.
  */
-export async function writeFlip({ cf, randomBytes, now }, { store, environment, state, notes, declaration, changes, request, commit, release = null }) {
+export async function writeEntry({ cf, randomBytes, now }, { store, environment, kind, state, notes, record, declaration, changes = [], request, commit, nextRecord = null, logged = {} }) {
   const at = new Date(now()).toISOString().replace(/\.\d{3}Z$/, "Z");
   const id = entryId(at, randomBytes);
-  const emergency = request.broken !== undefined;
   const after = nextState(state, changes, { at, entry: id });
+  const recorded = nextRecord?.({ at, entry: id });
   const entry = {
-    version: 1, id, at, environment,
-    kind: release ? "release" : emergency ? "emergency-off" : "flip",
-    changes,
+    version: 1, id, at, environment, kind, changes,
     by: request.by,
     word: request.word ?? null,
     broken: request.broken ?? null,
     seen: request.seen ?? null,
-    ...(emergency && environment === PRODUCTION ? { report_owed: true } : {}),
+    ...(kind === "emergency-off" && environment === PRODUCTION ? { report_owed: true } : {}),
     commit: commit.sha,
     ...(commit.sha ? {} : { commit_problem: commit.problem }),
-    ...(release ? { released: release.sha, notes: release.notes } : {}),
-    on_after: storedOn(after),
+    ...logged,
+    ...(recorded ? { withdrawn: recorded.withdrawn, restored: recorded.restored } : {}),
+    on_after: declaration ? servedOn(declaration, after) : null,
+    stored_on_after: storedOn(after),
   };
-  const noted = nextNotes(notes, { declaration, state: after, changes, changeNotes: release?.notes ?? [], commit: release?.sha ?? null, at, refresh: Boolean(release) });
+  const noted = nextNotes(notes, { declaration, state: after, changes, record: recorded?.record ?? record, at, refresh: kind === "release" || kind === "rollback" });
   const pairs = [{ key: entryKey(id), value: entry }];
-  if (changes.length > 0) pairs.push({ key: STATE_KEY, value: after });
+  if (changes.some((c) => !c.by_release)) pairs.push({ key: STATE_KEY, value: after });
+  if (recorded) pairs.push({ key: RELEASES_KEY, value: recorded.record });
   if (noted.changed) pairs.push({ key: NOTES_KEY, value: noted.doc });
   try {
     await writeKeys(cf, store.id, pairs);
   } catch (err) {
     throw permissionError(err, { token: DEPLOY_TOKEN, doing: `write to the switch store "${store.title}"` });
   }
-  return { entry, state: after, notes: noted.doc };
+  return { entry, state: after };
 }
 
 // ------------------------------------------------------------------------------------------
@@ -409,7 +450,7 @@ export function formatReport({ repo, preprod, live, merged, gate, sinceRelease, 
   if (gate) lines.push(`                      release gate: ${gate.ok ? "passes" : `REFUSES (${gate.reasons.join("; ")}). This commit cannot be released yet.`}`);
   lines.push(`Live is running       ${running(live)}`, "");
   if (!preprod.commit.sha || !live.commit.sha) {
-    lines.push(`A release cannot be described until both commits can be read.`);
+    lines.push(`A release cannot be described until both commits can be read, each with a sound ${FLAGS_FILE}.`);
     return lines;
   }
   const same = preprod.commit.sha === live.commit.sha;
@@ -462,7 +503,10 @@ export function formatReport({ repo, preprod, live, merged, gate, sinceRelease, 
       if (here && after === "OFF") {
         if (inPreprod.get(name).on) {
           const needs = dependenciesOf(next.flags, name).filter((d) => !liveAfter.get(d)?.on);
-          turnable.push(`${name}${needs.length > 0 ? ` (only together with, or after, ${needs.join(", ")})` : ""}`);
+          const together = [name, ...needs];
+          const brings = servedOn(next, nextState(live.state, together.map((n) => ({ name: n, to: "on" })), {})).filter((n) => !liveAfter.get(n).on && !together.includes(n));
+          const conditions = [...(needs.length > 0 ? [`only together with, or after, ${needs.join(", ")}`] : []), ...(brings.length > 0 ? [`${brings.join(", ")} would come back on with it and must be named too`] : [])];
+          turnable.push(`${name}${conditions.length > 0 ? ` (${conditions.join("; ")})` : ""}`);
         } else notYet.push(`${name} (${inPreprod.get(name).cause === "dependency" ? `held off in pre-prod by ${inPreprod.get(name).heldBy.join(", ")}` : "off in pre-prod, so it has not been judged"})`);
       }
     }

@@ -40,9 +40,10 @@ import { migrateConfig, seedConfig } from "./lib/data.mjs";
 import { applyRollback, formatStatus, fullSha, planRollback, releaseGate, runningVersion, verifyDeploy } from "./lib/deploys.mjs";
 import { PREPROD, PRODUCTION, SERVICE_TOKEN_NAME, parseEnvironment, preprodHost } from "./lib/env.mjs";
 import {
-  declarationAt, envName, findStore, flipRequestProblems, formatAfterReport, formatEntry, formatReport, formatStatus as formatFlagStatus,
-  planFlip, readLog, readState, runningCommit, servedNotes, sinceLastRelease, storedOn, writeFlip,
+  declarationAt, describeChange, describeOn, envName, findStore, flipRequestProblems, formatAfterReport, formatEntry, formatReport, formatStatus as formatFlagStatus,
+  planFlip, readLog, readState, runningCommit, servedNotes, shownBy, sinceLastRelease, storedOn, writeEntry,
 } from "./lib/flags.mjs";
+import { goLive, holdsNote, readRecord, recordProblem, withdrawNote } from "./lib/release-record.mjs";
 import { applyFlagStore, formatFlagStorePlan, planFlagStore, usesFlags } from "./lib/flags-bootstrap.mjs";
 import { FLAGS_FILE, emptyDeclaration, isScanned, lineProblem, parseFlagsFile, scanReads, usageFindings } from "./lib/flags-file.mjs";
 import { NOTES_KEY, readKey } from "./lib/flags-store.mjs";
@@ -166,11 +167,19 @@ feature switches (one key-value store for each app and environment; the README h
                           [--note "<one line>"…] [--flag <name>…]
       Records a release after it ran: the commit, the approved one-line notes for changes
       that have no switch, and the switches turned on with it (each named). In production
-      it needs --word.
+      it needs --word. A switch that the release itself turns on is named like any other.
+  portfolio-app flags rolled-back --env <env> --to <commit> --by <name>
+                          [--word "<the owner's words>" | --broken "<what broke>" --seen <what showed it>]
+                          [--flag <name>…]
+      Records that a rollback has put an earlier recorded release back: the notes recorded for
+      the releases after it are withdrawn from the release-notes page. It rolls nothing back.
+      In production it needs --word, or --broken and --seen; --flag needs --word.
+  portfolio-app flags withdraw-note --env <env> --note "<the note, word for word>" --reason "<why>" --by <name>
+      Takes one recorded note off the release-notes page. The record keeps it, with the reason.
   portfolio-app flags notes --env <env>
       Prints what the app's release-notes page serves: released features and approved notes.
   portfolio-app flags log --env <env> [--entry <id>]
-      The newest flips and releases; with --entry, one of them (and its after-report).
+      The newest flips, releases, rollbacks and withdrawn notes; with --entry, one of them (and its after-report).
   The flags commands other than check read the deploy token, as status does.
 
 exit codes: 0 ok · 1 verify failed or a step failed · 2 usage error or plan conflict`;
@@ -498,9 +507,18 @@ function flagsRepo(values, run, cloneDir, command) {
 /**
  * The commit `environment` runs and the flags.json of that commit. When either cannot be
  * read, `declaration` is the clone's file and `from` is "clone": enough to show states and
- * to switch off, never to turn on.
+ * to switch off, never to turn on. `sound` is the declaration when it is the running commit's
+ * and passes the check, else null, and `doubt` then says why.
  */
-async function runningDeclaration({ cf, configs, environment, cloneDir }, run) {
+async function runningDeclaration(ctx, run) {
+  const running = await readRunningDeclaration(ctx, run);
+  const where = envName(ctx.environment);
+  const doubt = running.from !== "commit" ? `what ${where} is running could not be read: ${running.unread}`
+    : running.problems.length > 0 ? `the ${FLAGS_FILE} of the commit ${where} runs does not pass "flags check": ${running.problems.join("; ")}` : null;
+  return { ...running, doubt, sound: doubt ? null : running.declaration };
+}
+
+async function readRunningDeclaration({ cf, configs, environment, cloneDir }, run) {
   const commit = await runningCommit(cf, workersOf(configs, environment).map((w) => w.worker));
   if (commit.sha) {
     try {
@@ -521,9 +539,9 @@ async function flagsStatusCommand(values, deps) {
   return 0;
 }
 
-/** `--by`, `--word`, `--broken`, `--seen` as one request, or a usage error saying what is missing. */
+/** `--by`, `--word`, `--broken`, `--seen`, `--reason` as one request, or a usage error saying what is missing. */
 function flipRequest(values, deps, environment, to) {
-  const request = { environment, to, word: values.word, broken: values.broken, seen: values.seen, by: values.by ?? deps.env?.PORTFOLIO_APP_OPERATOR };
+  const request = { environment, to, word: values.word, broken: values.broken, seen: values.seen, reason: values.reason, by: values.by ?? deps.env?.PORTFOLIO_APP_OPERATOR };
   const problems = flipRequestProblems(request);
   if (problems.length > 0) throw new UsageError(problems.join("; "));
   return request;
@@ -535,13 +553,15 @@ const writer = (ctx, deps) => ({ cf: ctx.cf, randomBytes: deps.randomBytes ?? ra
 async function reportWrite(ctx, deps, written) {
   const { entry } = written;
   deps.log(`  recorded as ${entry.id} by ${entry.by}${entry.word ? `, on the owner's word: "${entry.word}"` : ""}; ${envName(ctx.environment)} was running ${entry.commit ?? "an unknown commit"}`);
-  if (entry.changes.length === 0) return 0;
+  for (const note of entry.withdrawn ?? []) deps.log(`  no longer served: ${note}`);
+  for (const note of entry.restored ?? []) deps.log(`  served again: ${note}`);
+  if (!entry.changes.some((c) => !c.by_release)) return 0;
   const back = await readState(ctx.cf, ctx.store.id);
-  if (JSON.stringify(storedOn(back)) !== JSON.stringify(entry.on_after)) {
-    deps.log(`✗ the store answered with other switches on (${storedOn(back).join(", ") || "none"}) than were written (${entry.on_after.join(", ") || "none"}): run "flags status" before relying on it`);
+  if (JSON.stringify(storedOn(back)) !== JSON.stringify(entry.stored_on_after)) {
+    deps.log(`✗ the store answered with other switches on (${storedOn(back).join(", ") || "none"}) than were written (${entry.stored_on_after.join(", ") || "none"}): run "flags status" before relying on it`);
     return 1;
   }
-  deps.log(`  on in ${envName(ctx.environment)} now: ${entry.on_after.join(", ") || "none"}. A Worker serves the change within about a minute (it caches what it read).`);
+  deps.log(`  ${envName(ctx.environment)} now: ${describeOn(entry)}. A Worker serves the change within about a minute (it caches what it read).`);
   return 0;
 }
 
@@ -555,64 +575,114 @@ async function flagsFlipCommand(to, values, deps) {
   const state = await readState(ctx.cf, ctx.store.id);
   const emergency = request.broken !== undefined;
   deps.log(`portfolio-app flags ${to} --env ${ctx.environment} — ${ctx.repo} (store "${ctx.store.title}")${emergency ? " — EMERGENCY switch-off" : ""}`);
-  const usable = to === "on" && (running.from !== "commit" || running.problems.length > 0) ? null : running.declaration;
-  const plan = planFlip({ declaration: usable, state, names, to, environment: ctx.environment, emergency, withDependants: values["with-dependants"] });
-  if (to === "on" && running.from !== "commit") plan.problems.unshift(`what ${envName(ctx.environment)} is running could not be read: ${running.unread}`);
-  else if (to === "on" && running.problems.length > 0) plan.problems.unshift(`the ${FLAGS_FILE} of the commit ${envName(ctx.environment)} runs does not pass "flags check": ${running.problems[0]}`);
+  const plan = to === "on"
+    ? planFlip({ declaration: running.sound, state, names, to, environment: ctx.environment })
+    : planFlip({ declaration: running.declaration, state, names, to, environment: ctx.environment, emergency, withDependants: values["with-dependants"], ...(running.sound ? {} : { before: new Set() }) });
+  if (running.doubt && to === "on") plan.problems.unshift(running.doubt);
+  else if (running.doubt) deps.log(`! ${running.doubt}. A switch that depends on one named here may be missing from this plan.`);
   for (const problem of [...new Set(plan.problems)]) deps.log(`✗ ${problem}`);
   if (plan.problems.length > 0) {
     deps.log("nothing was changed — refusing");
     return 1;
   }
   for (const name of plan.already) deps.log(`  = ${name}: already ${to}`);
-  for (const change of plan.changes) deps.log(`  ${to === "on" ? "+" : "-"} ${change.name}: ${change.from} → ${change.to}${change.because ? ` (it depends on ${change.because})` : ""}`);
+  for (const change of plan.changes) deps.log(`  ${change.to === "on" ? "+" : "-"} ${describeChange(change)}`);
   if (plan.changes.length === 0) {
     deps.log("nothing to change; nothing was written");
     return 0;
   }
   const notes = await readKey(ctx.cf, ctx.store.id, NOTES_KEY);
-  const written = await writeFlip(writer(ctx, deps), { store: ctx.store, environment: ctx.environment, state, notes, declaration: running.from === "commit" ? running.declaration : null, changes: plan.changes, request, commit: running.commit });
+  const record = await readRecord(ctx.cf, ctx.store.id);
+  const written = await writeEntry(writer(ctx, deps), { store: ctx.store, environment: ctx.environment, kind: emergency ? "emergency-off" : "flip", state, notes, record, declaration: running.sound, changes: plan.changes, request, commit: running.commit });
   const code = await reportWrite(ctx, deps, written);
   if (emergency && ctx.environment === PRODUCTION) for (const line of ["", ...formatAfterReport(written.entry, { repo: ctx.repo })]) deps.log(line);
   deps.log(code === 0 ? "done" : "written, but not confirmed");
   return code;
 }
 
-async function flagsReleaseCommand(values, deps) {
-  if (values.env === undefined) throw new UsageError(`flags release needs --env ${PREPROD} or --env ${PRODUCTION}`);
-  const request = flipRequest(values, deps, environmentArg(values), "on");
-  const sha = shaArg(values.sha, "--sha");
+/** `flags release` and `flags rolled-back`: records that a commit is live, after the fact. */
+async function flagsLiveCommand(values, deps, { rollback }) {
+  const command = rollback ? "rolled-back" : "release";
+  if (values.env === undefined) throw new UsageError(`flags ${command} needs --env ${PREPROD} or --env ${PRODUCTION}`);
+  const request = flipRequest(values, deps, environmentArg(values), rollback ? "rolled-back" : "on");
+  const sha = rollback ? shaArg(values.to, "--to") : shaArg(values.sha, "--sha");
   const notes = values.note ?? [];
+  const names = values.flag ?? [];
+  if (rollback && notes.length > 0) throw new UsageError(`flags rolled-back takes no --note: a rollback releases nothing new`);
+  if (names.length > 0 && request.broken !== undefined) throw new UsageError(`--flag needs the owner's words (--word): nothing is turned on by --broken and --seen`);
   for (const note of notes) {
     const problem = lineProblem(note);
     if (problem) throw new UsageError(`--note "${note}" ${problem}`);
   }
-  const ctx = await flagsContext(values, deps, "release");
+  const ctx = await flagsContext(values, deps, command);
   const where = envName(ctx.environment);
   const running = await runningDeclaration(ctx, deps.run);
-  deps.log(`portfolio-app flags release --env ${ctx.environment} --sha ${sha} — ${ctx.repo} (store "${ctx.store.title}")`);
-  const problems = [];
-  if (running.commit.sha !== sha) problems.push(`${where} is not running ${sha}: ${running.commit.sha ? `it is running ${running.commit.sha}` : running.commit.problem}. Record a release after it has finished.`);
-  else if (running.from !== "commit") problems.push(`the ${FLAGS_FILE} of ${sha} could not be read: ${running.unread}`);
-  else if (running.problems.length > 0) problems.push(`the ${FLAGS_FILE} of ${sha} does not pass "flags check": ${running.problems[0]}`);
+  deps.log(`portfolio-app flags ${command} --env ${ctx.environment} ${rollback ? "--to" : "--sha"} ${sha} — ${ctx.repo} (store "${ctx.store.title}")`);
   const state = await readState(ctx.cf, ctx.store.id);
-  const names = values.flag ?? [];
-  const plan = problems.length === 0 && names.length > 0
-    ? planFlip({ declaration: running.declaration, state, names, to: "on", environment: ctx.environment })
+  const record = await readRecord(ctx.cf, ctx.store.id);
+  const problems = [];
+  if (running.commit.sha !== sha) problems.push(`${where} is not running ${sha}: ${running.commit.sha ? `it is running ${running.commit.sha}` : running.commit.problem}. Record a ${rollback ? "rollback" : "release"} after it has finished.`);
+  else if (running.doubt) problems.push(running.doubt);
+  const misplaced = recordProblem(record, { sha, rollback, where });
+  if (misplaced) problems.push(misplaced);
+  let before;
+  if (problems.length === 0 && record.live && record.live !== sha) {
+    try {
+      before = shownBy(declarationAt(deps.run, ctx.cloneDir, record.live).declaration, state);
+    } catch (err) {
+      problems.push(`what ${where} served before could not be read: ${err.message}`);
+    }
+  }
+  const plan = problems.length === 0
+    ? planFlip({ declaration: running.sound, state, names, to: "on", environment: ctx.environment, before })
     : { changes: [], already: [], problems: [] };
   problems.push(...plan.problems);
-  for (const problem of [...new Set(problems)]) deps.log(`✗ ${problem}`);
+  for (const problem of problems) deps.log(`✗ ${problem}`);
   if (problems.length > 0) {
     deps.log("nothing was recorded — refusing");
     return 1;
   }
+  if (rollback && record.live === sha) {
+    deps.log(`${sha} is already the release recorded as live in ${where}; nothing was written`);
+    return 0;
+  }
   for (const note of notes) deps.log(`  note: ${note}`);
   for (const name of plan.already) deps.log(`  = ${name}: already on`);
-  for (const change of plan.changes) deps.log(`  + ${change.name}: off → on`);
-  const stored = await readKey(ctx.cf, ctx.store.id, NOTES_KEY);
-  const written = await writeFlip(writer(ctx, deps), { store: ctx.store, environment: ctx.environment, state, notes: stored, declaration: running.declaration, changes: plan.changes, request, commit: running.commit, release: { sha, notes } });
+  for (const change of plan.changes) deps.log(`  ${change.to === "on" ? "+" : "-"} ${describeChange(change)}`);
+  const why = `${where} was rolled back to ${sha}${request.broken ?? request.word ? `: ${request.broken ?? request.word}` : ""}`;
+  const written = await writeEntry(writer(ctx, deps), {
+    store: ctx.store, environment: ctx.environment, kind: rollback ? "rollback" : "release", state, record, declaration: running.sound, changes: plan.changes, request, commit: running.commit,
+    notes: await readKey(ctx.cf, ctx.store.id, NOTES_KEY),
+    nextRecord: (stamp) => goLive(record, { sha, notes, why, ...stamp }),
+    logged: { released: sha, notes },
+  });
   const code = await reportWrite(ctx, deps, written);
-  deps.log(code === 0 ? `the release of ${sha} to ${where} is recorded` : "written, but not confirmed");
+  deps.log(code === 0 ? `the ${rollback ? "rollback" : "release"} of ${rollback ? `${where} to ${sha}` : `${sha} to ${where}`} is recorded` : "written, but not confirmed");
+  return code;
+}
+
+async function flagsWithdrawNoteCommand(values, deps) {
+  if (values.env === undefined) throw new UsageError(`flags withdraw-note needs --env ${PREPROD} or --env ${PRODUCTION}`);
+  const request = flipRequest(values, deps, environmentArg(values), "withdraw");
+  if (values.note?.length !== 1) throw new UsageError(`flags withdraw-note needs one --note "<the note, word for word>"`);
+  const [note] = values.note;
+  const ctx = await flagsContext(values, deps, "withdraw-note");
+  const record = await readRecord(ctx.cf, ctx.store.id);
+  deps.log(`portfolio-app flags withdraw-note --env ${ctx.environment} — ${ctx.repo} (store "${ctx.store.title}")`);
+  if (!holdsNote(record, note)) {
+    deps.log(`✗ no release of ${envName(ctx.environment)} has the note "${note}", or it was withdrawn already. A feature's line is not a note: it comes from ${FLAGS_FILE} and goes with its switch.`);
+    deps.log("nothing was changed — refusing");
+    return 1;
+  }
+  const running = await runningDeclaration(ctx, deps.run);
+  const written = await writeEntry(writer(ctx, deps), {
+    store: ctx.store, environment: ctx.environment, kind: "note-withdrawn", state: await readState(ctx.cf, ctx.store.id), record, declaration: running.sound, request, commit: running.commit,
+    notes: await readKey(ctx.cf, ctx.store.id, NOTES_KEY),
+    nextRecord: (stamp) => withdrawNote(record, { note, why: request.reason, ...stamp }),
+    logged: { reason: request.reason },
+  });
+  const code = await reportWrite(ctx, deps, written);
+  deps.log("done");
   return code;
 }
 
@@ -621,6 +691,7 @@ async function flagsNotesCommand(values, deps) {
   const running = await runningDeclaration(ctx, deps.run);
   const state = await readState(ctx.cf, ctx.store.id);
   const served = servedNotes(await readKey(ctx.cf, ctx.store.id, NOTES_KEY), { declaration: running.declaration, state });
+  if (running.doubt) deps.error(`! ${running.doubt}. The page may serve other lines than these.`);
   deps.log(JSON.stringify(served, null, 2));
   return 0;
 }
@@ -639,7 +710,7 @@ async function flagsLogCommand(values, deps) {
     return 0;
   }
   const entries = await readLog(ctx.cf, ctx.store.id);
-  deps.log(`${ctx.repo}: the newest flips and releases in ${envName(ctx.environment)} (store "${ctx.store.title}")`);
+  deps.log(`${ctx.repo}: the newest entries in ${envName(ctx.environment)} (store "${ctx.store.title}")`);
   if (entries.length === 0) deps.log("  none yet");
   for (const entry of entries) for (const line of formatEntry(entry)) deps.log(`  ${line}`);
   return 0;
@@ -652,8 +723,8 @@ async function flagsReportCommand(values, deps) {
   const side = async (environment) => {
     const ctx = { cf, configs, environment, cloneDir, store: await findStore(cf, { repo, environment, configs }) };
     const running = await runningDeclaration(ctx, deps.run);
-    // A commit whose flags.json cannot be read is not described from the clone's own file.
-    const commit = running.from === "commit" ? running.commit : { ...running.commit, sha: null, problem: running.unread };
+    // A commit whose flags.json cannot be read, or leaves out a faulty entry, is not described.
+    const commit = running.sound ? running.commit : { ...running.commit, sha: null, problem: running.doubt };
     return { store: ctx.store, commit, declaration: running.declaration, state: await readState(cf, ctx.store.id) };
   };
   const preprod = await side(PREPROD);
@@ -692,7 +763,9 @@ const FLAGS_COMMANDS = {
   on: (values, deps) => flagsFlipCommand("on", values, deps),
   off: (values, deps) => flagsFlipCommand("off", values, deps),
   report: flagsReportCommand,
-  release: flagsReleaseCommand,
+  release: (values, deps) => flagsLiveCommand(values, deps, { rollback: false }),
+  "rolled-back": (values, deps) => flagsLiveCommand(values, deps, { rollback: true }),
+  "withdraw-note": flagsWithdrawNoteCommand,
   notes: flagsNotesCommand,
   log: flagsLogCommand,
 };
@@ -884,6 +957,7 @@ export const OPTIONS = {
   seen: { type: "string" },
   "with-dependants": { type: "boolean", default: false },
   note: { type: "string", multiple: true },
+  reason: { type: "string" },
   entry: { type: "string" },
   "flags-only": { type: "boolean", default: false },
   "files-only": { type: "boolean", default: false },

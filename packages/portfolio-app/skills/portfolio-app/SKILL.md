@@ -133,7 +133,7 @@ All take `--env preprod` or `--env production` where both make sense. Only the f
 
 **A release to live runs only on the owner's explicit word for that release** (the rule since 2026-12-29). The gate passing means a commit may be released; it never starts one. When pre-prod's commit is ready, print `flags report`, send it as the ready-for-release message, and stop. Run `release.yml` with the commit only after the owner says so, then record it with `flags release` (below).
 
-**A release that is broken in live is rolled back at once and reported after.** Broken means one of two things: someone could do or see this correctly before the change and cannot now; or something has become visible or been sent that must not be. Then `rollback --env production --to <the last released commit before it>`: print the plan, apply it without waiting for approval, and tell the owner at once what was seen and what was done. It needs no word because it only ever returns to a version the owner already approved. A rollback for any other reason, or to any other version, waits for the approval of its plan. Unfinished-looking, slow or disliked is not broken and waits for the owner's word.
+**A release that is broken in live is rolled back at once and reported after.** Broken means one of two things: someone could do or see this correctly before the change and cannot now; or something has become visible or been sent that must not be. Then `rollback --env production --to <the last released commit before it>`: print the plan, apply it without waiting for approval, and tell the owner at once what was seen and what was done. It needs no word because it only ever returns to a version the owner already approved. A rollback for any other reason, or to any other version, waits for the approval of its plan. For an app with a switch store, record it as soon as it has finished: `flags rolled-back` (below), which takes the notes of the release that went away off the public page. Unfinished-looking, slow or disliked is not broken and waits for the owner's word.
 
 The GitHub environments `preprod` and `production` take jobs from the `main` branch only. `bootstrap --env preprod` sets it and `check-env --repo` fails without it.
 
@@ -146,12 +146,14 @@ An unfinished feature is merged to `main` behind a switch that is off, so `main`
 | `flags check` | For the app's CI (action `flags-check`): refuses a malformed `flags.json`, an unknown dependency, a cycle, a reused name, a switch read but not declared, one declared but never read. No token. |
 | `bootstrap [--env preprod] --flags-only --repo <owner/name> --clone <dir> [--apply]` | Plans or creates the app's switch store for that environment (`<repo>-flags`, `<repo>-flags-preprod`) and says which token lacks `Workers KV Storage: Edit`. |
 | `flags status --env <env>` | Every switch: on or off, since when, what holds it off. Reads only. |
-| `flags on --env <env> --flag <name>… --by <name> [--word "…"]` | Turns switches on. Live needs `--word`, the owner's words, quoted. |
+| `flags on --env <env> --flag <name>… --by <name> [--word "…"]` | Turns switches on. Live needs `--word`, the owner's words, quoted, and every switch that would go on named, one that was only held off included. |
 | `flags off --env <env> --flag <name>… --by <name> [--word "…" \| --broken "…" --seen <…>] [--with-dependants]` | Turns switches off. Live needs `--word`, or `--broken` and `--seen` for something broken. |
 | `flags report` | What a release of pre-prod's commit would do to live: the text of the ready-for-release message. Reads only. |
 | `flags release --env <env> --sha <commit> --by <name> [--word "…"] [--note "…"]… [--flag <name>]…` | After a release ran: records the commit, the approved one-line notes and the switches turned on with it. |
+| `flags rolled-back --env <env> --to <commit> --by <name> [--word "…" [--flag <name>]… \| --broken "…" --seen <…>]` | After a rollback ran: records that an earlier recorded release is live again and withdraws the notes of the releases after it. It rolls nothing back itself. |
+| `flags withdraw-note --env <env> --note "…" --reason "…" --by <name>` | Takes one mistyped or wrong note off the release-notes page; the record keeps it with the reason. |
 | `flags notes --env <env>` | What the app's release-notes page serves. |
-| `flags log --env <env> [--entry <id>]` | The flips and releases; one entry's after-report. |
+| `flags log --env <env> [--entry <id>]` | The flips, releases, rollbacks and withdrawn notes; one entry's after-report. |
 
 **Adding a switch to an app.**
 
@@ -163,16 +165,23 @@ An unfinished feature is merged to `main` behind a switch that is off, so `main`
 
 1. `flags report`. Send its text, word for word, and stop. If it says `WOULD GO ON`, the release itself turns that feature on in live: run the release only if the owner's words name that feature. *Done when the owner has answered.*
 2. The owner's sentence may name the release and switches ("release it and turn on mp-attendance"). Run `release.yml` for the commit only if the sentence releases it. *Done when `verify-deploy --env production --sha <commit>` exits 0.*
-3. `flags release --env production --sha <commit> --by <name> --word "<the owner's sentence>" --note "<each approved line>" --flag <each switch the owner named>`. A switch the owner did not name is not passed. A feature that went on because its switch was removed has no switch to pass: if the notes lack its line, give the approved line as a `--note`. *Done when it prints "the release … is recorded" and `flags notes --env production` shows what the owner approved and nothing else.*
+3. `flags release --env production --sha <commit> --by <name> --word "<the owner's sentence>" --note "<each approved line>" --flag <each switch the owner named>`. A switch the owner did not name is not passed. The command refuses if the release turned on a feature that is not named (`WOULD GO ON` in the report): pass it with `--flag` only if the owner named it, else switch it off first, or roll the release back when its switch is gone. If the notes lack the line of a feature whose switch was removed, give the approved line as a `--note`. *Done when it prints "the release … is recorded" and `flags notes --env production` shows what the owner approved and nothing else.*
 
 **Something a switch turned on is broken in live.** `flags off --env production --flag <name> --by <name> --broken "<what broke>" --seen <the address or check output>`. It switches off what depends on it too and prints the after-report: send that to the owner at once. *Done when `flags status --env production` shows it OFF and the owner has the report.*
+
+**After a rollback of live.** Do these in order, at once:
+
+1. `flags status --env production`. Switch off, as an emergency, any switch whose feature the older code does not finish. *Done when none is left on.*
+2. `flags rolled-back --env production --to <commit> --by <name>` with `--broken "<what broke>" --seen <…>`, or `--word "<the owner's words>"` when the owner asked for the rollback. If it refuses because a switch came on with the older code, switch that one off first, or pass it with `--flag` and the owner's words for it. If it says the record has never seen the commit, withdraw the notes of the release that went away one by one with `flags withdraw-note`. *Done when `flags notes --env production` shows no note of the release that went away.*
+
+When a fixed release goes out later, its `flags release` serves only its own notes: a note of the withdrawn release that is true again is given again as a `--note`, approved like any other.
 
 ### Never, with switches
 
 - Never pass `--word` with words the owner did not say, and never turn on in live a switch the owner did not name. A dependency is named by the owner like any other switch.
 - Never use `--broken` for something that is not broken by the two questions above.
 - Never remove a switch, or its entry from `flags.json`, without the owner's word. `flags report` lists candidates; it is the owner's call.
-- Never edit a store by any other means (the dashboard, `wrangler kv`): the log would not show it, and the release notes could keep a line they should have lost.
+- Never edit a store by any other means (the dashboard, `wrangler kv`): the log would not show it, and the release notes could keep a line they should have lost. A wrong note goes with `flags withdraw-note`.
 - Never run a `flags` command that writes from a GitHub job that declares the `preprod` or `production` environment.
 - Never bind `FLAGS` in one environment to the other environment's store to make something work.
 - Never run `bootstrap --flags-only --apply` without the user's approval of the plan it will carry out.

@@ -1032,7 +1032,8 @@ What a store holds:
 |---|---|---|
 | `state` | `{ "version": 1, "flags": { "<name>": { "on": true, "since": "<time>", "entry": "<log id>" } }, "updated": "<time>" }` | the Workers, through the reader; the tool |
 | `release-notes` | the document behind the release-notes page | the Workers, through the reader; the tool |
-| `log/<time>-<id>` | one entry for each flip and each release, written once | the tool |
+| `releases` | the release record: every release in the order it was first recorded, its notes (a withdrawn one with when and why), and which release is live | the tool |
+| `log/<time>-<id>` | one entry for each flip, release, recorded rollback and withdrawn note, written once | the tool |
 
 The store is not the app's database and not part of a Worker version. A database restore, a
 re-seed of pre-prod and a rollback of a Worker leave every switch and the whole log as they were.
@@ -1145,15 +1146,21 @@ email address is refused.
 | command | environment | it requires | besides the write |
 |---|---|---|---|
 | on or off | pre-prod | nothing but `--by` | records who and when |
-| **on** | live | `--word`, the owner's words for it, quoted; every switch it depends on is on, or named in the same command; the commit live runs declares the switch | records the words, who, when and the commit live was running |
-| **off**, ordinary | live | `--word` | refuses while a switch that depends on it is on, unless that one is named too or `--with-dependants` is passed |
+| **on** | live | `--word`, the owner's words for it, quoted; every switch it depends on is on, or named in the same command; every other switch that would go on with it is named too; the commit live runs declares the switch | records the words, who, when and the commit live was running |
+| **off**, ordinary | live | `--word` | refuses while a switch that depends on it is stored as on, unless that one is named too or `--with-dependants` is passed |
 | **off**, emergency | live | `--broken` and `--seen`, no word | switches off every switch that depends on it in the same write; marks a report as owed; prints the after-report |
 
 - `--broken` and `--seen` are refused for `on`. There is no way to turn a switch on in live
   without typing the owner's words. One sentence from the owner may cover a release and several
   switches; every switch is named, and the same words are recorded against each command.
 - A dependency that is off is never turned on for the caller. On live every switch that goes on
-  is one the owner named.
+  is one the owner named. That is judged by what is served, before and after: a switch that is
+  stored as on but held off by a dependency would come back on with that dependency, so the
+  command refuses until it is named too, or switched off. The word it once had does not carry
+  over. On pre-prod nothing needs naming, and the plan and the log show each one that comes back.
+- The plan and the log entry list every switch whose served state changes. "Switches on", in the
+  output and the after-report, is what the running commit serves; when that commit or its
+  `flags.json` cannot be read, the list is of what is stored as on and says so.
 - A switch goes on only when the tool can read which commit the environment runs (every Worker
   on one tagged commit) and that commit's `flags.json` (from the clone: `git fetch` first)
   declares it. A switch-off is never held up by that: it uses the clone's `flags.json` if it must.
@@ -1169,8 +1176,8 @@ The after-report says, in order: what was switched off and when; what was seen; 
 off with it; which commit live runs and which switches are on; what was not touched; the exact
 command that puts it back, which needs the owner's word; what happens next.
 `flags log --env production --entry <id>` prints it again. In an emergency the dependants go off
-with the switch so that turning it back on, on the owner's word for it, does not bring the
-others back unnamed.
+with the switch. When the running commit's `flags.json` has a faulty entry, a switch-off still
+goes through and says so first: a dependant with a faulty entry is not found by it.
 
 Flips are run from the fleet's machine. A job that declares the `preprod` or `production`
 environment makes a GitHub deployment record, and the release gate reads the newest one, so a
@@ -1226,9 +1233,10 @@ release flips no switch, but it can still change what is on, and the view says s
   feature. "The release turns nothing on" is printed only when there is no such row;
 - `WOULD GO OFF`: a switch that is on in live gains a dependency that is off there.
 
-When the clone does not have the commit an environment runs, the view says so and describes no
-release: `git fetch`, then run it again. The merged changes are the first-parent
-commit subjects between the two commits, from the clone.
+A switch whose turn-on would bring a held one back on is listed with that one, because both must
+be named. When the clone does not have the commit an environment runs (`git fetch`, then run it
+again), or that commit's `flags.json` does not pass `flags check`, the view says so and describes
+no release. The merged changes are the first-parent commit subjects between the two commits, from the clone.
 
 **Candidates for removal** are listed, never acted on: a switch on in live for 14 days without a
 switch-off, and a switch off in both places for 30 days. Removing a switch is a pull request
@@ -1246,12 +1254,44 @@ portfolio-app flags release --env production --sha <commit> --by <name> --word "
 
 It refuses unless every live Worker runs that commit. It records, in one log entry, the commit,
 the approved notes and the switches turned on with the release (each named, each under the
-rules of `flags on`), and updates the release notes. `--env preprod` does the same for
+rules of `flags on`), and updates the release notes. What was served under the release recorded
+before it is compared with what is served now, so a feature that the release itself turned on in
+live (`WOULD GO ON` in the view) must be named with `--flag` too, one whose switch was removed
+included; the command refuses until it is, or until it is switched off. `--env preprod` does the same for
 pre-prod's store without a word, so the owner can read the notes on pre-prod before saying yes.
 
+**After a rollback**, once live runs the older commit:
+
 ```sh
-portfolio-app flags notes --env <env>     # exactly what the page serves
+portfolio-app flags rolled-back --env production --to <commit> --by <name> \
+    [--word "<the owner's words>" [--flag <name>…] | --broken "<what broke>" --seen <what showed it>]
 ```
+
+It rolls nothing back; it records that an earlier release is live again. The notes recorded for
+every release after it are withdrawn: they leave the public document in the same write and stay
+in the release record, marked with when and why. They are served again only if the release they
+belong to is itself recorded as live again with `flags release`; a new release that contains the
+same change gives its note again. "After" is the order in which releases were first recorded, not
+git's. A commit the record has never seen is refused, so record the release that is live when an
+app gets its store. A switch that goes on because the older code is back must be named, as in a
+release, or switched off first; `--flag` needs the owner's words.
+
+**One wrong note** is withdrawn by itself, with a reason, and logged like a flip:
+
+```sh
+portfolio-app flags withdraw-note --env <env> --note "<the note, word for word>" --reason "<why>" --by <name>
+```
+
+It stays in the record and does not come back when its release is recorded again. Its replacement
+is a new `--note` on `flags release` for the commit that is live, approved like any other. A
+feature's line is not such a note: it comes from `flags.json` and goes with its switch.
+
+```sh
+portfolio-app flags notes --env <env>     # what the page serves
+```
+
+When the running commit or its `flags.json` cannot be read, it says so on stderr, because the
+page may then differ.
 
 ```json
 {
@@ -1265,7 +1305,7 @@ portfolio-app flags notes --env <env>     # exactly what the page serves
 
 What is in it, and what never is:
 
-- a release's approved `--note` lines, from the day they were recorded;
+- a release's approved `--note` lines, from the day they were recorded, until they are withdrawn;
 - for each switch that is **on in live**, its `release_note`, from the day it was turned on. The
   lines are worked out again from the store and the running commit's `flags.json` at every flip
   and every `flags release`, so a feature that was held off, or rolled back, and is on again has
@@ -1302,10 +1342,11 @@ Parts of the approved design that this version leaves out, so nobody relies on t
   dependencies and the declaration only. Until it does, the fleet checks pre-prod with the
   switch on before asking for the word.
 - **The per-request override** by which a hosted check asks pre-prod for "as live will be".
-- **`rollback`'s part**: it takes no `--broken`/`--seen`, prints no after-report, and does not
-  switch off what was turned on since the version it returns to. After a rollback, run `flags
-  status --env production` and switch off, as an emergency, any switch whose feature the older
-  code does not finish.
+- **`rollback`'s part**: it takes no `--broken`/`--seen`, prints no after-report, does not switch
+  off what was turned on since the version it returns to, and does not record itself. After a
+  rollback, run `flags status --env production`, switch off, as an emergency, any switch whose
+  feature the older code does not finish, then run `flags rolled-back`. Until that is run, the
+  notes of the release that went away are still served.
 - **A reader for pages and for Python**, and a command that copies the reader into an app or
   checks an app's copy against this one.
 - **The `Flag:` line** of a pull request, and any check of it.

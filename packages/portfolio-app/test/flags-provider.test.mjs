@@ -14,6 +14,7 @@ import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { CACHE_TTL_SECONDS, NOTES_KEY, STATE_KEY, createFlagsProvider, publicReleaseNotes, resolveFlags } from "../skills/portfolio-app/reader/flags-provider.mjs";
 import { nextNotes, nextState } from "../skills/portfolio-app/scripts/lib/flags.mjs";
+import { emptyRecord, goLive } from "../skills/portfolio-app/scripts/lib/release-record.mjs";
 import { parseFlagsFile } from "../skills/portfolio-app/scripts/lib/flags-file.mjs";
 import { DECLARED, flagsJson } from "./flags-helpers.mjs";
 
@@ -154,7 +155,7 @@ test("the release notes a page serves: released features and approved notes only
   const { declaration } = parseFlagsFile(flagsJson(DECLARED));
   // The document as the tool writes it, after a release that turned one switch on.
   const state = nextState({ version: 1, flags: {}, updated: null }, [{ name: "mp-attendance", from: "off", to: "on" }], { at: "2027-01-20T12:00:00Z", entry: "e1" });
-  const { doc } = nextNotes(null, { declaration, state, changes: [{ name: "mp-attendance", from: "off", to: "on" }], changeNotes: ["MP pages open for every seat."], commit: "a".repeat(40), at: "2027-01-20T12:00:00Z", refresh: true });
+  const { doc } = nextNotes(null, { declaration, state, changes: [{ name: "mp-attendance", from: "off", to: "on" }], record: goLive(emptyRecord(), { sha: "a".repeat(40), notes: ["MP pages open for every seat."], at: "2027-01-20T12:00:00Z" }).record, at: "2027-01-20T12:00:00Z", refresh: true });
   const store = fakeStore({ [STATE_KEY]: state, [NOTES_KEY]: doc });
   const p = provider(store);
   const notes = await p.releaseNotes();

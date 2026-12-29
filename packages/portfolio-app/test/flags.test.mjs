@@ -5,6 +5,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { main } from "../skills/portfolio-app/scripts/portfolio-app.mjs";
 import { nextNotes, planFlip, removalCandidates } from "../skills/portfolio-app/scripts/lib/flags.mjs";
+import { createFlagsProvider } from "../skills/portfolio-app/reader/flags-provider.mjs";
 import { parseFlagsFile } from "../skills/portfolio-app/scripts/lib/flags-file.mjs";
 import { ACCOUNT, DEPLOY_TOKEN, SETUP_TOKEN, config } from "./helpers.mjs";
 import { SHA_A, SHA_B, workerVersion, worker } from "./preprod-helpers.mjs";
@@ -121,7 +122,7 @@ test("live: an ordinary switch-off needs the owner's words and will not strand w
 
   const stranded = await off(world, "production", ["mp-attendance"], ["--word", "turn attendance off"]);
   assert.equal(stranded.code, 1);
-  assert.match(stranded.out, /✗ "mp-attendance" is needed by "mp-attendance-chart", which is on in live: name it too, or pass --with-dependants/);
+  assert.match(stranded.out, /✗ "mp-attendance" is needed by "mp-attendance-chart", which is stored as on in live: name it too, or pass --with-dependants/);
   assert.deepEqual(onNames(world, LIVE_STORE), ["bill-search", "mp-attendance", "mp-attendance-chart"]);
 
   const withThem = await off(world, "production", ["mp-attendance"], ["--word", "turn attendance off", "--with-dependants"]);
@@ -347,7 +348,7 @@ test("flags report describes no release when the clone does not have the commit 
   delete world.local.commits[SHA_A];
   const r = await run(world, ["flags", "report"]);
   assert.match(r.out, /Live is running\s+unknown: .*does not have commit a{40} \(git fetch, then run again\)/);
-  assert.match(r.out, /A release cannot be described until both commits can be read\./);
+  assert.match(r.out, /A release cannot be described until both commits can be read, each with a sound flags\.json\./);
   assert.doesNotMatch(r.out, /turns nothing on/);
 });
 
@@ -430,24 +431,32 @@ test("release notes: a removed switch keeps its line when the feature stayed, an
   const notes = { version: 1, updated: "x", entries: [
     { date: "2027-01-20", kind: "feature", flag: "kept", note: "Kept feature." },
     { date: "2027-01-20", kind: "feature", flag: "dropped", note: "Dropped feature." },
-    { date: "2027-01-19", kind: "change", note: "A fix." },
+    { date: "2027-01-19", kind: "change", note: "A fix.", commit: SHA_A },
   ] };
+  const record = { version: 1, live: SHA_A, releases: [{ sha: SHA_A, at: "2027-01-19T00:00:00Z", notes: [{ note: "A fix.", at: "2027-01-19T00:00:00Z", withdrawn: null }] }] };
   const retired = [{ name: "kept", settled: "on", removed: "2027-02-01", pr: "https://github.com/owner/demo/pull/7" }, { name: "dropped", settled: "scratched", removed: "2027-02-01", pr: "https://github.com/owner/demo/pull/8" }];
   const { declaration } = parseFlagsFile(flagsJson({}, retired));
   // The store still holds both as on: nothing is deleted from it, so a rollback finds them.
   const state = { flags: { kept: { on: true }, dropped: { on: true } } };
-  const { doc } = nextNotes(notes, { declaration, state, at, refresh: true });
-  assert.deepEqual(doc.entries, [{ date: "2027-01-20", kind: "feature", flag: "kept", note: "Kept feature." }, { date: "2027-01-19", kind: "change", note: "A fix." }]);
+  const { doc } = nextNotes(notes, { declaration, state, record, at, refresh: true });
+  assert.deepEqual(doc.entries, [{ date: "2027-01-20", kind: "feature", flag: "kept", note: "Kept feature." }, { date: "2027-01-19", kind: "change", note: "A fix.", commit: SHA_A }]);
 });
 
-/** Live's served notes, and a way to move live to a commit with another flags.json. */
+/** Live's served notes, and ways to move live to a commit and record it. */
 function liveNotes(world) {
+  const record = (command, flag, sha, extra) => run(world, ["flags", command, "--env", "production", flag, sha, "--by", "first-mate", ...extra]);
   return {
     notes: async () => JSON.parse((await run(world, ["flags", "notes", "--env", "production"])).out).entries.map((e) => e.note).sort(),
-    runs: (flags, retired) => { world.local.commits[SHA_A] = flagsJson(flags, retired); },
-    record: async () => assert.equal((await run(world, ["flags", "release", "--env", "production", "--sha", SHA_A, "--by", "first-mate", "--word", WORD])).code, 0),
+    runs: (sha, flags = DECLARED, retired = []) => {
+      world.local.commits[sha] = flagsJson(flags, retired);
+      world.site.workers.demo = worker([workerVersion(`v-${sha[0]}`, sha)]);
+    },
+    release: (sha, extra = []) => record("release", "--sha", sha, ["--word", WORD, ...extra]),
+    rolledBack: (sha, extra = BROKEN) => record("rolled-back", "--to", sha, extra),
   };
 }
+const ok = async (running) => { const r = await running; assert.equal(r.code, 0, r.out); return r; };
+const SHA_C = "c".repeat(40);
 const BROKEN = ["--broken", "blank page", "--seen", "smoke.py"];
 const SEARCH = DECLARED["bill-search"].release_note;
 const ATTENDANCE = DECLARED["mp-attendance"].release_note;
@@ -456,12 +465,12 @@ const CHART = DECLARED["mp-attendance-chart"].release_note;
 test("release notes: a feature whose switch was removed, then rolled back and switched off, loses its line", async () => {
   const world = flagsWorld();
   const live = liveNotes(world);
-  await on(world, "production", ["bill-search"], ["--word", WORD]);
-  live.runs(without("bill-search"), [REMOVED("bill-search")]);
-  await live.record();
+  await ok(live.release(SHA_A, ["--flag", "bill-search"]));
+  live.runs(SHA_B, without("bill-search"), [REMOVED("bill-search")]);
+  await ok(live.release(SHA_B));
   assert.deepEqual(await live.notes(), [SEARCH], "the feature stayed, so its line does");
-  live.runs(DECLARED);
-  assert.equal((await off(world, "production", ["bill-search"], BROKEN)).code, 0);
+  live.runs(SHA_A);
+  await ok(off(world, "production", ["bill-search"], BROKEN));
   assert.deepEqual(await live.notes(), []);
   assert.deepEqual(stored(world, LIVE_STORE, "release-notes").entries, []);
 });
@@ -479,29 +488,184 @@ test("release notes: a switch-off while the running commit cannot be read takes 
   assert.deepEqual(await liveNotes(world).notes(), [ATTENDANCE]);
 });
 
-test("release notes: a feature that is on again has its line again, from the day it was turned on", async () => {
-  // Held off by a new dependency, then let on by it.
-  const held = flagsWorld({ on: { production: ["bill-search"] } });
-  const live = liveNotes(held);
-  await live.record();
-  assert.deepEqual(await live.notes(), [SEARCH]);
-  live.runs({ ...DECLARED, "bill-search": flag({ release_note: SEARCH, depends_on: ["mp-attendance"] }) });
-  await live.record();
-  assert.deepEqual(await live.notes(), []);
-  assert.equal((await on(held, "production", ["mp-attendance"], ["--word", WORD])).code, 0);
-  assert.deepEqual(await live.notes(), [SEARCH, ATTENDANCE].sort());
-  assert.equal(stored(held, LIVE_STORE, "release-notes").entries.find((e) => e.flag === "bill-search").date, "2027-01-01");
+const HELD = { ...DECLARED, "bill-search": flag({ release_note: SEARCH, depends_on: ["mp-attendance"] }) };
 
-  // Rolled back past the switch, another switch turned meanwhile, then released again, with the switch or without it.
-  for (const again of [[DECLARED], [without("bill-search"), [REMOVED("bill-search")]]]) {
-    const world = flagsWorld({ on: { production: ["bill-search"] } });
-    const rolled = liveNotes(world);
-    await rolled.record();
-    rolled.runs(without("bill-search"));
-    assert.equal((await on(world, "production", ["mp-attendance", "mp-attendance-chart"], ["--word", WORD])).code, 0);
-    assert.deepEqual(await rolled.notes(), [ATTENDANCE, CHART].sort(), "the code live runs has no such feature");
-    rolled.runs(...again);
-    await rolled.record();
-    assert.deepEqual(await rolled.notes(), [ATTENDANCE, CHART, SEARCH].sort());
+test("live: a switch that was held off goes on again only when it is named, and is recorded and dated as a turn-on", async () => {
+  const world = flagsWorld({ on: { production: ["bill-search"] } });
+  const live = liveNotes(world);
+  await ok(live.release(SHA_A));
+  assert.deepEqual(await live.notes(), [SEARCH]);
+  live.runs(SHA_B, HELD);
+  const held = await ok(live.release(SHA_B));
+  assert.match(held.out, /- bill-search: on → off \(by the code that went live\)/);
+  assert.deepEqual(await live.notes(), []);
+  assert.deepEqual(logEntries(world, LIVE_STORE).at(-1).on_after, []);
+
+  const before = JSON.stringify(world.site.kv.values[LIVE_STORE]);
+  for (const attempt of [on(world, "production", ["mp-attendance"], ["--word", WORD]), live.release(SHA_B, ["--flag", "mp-attendance"])]) {
+    const refused = await attempt;
+    assert.equal(refused.code, 1);
+    assert.match(refused.out, /✗ "bill-search" was off in live and would be on after this: .* Add --flag bill-search, or switch it off first/);
   }
+  assert.equal(JSON.stringify(world.site.kv.values[LIVE_STORE]), before, "a refusal writes nothing");
+
+  const both = await ok(on(world, "production", ["mp-attendance", "bill-search"], ["--word", "both on"]));
+  assert.match(both.out, /\+ bill-search: off → on/);
+  assert.doesNotMatch(both.out, /already on/);
+  assert.deepEqual(logEntries(world, LIVE_STORE).at(-1).changes, [{ name: "mp-attendance", from: "off", to: "on" }, { name: "bill-search", from: "off", to: "on" }]);
+  assert.deepEqual(await live.notes(), [SEARCH, ATTENDANCE].sort());
+  assert.equal(stored(world, LIVE_STORE, "release-notes").entries.find((e) => e.flag === "bill-search").date, "2027-01-20");
+});
+
+test("pre-prod: a held switch that comes back on needs no naming, and the plan and the log show it", async () => {
+  const world = flagsWorld({ declared: HELD, on: { preprod: ["bill-search"] } });
+  const turned = await ok(on(world, "preprod", ["mp-attendance"]));
+  assert.match(turned.out, /\+ bill-search: off → on \(it depends on mp-attendance\)/);
+  assert.deepEqual(logEntries(world, PREPROD_STORE)[0].changes, [{ name: "mp-attendance", from: "off", to: "on" }, { name: "bill-search", from: "off", to: "on", because: "mp-attendance" }]);
+});
+
+test("flags release: a feature the release itself turns on must be named, with its switch or without one", async () => {
+  // Live was rolled back past bill-search, which stayed stored on; then the code comes again.
+  for (const again of [[DECLARED], [without("bill-search"), [REMOVED("bill-search")]]]) {
+    const world = flagsWorld({ liveDeclared: without("bill-search") });
+    const live = liveNotes(world);
+    await ok(live.release(SHA_A));
+    live.runs(SHA_B);
+    await ok(live.release(SHA_B, ["--flag", "bill-search"]));
+    live.runs(SHA_A, without("bill-search"));
+    const back = await ok(live.rolledBack(SHA_A));
+    assert.match(back.out, /- bill-search: on → off \(by the code that went live\)/);
+    assert.deepEqual(await live.notes(), []);
+    await ok(on(world, "production", ["mp-attendance"], ["--word", WORD]));
+    live.runs(SHA_C, ...again);
+    const unnamed = await live.release(SHA_C);
+    assert.equal(unnamed.code, 1);
+    assert.match(unnamed.out, /"bill-search" was off in live and would be on after this/);
+    const named = await ok(live.release(SHA_C, ["--flag", "bill-search"]));
+    assert.match(named.out, /\+ bill-search: off → on/);
+    assert.deepEqual(await live.notes(), [ATTENDANCE, SEARCH].sort());
+  }
+});
+
+test("flags report: a switch whose turn-on would bring another back is offered with that other one", async () => {
+  const world = flagsWorld({ declared: HELD, liveDeclared: DECLARED, on: { production: ["bill-search"], preprod: ["bill-search", "mp-attendance"] } });
+  const r = await ok(run(world, ["flags", "report"]));
+  assert.match(r.out, /Can be turned on after this release: .*mp-attendance \(bill-search would come back on with it and must be named too\)/);
+});
+
+test("what is on is what is served: a switch scratched while stored on is in no report, and a store that cannot be judged says so", async () => {
+  const scratched = { ...REMOVED("bill-search"), settled: "scratched" };
+  const world = flagsWorld({ on: { production: ["bill-search", "mp-attendance", "mp-attendance-chart"] } });
+  world.local.commits[SHA_A] = flagsJson(without("bill-search"), [scratched]);
+  const done = await ok(off(world, "production", ["mp-attendance-chart"], BROKEN));
+  assert.match(done.out, /live now: switches on: mp-attendance\. /);
+  assert.match(done.out, /4\. Live now: commit a{40}; switches on: mp-attendance$/m);
+
+  world.site.workers.demo = worker([workerVersion("v-untagged", null)]);
+  const blind = await ok(off(world, "production", ["mp-attendance"], BROKEN));
+  assert.match(blind.out, /4\. Live now: commit unknown \(.*\); switches stored as on: bill-search \(which of them it serves could not be read\)$/m);
+});
+
+test("a flags.json with a faulty entry: the report describes no release, notes and off say so, and a switch-off still goes through", async () => {
+  const faulty = { ...DECLARED, "bill-search": flag({ release_note: "x".repeat(201) }) };
+  const world = flagsWorld({ declared: faulty, liveDeclared: DECLARED, on: { production: ["bill-search"] } });
+  const report = await ok(run(world, ["flags", "report"]));
+  assert.match(report.out, /Pre-prod is running\s+unknown: the flags\.json of the commit pre-prod runs does not pass "flags check": switch "bill-search": "release_note" must be at most 200 characters/);
+  assert.match(report.out, /A release cannot be described/);
+  assert.doesNotMatch(report.out, /turns nothing on/);
+
+  world.local.commits[SHA_A] = flagsJson(faulty);
+  const doubt = /! the flags\.json of the commit live runs does not pass "flags check": switch "bill-search"/;
+  assert.match((await ok(run(world, ["flags", "notes", "--env", "production"]))).out, doubt);
+  const done = await ok(off(world, "production", ["bill-search"], BROKEN));
+  assert.match(done.out, doubt);
+  assert.deepEqual(onNames(world, LIVE_STORE), []);
+});
+
+// --- withdrawn notes --------------------------------------------------------------------------
+
+/** What the page of an app serves from live's store, through the provider. */
+const provided = async (world) => (await createFlagsProvider({
+  declared: JSON.parse(flagsJson(DECLARED)), memoMs: 0, store: { get: async (key) => stored(world, LIVE_STORE, key) },
+}).releaseNotes()).entries.map((e) => e.note).sort();
+/** Live's plain notes, the same in the stored public document, in the tool's output and in the provider's. */
+async function assertServed(world, expected) {
+  const sorted = [...expected].sort();
+  assert.deepEqual(stored(world, LIVE_STORE, "release-notes").entries.map((e) => e.note).sort(), sorted);
+  assert.deepEqual(await liveNotes(world).notes(), sorted);
+  assert.deepEqual(await provided(world), sorted);
+}
+
+test("a recorded rollback withdraws the notes of the later releases, and recording one of them again serves its own", async () => {
+  const world = flagsWorld();
+  const live = liveNotes(world);
+  await ok(live.release(SHA_A, ["--note", "From A."]));
+  live.runs(SHA_B);
+  await ok(live.release(SHA_B, ["--note", "From B."]));
+  live.runs(SHA_C);
+  await ok(live.release(SHA_C, ["--note", "From C."]));
+  await assertServed(world, ["From A.", "From B.", "From C."]);
+
+  live.runs(SHA_A);
+  assert.equal((await live.rolledBack(SHA_A, [])).code, 2, "live needs the owner's words, or what broke");
+  assert.equal((await live.rolledBack(SHA_A, [...BROKEN, "--flag", "bill-search"])).code, 2, "nothing is turned on by --broken");
+  const wrongWay = await live.release(SHA_A);
+  assert.equal(wrongWay.code, 1);
+  assert.match(wrongWay.out, /is an earlier release than c{40}, .*: record a rollback with flags rolled-back/);
+  const back = await ok(live.rolledBack(SHA_A));
+  assert.match(back.out, /no longer served: From B\.\n\s+no longer served: From C\./);
+  await assertServed(world, ["From A."]);
+  const [entry] = logEntries(world, LIVE_STORE).slice(-1);
+  assert.deepEqual({ kind: entry.kind, released: entry.released, withdrawn: entry.withdrawn, broken: entry.broken }, { kind: "rollback", released: SHA_A, withdrawn: ["From B.", "From C."], broken: "blank page" });
+  const kept = stored(world, LIVE_STORE, "releases").releases.at(-1).notes[0];
+  assert.deepEqual({ note: kept.note, at: kept.withdrawn.at, why: kept.withdrawn.why, entry: kept.withdrawn.entry }, { note: "From C.", at: entry.at, why: `live was rolled back to ${SHA_A}: blank page`, entry: entry.id });
+
+  // A flip rebuilds the document and brings no withdrawn note back.
+  await ok(on(world, "production", ["bill-search"], ["--word", WORD]));
+  await assertServed(world, ["From A.", SEARCH]);
+
+  live.runs(SHA_C);
+  const later = await live.rolledBack(SHA_C);
+  assert.equal(later.code, 1);
+  assert.match(later.out, /is a later release than a{40}/);
+  assert.match((await ok(live.release(SHA_C))).out, /served again: From C\./);
+  await assertServed(world, ["From A.", "From C.", SEARCH]);
+});
+
+test("a rollback to a commit the release record has never seen is refused, and so is one live is not running", async () => {
+  const world = flagsWorld();
+  const live = liveNotes(world);
+  live.runs(SHA_B);
+  await ok(live.release(SHA_B, ["--note", "From B."]));
+  const early = await live.rolledBack(SHA_B.replaceAll("b", "a"));
+  assert.match(early.out, /live is not running a{40}: it is running b{40}\. Record a rollback after it has finished\./);
+  live.runs(SHA_A);
+  const before = JSON.stringify(world.site.kv.values[LIVE_STORE]);
+  const unseen = await live.rolledBack(SHA_A);
+  assert.equal(unseen.code, 1);
+  assert.match(unseen.out, /✗ the release record of live has never seen a{40}/);
+  assert.equal(JSON.stringify(world.site.kv.values[LIVE_STORE]), before);
+});
+
+test("flags withdraw-note takes one note away for a stated reason, for good, and a replacement is recorded the normal way", async () => {
+  const world = flagsWorld();
+  const live = liveNotes(world);
+  await ok(live.release(SHA_A, ["--note", "MP pages opne.", "--note", "Faster first load."]));
+  const withdraw = (note, extra = ["--reason", "a typing mistake"]) => run(world, ["flags", "withdraw-note", "--env", "production", "--note", note, "--by", "first-mate", ...extra]);
+  assert.match((await withdraw("MP pages opne.", [])).out, /say why the note is withdrawn: --reason/);
+  assert.equal((await withdraw("Never recorded.")).code, 1);
+  await ok(withdraw("MP pages opne."));
+  await assertServed(world, ["Faster first load."]);
+  const [entry] = logEntries(world, LIVE_STORE).slice(-1);
+  assert.deepEqual({ kind: entry.kind, by: entry.by, withdrawn: entry.withdrawn, reason: entry.reason }, { kind: "note-withdrawn", by: "first-mate", withdrawn: ["MP pages opne."], reason: "a typing mistake" });
+  assert.match((await ok(run(world, ["flags", "log", "--env", "production"]))).out, /withdrawn note: MP pages opne\.\n\s+reason: a typing mistake/);
+  assert.equal((await withdraw("MP pages opne.")).code, 1, "it was withdrawn already");
+
+  await ok(live.release(SHA_A, ["--note", "MP pages open."]));
+  await assertServed(world, ["Faster first load.", "MP pages open."]);
+  live.runs(SHA_B);
+  await ok(live.release(SHA_B));
+  live.runs(SHA_A);
+  await ok(live.rolledBack(SHA_A));
+  await assertServed(world, ["Faster first load.", "MP pages open."]);
 });

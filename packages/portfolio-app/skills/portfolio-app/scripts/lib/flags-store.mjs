@@ -15,7 +15,8 @@
 // What is in a store:
 //   state            the one document Workers read: `{ version, flags: { <name>: { on, since, entry } }, updated }`
 //   release-notes    what the app's release-notes page serves: released features and approved notes only
-//   log/<when>-<id>  one entry for each flip and each release; written once and never changed
+//   releases         the release record: every release in order, its notes, which one is live (release-record.mjs)
+//   log/<when>-<id>  one entry for each flip, release, rollback and withdrawn note; written once and never changed
 //
 // The store is not the app's database and not part of a Worker version, so neither a
 // database restore nor a rollback of a Worker changes a switch or loses the log.
@@ -23,6 +24,7 @@
 import { PREPROD, PREPROD_SUFFIX } from "./env.mjs";
 
 export { STATE_KEY, NOTES_KEY } from "../../reader/flags-provider.mjs";
+export const RELEASES_KEY = "releases";
 export const LOG_PREFIX = "log/";
 /** The binding every Worker of an app reads its switches through. */
 export const FLAGS_BINDING = "FLAGS";
