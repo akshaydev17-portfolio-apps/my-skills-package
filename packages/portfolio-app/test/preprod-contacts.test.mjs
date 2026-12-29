@@ -6,8 +6,12 @@
 // The same flow was run once, during development, with the real wrangler on local databases
 // (the README's research notes say what that showed).
 //
-// What these do not show: that a remote D1 runs the rewrite file as SQLite does here, or that
-// GitHub hands the secret to the step. Only a real pre-prod seed shows those; the README lists
+// The scan of every other column runs here for real too: its file, the table it leaves its
+// answer in, the query that reads it. Its tables are not recorded dumps: they are written by
+// hand in the export's form and put into the recorded one, and each test says so.
+//
+// What these do not show: that a remote D1 runs the rewrite file or the scan's file as SQLite
+// does here, what D1 counts as a row read, or that GitHub hands the secret to the step. Only a real pre-prod seed shows those; the README lists
 // them. Every address here is made up, on example.com.
 
 import { test } from "node:test";
@@ -15,7 +19,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { CONTACTS_FILE, ownerAddress, placeholderFormSql, proofSql, provesPlaceholders, readContactColumns, rewriteSql } from "../skills/portfolio-app/scripts/lib/contacts.mjs";
+import { CONTACTS_FILE, SCAN_READ_SQL, SCAN_TABLE, emailShapedSql, entriesFor, freeTextFor, ownerAddress, placeholderFormSql, proofSql, provesPlaceholders, readContactColumns, rewriteSql, scanFileSql, scanTableSql, searchedSql } from "../skills/portfolio-app/scripts/lib/contacts.mjs";
 import { masked } from "../skills/portfolio-app/scripts/lib/data.mjs";
 import { parseConfig } from "../skills/portfolio-app/scripts/lib/local.mjs";
 import { parseJsonc } from "../skills/portfolio-app/scripts/lib/wrangler-config.mjs";
@@ -35,6 +39,8 @@ const declare = (...entries) => ({ [CONTACTS_FILE]: JSON.stringify({ demo: entri
 /** A config path where there is no config: a run that lacks the secret must not find the real one on this machine. */
 const NO_CONFIG = join(tmpdir(), "portfolio-app-no-such-config", "config.json");
 const APP_TABLES = "SELECT name FROM sqlite_master WHERE type = 'table' AND substr(name, 1, 7) <> 'sqlite_' ORDER BY name";
+/** Not the recorded dump: the same rows with every address spelt out in words, as a database that stores none would have them. */
+const NO_ADDRESS = lab.dump.replaceAll(/@(example\.com)/gi, " at $1");
 
 /** A repo with T2's config, the lab's migration files and a declaration; the twin starts empty. */
 function scene({ declared = declare(USERS, INVITES), dump = lab.dump, stub = {}, extraFiles = {} } = {}) {
@@ -91,7 +97,9 @@ test("seed replaces every stored address but the owner's with that row's placeho
 
   assert.match(r.out, /^  contact columns: users\.email: placeholders verified: yes$/m);
   assert.match(r.out, /^  contact columns: invites\.sent_to: placeholders verified: yes$/m);
+  assert.match(r.out, /^  contact columns: every other column scanned: no email address found$/m);
   assert.match(r.out, /seeded "demo-preprod" from a copy of prod: 5 table\(s\), 15 row\(s\)/);
+  assert.deepEqual(rows(sc.twin, `SELECT name FROM sqlite_master WHERE name = '${SCAN_TABLE}'`), [], "the scan's own table is gone again");
   assertSaysNoValue(r.out);
 });
 
@@ -100,12 +108,15 @@ test("the owner's address is in no argument and no output, and in one file that 
   const r = await seed(sc);
   assert.equal(r.code, 0, r.out);
   for (const call of r.proc.calls) assert.doesNotMatch(call.args.join(" "), /owner@example\.com/i, `an argument of ${call.cmd} names the owner's address`);
-  assert.deepEqual(sc.files.map((f) => f.name), ["dump.sql", "contacts.sql"]);
-  const [, rewrite] = sc.files;
+  assert.deepEqual(sc.files.map((f) => f.name), ["dump.sql", "contacts.sql", "scan.sql"]);
+  const [, rewrite, scan] = sc.files;
   assert.match(rewrite.sql, /lower\(trim\("email"\)\) <> 'owner@example\.com'/, "the rewrite names it, in a file");
-  assert.ok(!rewrite.stillThere() && !sc.files[0].stillThere(), "neither file outlives the step");
-  assert.ok(!rewrite.path.startsWith(sc.cloneDir), "and it was never inside the checkout, where a later step could upload or cache it");
-  assert.notEqual(dirname(rewrite.path), dirname(sc.files[0].path), "it has a directory of its own");
+  assert.match(scan.sql, /replace\(lower\("name"\), 'owner@example\.com', char\(1\)\)/, "and so does the scan, in a file of its own");
+  assert.doesNotMatch(scan.sql, /lower\("email"\)|lower\("sent_to"\)/, "which leaves out the declared columns: their proof is the strict one");
+  assert.ok(sc.files.every((f) => !f.stillThere()), "no file outlives the step");
+  for (const file of [rewrite, scan]) assert.ok(!file.path.startsWith(sc.cloneDir), "and neither was ever inside the checkout, where a later step could upload or cache it");
+  assert.equal(new Set(sc.files.map((f) => dirname(f.path))).size, 3, "each has a directory of its own");
+  assert.doesNotMatch(SCAN_READ_SQL, /@/, "the query that reads the scan's answer names no address");
   const proof = r.proc.calls.map((c) => c.args.join(" ")).find((text) => text.includes("SELECT DISTINCT"));
   assert.ok(proof && !/example\.com/.test(proof), "the proof's query names no address: the values are compared in memory");
 });
@@ -114,8 +125,9 @@ test("the rewrite comes before after-seed.sql, so the app's own statements never
   const sc = scene({ extraFiles: { "preprod/after-seed.sql": "INSERT INTO audit (what) SELECT 'saw ' || email FROM users ORDER BY id;\n" } });
   const r = await seed(sc);
   assert.equal(r.code, 0, r.out);
-  assert.deepEqual(sc.files.map((f) => f.name), ["dump.sql", "contacts.sql", "after-seed.sql"]);
+  assert.deepEqual(sc.files.map((f) => f.name), ["dump.sql", "contacts.sql", "after-seed.sql", "scan.sql"], "and the scan comes after it, on the copy as the seed leaves it");
   assert.deepEqual(rows(sc.twin, "SELECT what FROM audit ORDER BY id").map((x) => x.what), ["saw owner@example.com", "saw user-2@preprod.invalid", "saw user-3@preprod.invalid", "saw user-7@preprod.invalid"]);
+  assert.match(r.out, /^  contact columns: every other column scanned: no email address found$/m, "the owner's address and placeholders inside longer text, in a column nobody declared, are no finding");
 });
 
 test("an address is compared trimmed and in lower case: the secret may be typed in any case, and so may the stored value", async () => {
@@ -196,12 +208,27 @@ test("a repo with a database and no declaration for it is refused before anythin
     assert.match(bad.out, /entry 1 of "demo" must name "table", "column" and "id"/);
     assert.deepEqual(unreadable.ran, []);
   }
-  const empty = scene({ declared: noContactColumns("demo") });
+  // An empty list is the app saying it stores no address. It is taken at its word and then checked.
+  const empty = scene({ declared: noContactColumns("demo"), dump: NO_ADDRESS });
   const r = await seed(empty, { owner: null });
   assert.equal(r.code, 0, r.out);
-  assert.match(r.out, /^  contact columns: none declared for "demo" in preprod\/contact-columns\.json$/m, "and the log says the copy was left as copied because the app said so");
-  assert.deepEqual(emails(empty.twin)[2], "ada@example.com");
-  assert.deepEqual(empty.files.map((f) => f.name), ["dump.sql"], "nothing is rewritten, and the owner's address is not needed");
+  assert.match(r.out, /^  contact columns: none declared for "demo" in preprod\/contact-columns\.json\n  contact columns: every other column scanned: no email address found$/m, "the log says the copy was left as copied because the app said so, and that it was looked at");
+  assert.deepEqual(emails(empty.twin)[2], "ada at example.com");
+  assert.deepEqual(empty.files.map((f) => f.name), ["dump.sql", "scan.sql"], "nothing is rewritten, and the owner's address is not needed");
+  assert.doesNotMatch(empty.files[1].sql, /example\.com/, "nor named, when it did not reach the run");
+});
+
+test("an empty list is checked: a database that stores an address after all fails the seed, which names its columns and nothing else", async () => {
+  for (const command of [seed, migrate]) {
+    const sc = scene({ declared: noContactColumns("demo"), extraFiles: { "migrations/0003_more.sql": "CREATE TABLE more (id INTEGER PRIMARY KEY);\n" } });
+    const r = await command(sc);
+    assert.equal(r.code, 1);
+    assert.match(r.out, /preprod\/contact-columns\.json does not name invites\.sent_to, users\.email, and in "demo-preprod" a value there is shaped like an email address that is neither the owner's nor a placeholder: declare each in preprod\/contact-columns\.json, as a contact column \(\{ "table", "column", "id" \}\) so that it is replaced, or, when it is free text in which people may have written an address, as \{ "table", "column", "freeText": "<the reason>" \}; "demo-preprod" was emptied again, so it holds no uncleared copy of prod$/);
+    assert.doesNotMatch(r.out, /seeded "demo-preprod"|applying/, "nothing is reported as copied, and no migration ran on it");
+    assert.deepEqual(rows(sc.twin, APP_TABLES), [], "the copy is not kept");
+    assertSaysNoValue(r.out);
+    assert.doesNotMatch(r.out.replace(/^"demo-preprod": \d+ migration\(s\) pending[^\n]*\n/, ""), /\d/, "and no figure: not how many values, not how many rows");
+  }
 });
 
 test("with a column declared, seed and migrate refuse without the owner's address, and never print what they were given", async () => {
@@ -318,7 +345,7 @@ test("a migration that renames a contact column: what it moved is replaced after
 });
 
 /** A repo whose pending migration renames the address column to the declared name. */
-const renamed = () => scene({ declared: declare({ table: "users", column: "contact", id: "id" }), extraFiles: { "migrations/0003_rename.sql": "ALTER TABLE users RENAME COLUMN email TO contact;\n" } });
+const renamed = () => scene({ declared: declare({ table: "users", column: "contact", id: "id" }, INVITES), extraFiles: { "migrations/0003_rename.sql": "ALTER TABLE users RENAME COLUMN email TO contact;\n" } });
 
 /** Gives `answer` to the `nth` query whose text matches; by default the failure of a wrangler that could not reach D1. */
 function answerQuery(sc, pattern, nth, answer = { code: 1, stdout: "", stderr: "fetch failed" }) {
@@ -403,17 +430,20 @@ test("a migration may drop a contact column or its table, or rename its id colum
   assert.deepEqual(rows(typoToo.twin, APP_TABLES), []);
 });
 
-/** The lab's dump with a second address column on users, which no declaration here names. */
+/** The lab's dump with a second address column on users, which `LEGACY` declares free text: it is kept as copied. */
+const LEGACY = { table: "users", column: "legacy_email", freeText: "what the old sign-up form stored, which was any text" };
 const withLegacyEmail = lab.dump
   .replace("  updated_at TEXT\n);", "  updated_at TEXT,\n  legacy_email TEXT\n);")
   .replaceAll(/^INSERT INTO "users" \((.*)\) VALUES\((\d+),(.*)\);$/gm, `INSERT INTO "users" ($1,"legacy_email") VALUES($2,$3,'old$2@example.com');`);
 
 test("a migration that copies addresses into a column the seed proved fails the run and empties the twin, before any later check", async () => {
   const fill = { "migrations/0003_fill.sql": "UPDATE users SET email = legacy_email;\n" };
-  const sc = scene({ dump: withLegacyEmail, extraFiles: fill });
+  const declared = declare(USERS, INVITES, LEGACY);
+  const sc = scene({ dump: withLegacyEmail, declared, extraFiles: fill });
   const r = await migrate(sc);
   assert.equal(r.code, 1);
   assert.match(r.out, /^  contact columns: users\.email: placeholders verified: yes$/m, "the seed's own proof held");
+  assert.match(r.out, /^  contact columns: users\.legacy_email: declared free text: holds an email address: yes \(warning: it is kept as copied\)$/m, "and its scan said what the free-text column holds");
   assert.match(r.out, /contact columns: users\.email: placeholders verified: no; "demo-preprod" was emptied again/);
   assert.doesNotMatch(r.out, /after the migration, contact columns/);
   assert.deepEqual(rows(sc.twin, APP_TABLES), []);
@@ -423,13 +453,13 @@ test("a migration that copies addresses into a column the seed proved fails the 
   assert.equal((await migrate(near)).code, 1, "the form is exact");
   assert.deepEqual(rows(near.twin, APP_TABLES), []);
 
-  const halfway = scene({ dump: withLegacyEmail, extraFiles: { ...fill, "migrations/0004_bad.sql": "INSERT INTO no_such_table VALUES (1);\n" } });
+  const halfway = scene({ dump: withLegacyEmail, declared, extraFiles: { ...fill, "migrations/0004_bad.sql": "INSERT INTO no_such_table VALUES (1);\n" } });
   const both = await migrate(halfway);
   assert.equal(both.code, 1);
   assert.match(both.out, /no such table: no_such_table[^]*users\.email: placeholders verified: no; "demo-preprod" was emptied again/, "a later migration failed: both reasons are shown");
   assert.deepEqual(rows(halfway.twin, APP_TABLES), []);
 
-  const unchecked = scene({ dump: withLegacyEmail, extraFiles: fill });
+  const unchecked = scene({ dump: withLegacyEmail, declared, extraFiles: fill });
   answerQuery(unchecked, /^PRAGMA foreign_key_check$/, 2);
   assert.equal((await migrate(unchecked)).code, 1);
   assert.deepEqual(rows(unchecked.twin, APP_TABLES), [], "a foreign-key check that cannot run does not hide it");
@@ -476,6 +506,291 @@ test("a declared name the database does not have is refused and the twin emptied
   assert.deepEqual(rows(noId.twin, APP_TABLES), []);
 });
 
+// --- the scan of every other column ----------------------------------------------------
+
+const SCANNED = /^  contact columns: every other column scanned: no email address found$/m;
+const quoted = (value) => (value === null ? "NULL" : `'${value.replaceAll("'", "''")}'`);
+/** Not the recorded dump: `sql`, tables with their rows in the export's form, put into it before what follows the rows. */
+const withTables = (sql, dump = lab.dump) => dump.replace("DELETE FROM sqlite_sequence;", `${sql}\nDELETE FROM sqlite_sequence;`);
+/** A table of notes: free text in `body`, and `meta`, which the app fills itself. */
+const notes = (...bodies) => ["CREATE TABLE notes (\n  id INTEGER PRIMARY KEY,\n  body TEXT,\n  meta TEXT\n);",
+  ...bodies.map((body, i) => `INSERT INTO "notes" ("id","body","meta") VALUES(${i + 1},${quoted(body)},NULL);`)].join("\n");
+const NOTES_BODY = { table: "notes", column: "body", freeText: "what people typed into a note, which may quote an address" };
+const stray = (label) => new RegExp(`preprod/contact-columns\\.json does not name ${label}, and in "demo-preprod" a value there is shaped like an email address that is neither the owner's nor a placeholder: declare each in .*; "demo-preprod" was emptied again, so it holds no uncleared copy of prod$`);
+
+/** The seed failed for the columns `label` (a pattern), kept nothing, and printed no value, no SQL and no figure. */
+function assertStray(sc, r, label, what) {
+  assert.equal(r.code, 1, `${what}: ${r.out}`);
+  assert.match(r.out, stray(label), what);
+  assert.deepEqual(rows(sc.twin, APP_TABLES), [], `${what}: the copy is not kept`);
+  assertSaysNoValue(r.out);
+  assert.doesNotMatch(r.out, /\d/, `${what}: no figure`);
+}
+
+test("an address in a column the declaration does not name fails the seed, whether it is the whole value or stands inside longer text", async () => {
+  const forgotten = scene({ declared: declare(USERS) });
+  assertStray(forgotten, await seed(forgotten), "invites\\.sent_to", "a second address column, not declared");
+
+  const others = {
+    "inside a sentence": "write to ada@example.com, please",
+    "in a JSON value": '{"name":"Ada","email":"Ada@Example.com"}',
+    "in an address of a page": "https://ada@files.example.com/report.pdf",
+    "more before the owner's": "xowner@example.com",
+    "more after the owner's": "owner@example.com.au",
+    "more after the placeholder's domain": "user-3@preprod.invalid.example.com",
+    "in another script, as the whole value": "用户@例子.中国",
+    "with spaces and a line end around it": "  carol@example.com\n",
+  };
+  for (const [what, body] of Object.entries(others)) {
+    const sc = scene({ dump: withTables(notes("nothing here", body)) });
+    assertStray(sc, await seed(sc), "notes\\.body", what);
+  }
+});
+
+test("the owner's address, a placeholder and text that only looks a little like an address are no finding, wherever they stand", async () => {
+  const fine = [
+    "owner@example.com", "  Owner@Example.COM\n", "mine is owner@example.com.", '{"email":"owner@example.com","cc":["user-3@preprod.invalid","<Owner@Example.com>"]}',
+    "mailto:owner@example.com?subject=hello", "user-zz@preprod.invalid", "moved to user-7@preprod.invalid, see above.",
+    "thanks @ada, see you at 5", "https://example.com/@ada/a-post.html", "RAM KUMAR @ PAPPU", "DEVAPPA@DEVAGOWDA.Y", "TIRAVITAMANKAI@LOURDHUMARY", "admin@localhost", "", null,
+  ];
+  const sc = scene({ dump: withTables(notes(...fine)) });
+  const r = await seed(sc);
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, SCANNED);
+  assert.deepEqual(rows(sc.twin, "SELECT body FROM notes ORDER BY id").map((x) => x.body), fine, "and nothing of it was changed");
+  assertSaysNoValue(r.out);
+});
+
+test("a column declared free text is kept as copied and still scanned: the log says yes or no, and the seed does not fail for it", async () => {
+  const body = "ask ada@example.com or dan@example.com";
+  const sc = scene({ dump: withTables(notes("nothing here", body)), declared: declare(USERS, INVITES, NOTES_BODY) });
+  const r = await seed(sc);
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, SCANNED);
+  assert.match(r.out, /^  contact columns: notes\.body: declared free text: holds an email address: yes \(warning: it is kept as copied\)$/m);
+  assert.deepEqual(rows(sc.twin, "SELECT body FROM notes ORDER BY id").map((x) => x.body), ["nothing here", body]);
+  assertSaysNoValue(r.out);
+  assert.doesNotMatch(r.out.replace(/^seeded [^\n]*\n|^  [a-z0-9_]+: \d+$/gm, ""), /\d/, "nothing says how many: the log may be public");
+
+  const none = scene({ dump: withTables(notes("nothing here", "mine is owner@example.com")), declared: declare(USERS, INVITES, NOTES_BODY) });
+  const clean = await seed(none);
+  assert.equal(clean.code, 0, clean.out);
+  assert.match(clean.out, /^  contact columns: notes\.body: declared free text: holds an email address: no$/m, "an entry that excuses nothing shows as one");
+
+  // The entry excuses its own column and no other.
+  const beside = scene({ dump: withTables(notes(body)).replace("VALUES(1,'ask ada@example.com or dan@example.com',NULL)", "VALUES(1,'ask ada@example.com or dan@example.com','from carol@example.com')"), declared: declare(USERS, INVITES, NOTES_BODY) });
+  assertStray(beside, await seed(beside), "notes\\.meta", "the column beside it");
+
+  const gone = scene({ declared: declare(USERS, INVITES, NOTES_BODY) });
+  const absent = await seed(gone);
+  assert.equal(absent.code, 0, absent.out);
+  assert.match(absent.out, /^  contact columns: notes\.body: declared free text, and the copy has no such column: the entry excuses nothing here$/m);
+});
+
+test("the scan looks at the copy as the seed leaves it: rows after-seed.sql deletes are not held against the app, rows it adds are", async () => {
+  const cleared = scene({ dump: withTables(notes("write to ada@example.com")), extraFiles: { "preprod/after-seed.sql": "DELETE FROM notes;\n" } });
+  const r = await seed(cleared);
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, SCANNED);
+
+  const added = scene({ extraFiles: { "preprod/after-seed.sql": "INSERT INTO audit (what) VALUES ('a tester, tester@example.com');\n" } });
+  assertStray(added, await seed(added), "audit\\.what", "a row of its own");
+});
+
+test("after the migrations every other column is scanned again: an address a migration writes into a column nobody declared fails the run", async () => {
+  const adds = { "migrations/0003_shared.sql": "ALTER TABLE trackers ADD COLUMN shared_with TEXT;\nUPDATE trackers SET shared_with = 'friend' || id || '@example.com';\n" };
+  const sc = scene({ extraFiles: adds });
+  const r = await migrate(sc);
+  assert.equal(r.code, 1);
+  assert.equal(r.out.match(/contact columns: every other column scanned: no email address found/g).length, 1, "the seed's own scan passed: the copy was clean before the migration");
+  assert.match(r.out, stray("trackers\\.shared_with"));
+  assert.doesNotMatch(r.out, /after the migration, contact columns: every other column/);
+  assert.deepEqual(rows(sc.twin, APP_TABLES), []);
+  assertSaysNoValue(r.out);
+
+  const declared = scene({ declared: declare(USERS, INVITES, { table: "trackers", column: "shared_with", id: "id" }), extraFiles: adds });
+  const fixed = await migrate(declared);
+  assert.equal(fixed.code, 0, fixed.out);
+  assert.match(fixed.out, /^  contact columns: the other columns are scanned after the migration, once every declared column is there$/m, "with a declared column still to come, the one scan is the one after the migration");
+  assert.match(fixed.out, /^  after the migration, contact columns: every other column scanned: no email address found$/m);
+  assert.deepEqual(rows(declared.twin, "SELECT shared_with FROM trackers ORDER BY id").map((x) => x.shared_with), ["user-1@preprod.invalid", "user-2@preprod.invalid", "user-3@preprod.invalid"]);
+
+  const harmless = scene({ extraFiles: { "migrations/0003_more.sql": "CREATE TABLE more (id INTEGER PRIMARY KEY, label TEXT);\nINSERT INTO more (label) SELECT email FROM users;\n" } });
+  const copied = await migrate(harmless);
+  assert.equal(copied.code, 0, copied.out);
+  assert.match(copied.out, /^  after the migration, contact columns: every other column scanned: no email address found$/m, "what a migration copies out of a replaced column is the owner's address and placeholders");
+
+  // A migration that fails after one before it was applied: the scan still runs on what is there.
+  const halfway = scene({ extraFiles: { ...adds, "migrations/0004_bad.sql": "INSERT INTO no_such_table VALUES (1);\n" } });
+  const both = await migrate(halfway);
+  assert.equal(both.code, 1);
+  assert.match(both.out, /no such table: no_such_table[^]*does not name trackers\.shared_with[^]*"demo-preprod" was emptied again/);
+  assert.deepEqual(rows(halfway.twin, APP_TABLES), []);
+});
+
+test("a rename of a contact column is scanned once, after the migration, and the old name is not held against it", async () => {
+  const sc = scene({ declared: declare({ table: "users", column: "contact", id: "id" }, INVITES), extraFiles: { "migrations/0003_rename.sql": "ALTER TABLE users RENAME COLUMN email TO contact;\n" } });
+  const r = await migrate(sc);
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(sc.files.map((f) => f.name), ["dump.sql", "contacts.sql", "contacts.sql", "scan.sql"], "the seed's own scan waited: users.email held real addresses under a name the declaration does not have");
+  assert.match(r.out, /^  after the migration, contact columns: every other column scanned: no email address found$/m);
+});
+
+/** Not a recorded dump: one table for each of SQLite's typing rules the scan leans on, with the rows `values` gives. */
+const TYPES = [
+  "CREATE TABLE loose (\n  id INTEGER PRIMARY KEY,\n  n INTEGER,\n  r REAL,\n  b BLOB\n);",
+  "CREATE TABLE strict_one (\n  id INTEGER PRIMARY KEY,\n  k INT,\n  a ANY\n) STRICT;",
+  "CREATE TABLE no_rowid (\n  code TEXT PRIMARY KEY,\n  who TEXT\n) WITHOUT ROWID;",
+  "CREATE TABLE halves (\n  local TEXT,\n  host TEXT,\n  joined TEXT GENERATED ALWAYS AS (local || '@' || host) VIRTUAL\n);",
+];
+const typed = ({ n, b, a, who, host }) => withTables([
+  TYPES[0], `INSERT INTO "loose" ("id","n","r","b") VALUES(1,${n},2.5,${b});`,
+  TYPES[1], `INSERT INTO "strict_one" ("id","k","a") VALUES(1,7,${a});`,
+  TYPES[2], `INSERT INTO "no_rowid" ("code","who") VALUES('k1',${who});`,
+  TYPES[3], `INSERT INTO "halves" ("local","host") VALUES('ada',${host});`,
+].join("\n")).replace("CREATE TRIGGER users_touch", "CREATE VIEW people AS SELECT name, 'someone@example.com' AS shown FROM users;\nCREATE TRIGGER users_touch");
+
+test("which columns are scanned follows what SQLite stores, not what a column declares", async () => {
+  const nothing = { n: "41", b: "X'00FF'", a: "'plain'", who: "'nobody'", host: "'nowhere'" };
+  const clean = scene({ dump: typed(nothing) });
+  const r = await seed(clean);
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, SCANNED, "a view is not a table: what it shows is not stored");
+  assert.deepEqual(rows(clean.twin, "SELECT typeof(n) AS n, typeof(b) AS b FROM loose"), [{ n: "integer", b: "blob" }]);
+
+  const cases = {
+    "text in a column declared INTEGER": [{ n: "'ada@example.com'" }, "loose\\.n"],
+    "text in a column declared BLOB": [{ b: "'ada@example.com'" }, "loose\\.b"],
+    "a column of a STRICT table that takes any value": [{ a: "'ada@example.com'" }, "strict_one\\.a"],
+    "a table WITHOUT ROWID": [{ who: "'ada@example.com'" }, "no_rowid\\.who"],
+    "a generated column, which table_info does not list": [{ host: "'example.com'" }, "halves\\.joined"],
+    "several at once, each named": [{ n: "'ada@example.com'", who: "'ada@example.com'" }, "loose\\.n, no_rowid\\.who"],
+  };
+  for (const [what, [values, label]] of Object.entries(cases)) {
+    const sc = scene({ dump: typed({ ...nothing, ...values }) });
+    assertStray(sc, await seed(sc), label, what);
+  }
+
+  // The bytes of an address stored as a BLOB are not text; SQLite says so, and the scan looks at text.
+  const blob = scene({ dump: typed({ ...nothing, b: `X'${Buffer.from("ada@example.com").toString("hex")}'` }) });
+  const passed = await seed(blob);
+  assert.equal(passed.code, 0, passed.out);
+  assert.deepEqual(rows(blob.twin, "SELECT CAST(b AS TEXT) AS b, typeof(b) AS stored FROM loose"), [{ b: "ada@example.com", stored: "blob" }]);
+});
+
+test("a virtual table is scanned where its text is stored, in the tables it keeps beside it", async (t) => {
+  const fts = { "migrations/0003_search.sql": "CREATE VIRTUAL TABLE notes_fts USING fts5(body);\nINSERT INTO notes_fts (body) VALUES ('write to ada@example.com');\n" };
+  const sc = scene({ extraFiles: fts });
+  const r = await migrate(sc);
+  if (/no such module: fts5/.test(r.out)) return t.skip("this Node's SQLite has no FTS5");
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, stray("notes_fts_content\\.c0"));
+  assert.deepEqual(rows(sc.twin, APP_TABLES), []);
+
+  const kept = scene({ declared: declare(USERS, INVITES, { table: "notes_fts_content", column: "c0", freeText: "the search index of the notes, which holds what the notes hold" }), extraFiles: fts });
+  const excused = await migrate(kept);
+  assert.equal(excused.code, 0, excused.out);
+  assert.match(excused.out, /^  after the migration, contact columns: notes_fts_content\.c0: declared free text: holds an email address: yes \(warning: it is kept as copied\)$/m);
+});
+
+/** Not the recorded dump: the owner's address as it was, everyone else's spelt out in words. */
+const OWNER_ONLY = lab.dump.replaceAll(/'(ada|Bob|carol|dan)@example\.com'/gi, "'$1 at example.com'");
+
+test("with no contact column declared the owner's address is not needed, and is used when it reaches the run", async () => {
+  const given = scene({ declared: noContactColumns("demo"), dump: OWNER_ONLY });
+  const r = await seed(given);
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, SCANNED);
+  assert.equal(emails(given.twin)[1], "owner@example.com", "as copied");
+
+  const without = scene({ declared: noContactColumns("demo"), dump: OWNER_ONLY });
+  const refused = await seed(without, { owner: null });
+  assert.equal(refused.code, 1);
+  assert.match(refused.out, /does not name invites\.sent_to, users\.email, and in "demo-preprod" a value there is shaped like an email address that is not a placeholder \(the owner's address did not reach this run, so the owner's own counts as anyone's: in a job that declares "environment: preprod", give the action the input "preprod-owner-email: \$\{\{ secrets\.PREPROD_OWNER_EMAIL \}\}"/);
+  assert.deepEqual(rows(without.twin, APP_TABLES), []);
+  assertSaysNoValue(refused.out);
+
+  const configAt = (extra) => {
+    const path = join(mkdtempSync(join(tmpdir(), "portfolio-app-config-")), "config.json");
+    writeFileSync(path, JSON.stringify({ ...config, ...extra }));
+    return path;
+  };
+  const machine = scene({ declared: noContactColumns("demo"), dump: OWNER_ONLY });
+  assert.equal((await seed(machine, { owner: null, configPath: configAt({}) })).code, 0, "on the owner's machine it comes from the config");
+
+  // A config that cannot say whose address is the owner's is a refusal only where the address is needed.
+  const several = scene({ declared: noContactColumns("demo"), dump: NO_ADDRESS });
+  const unsure = await seed(several, { owner: null, configPath: configAt({ allowedEmails: ["owner@example.com", "ada@example.com"] }) });
+  assert.equal(unsure.code, 0, unsure.out);
+
+  const garbled = scene({ declared: noContactColumns("demo"), dump: NO_ADDRESS });
+  const bad = await seed(garbled, { owner: "not-an-address" });
+  assert.equal(bad.code, 1);
+  assert.match(bad.out, /PREPROD_OWNER_EMAIL does not hold one email address/);
+  assert.deepEqual(garbled.ran, [], "a value that was given and is not an address is refused before anything is copied");
+});
+
+test("what is shaped like an email address, value by value, in SQLite", () => {
+  const OTHERS = 1;
+  const NONE = 0;
+  const cases = [
+    ["ada@example.com", OTHERS], ["  Ada@Example.COM ", OTHERS], ["Frank@Example.com", OTHERS, "it ends in the owner's address and is another person's"],
+    ["owner@example.com", NONE], [" Owner@Example.com\n", NONE], ["owner@example.com;owner@example.com", NONE], ["<owner@example.com>", NONE], ["mailto:owner@example.com", NONE],
+    ["owner@example.com, ada@example.com", OTHERS], ["my.owner@example.com", OTHERS], ["xowner@example.com", OTHERS], ["owner@example.com.au", OTHERS], ["owner@example.comx", OTHERS], ["owner@example.com-x", OTHERS],
+    ["user-7@preprod.invalid", NONE], ["ada@preprod.invalid", NONE, "any address at the reserved domain: nobody's"], ["x@preprod.invalid.example.com", OTHERS], ["x@preprod.invalidx", OTHERS],
+    ['{"email":"owner@example.com"}', NONE], ['{"email":"ada@example.com","n":1}', OTHERS], ['{"to":["owner@example.com","user-3@preprod.invalid"]}', NONE],
+    ["write to ada@example.com please", OTHERS], ["https://user@host.example.com/path", OTHERS], ["see x@y, then a.bc", OTHERS, "the dot need not belong to the @: a finding all the same"], ["see x@y, then a.b", NONE],
+    ["用户@例子.中国", OTHERS], ["note: 用户@例子.中国 wrote", NONE, "inside longer text only Latin letters are seen"], ["a@b@c.de", OTHERS], ["a@b@c", NONE],
+    ["logo@2x.png", OTHERS, "a file name of this form is a finding: its column is declared free text"], ["react@18.2.0", OTHERS], ["uses react@18.2.0 and so on", NONE],
+    ["hello @bob, see you", NONE], ["https://medium.com/@someone/a-post.html", NONE], ["meet me @ 5pm.", NONE], ["admin@localhost", NONE], ["DEVAPPA@DEVAGOWDA.Y", NONE], ["ABUL FARAHA @ MD. ABUL FARAH", NONE],
+    ["no at sign here.com", NONE], ["", NONE], [null, NONE], [42, NONE], [4.5, NONE], [Buffer.from("ada@example.com"), NONE, "a BLOB is not text"],
+  ];
+  const db = sqliteWrangler({ dump: "" }).twin;
+  db.exec("CREATE TABLE t (v)");
+  const insert = db.prepare("INSERT INTO t (v) VALUES (?)");
+  const shaped = (value, owner) => {
+    db.exec("DELETE FROM t");
+    insert.run(value);
+    return rows(db, `SELECT coalesce(max(${emailShapedSql("s", owner)}), 0) AS hit FROM (SELECT ${searchedSql("v", owner)} AS s FROM t)`)[0].hit;
+  };
+  for (const [value, expected, why = ""] of cases) {
+    assert.equal(shaped(value, OWNER), expected, `${JSON.stringify(String(value))} ${why}`);
+    // Without the owner's address the owner's own counts as anyone's; nothing else changes.
+    const holdsOwners = typeof value === "string" && /owner@example\.com/i.test(value);
+    assert.equal(shaped(value, null), holdsOwners ? OTHERS : expected, `with no owner known: ${JSON.stringify(String(value))}`);
+  }
+});
+
+test("the scan is one statement for each table, within D1's limits, and quotes names as SQLite does", () => {
+  const plan = [{ table: "users", columns: ["name", "created_at"] }, { table: 'odd "people"', columns: ["e mail", "it's"] }];
+  const file = scanFileSql(plan, "o'neil@example.com");
+  const statements = file.trim().split(";\n");
+  assert.equal(statements.length, 2 + plan.length, "the answer's table is dropped if a run left it, made, and then one statement for each table");
+  assert.equal(statements[0], `DROP TABLE IF EXISTS "${SCAN_TABLE}"`);
+  for (const [i, { table }] of plan.entries()) {
+    const from = ` FROM "${table.replaceAll('"', '""')}"`;
+    assert.equal(statements[2 + i].split(from).length - 1, 1, `${table} is read in one pass, for all its columns`);
+  }
+  assert.match(file, /replace\(lower\("it's"\), 'o''neil@example\.com', char\(1\)\)/);
+  assert.doesNotMatch(scanFileSql(plan, null), /example\.com|char\(1\)/, "with no owner known none is named");
+
+  // D1 refuses a LIKE or GLOB pattern of more than 50 bytes, and a statement of more than 100,000.
+  for (const [, pattern] of file.matchAll(/GLOB \(?'([^']*)'/g)) assert.ok(Buffer.byteLength(pattern) <= 50, pattern);
+  const widest = scanTableSql("t".repeat(40), Array.from({ length: 100 }, (_, i) => `a_rather_long_column_name_${i}`), "a-long-address-of-the-owner@mail.example.com");
+  assert.ok(Buffer.byteLength(widest) < 100_000, `a table of D1's 100 columns: ${Buffer.byteLength(widest)} bytes`);
+
+  // Real SQL: the awkward names, an empty table, and the answer read back as the tool reads it.
+  const sc = sqliteWrangler({ dump: "" });
+  sc.twin.exec(`CREATE TABLE users (name, created_at); CREATE TABLE "odd ""people""" ("e mail", "it's"); INSERT INTO "odd ""people""" VALUES ('x', 'carol@example.com'), ('o''neil@example.com', NULL)`);
+  sc.twin.exec(file);
+  const [read, drop] = SCAN_READ_SQL.split("; ");
+  assert.deepEqual(rows(sc.twin, read), [{ name: "users", flags: "00" }, { name: 'odd "people"', flags: "01" }]);
+  sc.twin.exec(drop);
+  sc.twin.exec(file);
+  sc.twin.exec(file);
+  assert.equal(rows(sc.twin, read).length, 2, "a run that died before its answer was read leaves nothing the next one trips on");
+});
+
 test("names are quoted as SQLite quotes them, and a row with no id loses its address all the same", () => {
   const odd = { table: 'odd "people"', column: "e mail", id: "the id" };
   assert.equal(rewriteSql(odd, "o'neil@example.com"),
@@ -512,6 +827,24 @@ test("the declaration is read strictly: a misspelt key, a second mention or a pl
   assert.match(read({ demo: [USERS, { table: "users", column: "backup_email", id: "email" }] }).problem, /builds the placeholder from "email", which is itself a contact column/);
 });
 
+test("a free-text entry names its column and says why, or the file is refused: there is no silent exemption", () => {
+  const read = (...entries) => readContactColumns(cloneWith({ [CONTACTS_FILE]: JSON.stringify({ demo: entries }) }));
+  const body = { table: "notes", column: "body" };
+  const listed = read(USERS, { ...body, freeText: "what people typed" });
+  assert.equal(listed.problem, undefined);
+  assert.deepEqual(entriesFor(listed, "demo"), [USERS], "a free-text column is not rewritten");
+  assert.deepEqual(freeTextFor(listed, "demo"), [{ ...body, freeText: "what people typed" }]);
+  for (const reason of ["", "   ", true, null, 7, ["why"], "two\nlines"]) {
+    assert.match(read({ ...body, freeText: reason }).problem, /entry 1 of "demo" gives no reason: "freeText" must say in words, on one line, why notes\.body may hold addresses that stay in the copy/, JSON.stringify(reason));
+  }
+  assert.match(read({ column: "body", freeText: "why" }).problem, /entry 1 of "demo" must name "table" and "column", each a non-empty name, beside its "freeText"/);
+  assert.match(read({ ...body, id: "id", freeText: "why" }).problem, /has both "id" and "freeText": a column is either replaced by placeholders \("id"\) or kept as free text \("freeText"\)/);
+  assert.match(read({ ...body, freeText: "why", skip: true }).problem, /has "skip"; a free-text entry holds "table", "column" and "freeText" and nothing else/);
+  assert.match(read({ ...body, freetext: "why" }).problem, /must name "table", "column" and "id", each a non-empty name \(or, for a column of free text, "table", "column" and "freeText": the reason it may hold addresses\)/, "a misspelt key is not read as either kind");
+  assert.match(read(USERS, { table: "USERS", column: "Email", freeText: "why" }).problem, /entry 2 of "demo" names USERS\.Email a second time/, "one column cannot be both");
+  assert.match(read({ table: "users", column: "nickname", freeText: "why" }, { table: "users", column: "email", id: "nickname" }).problem, /builds the placeholder from "nickname", which is itself a free-text column of "users"/, "a placeholder built from free text would carry what it holds");
+});
+
 test("wrangler's words are shown with the owner's address masked, in any case", () => {
   const ctx = { env: { CLOUDFLARE_API_TOKEN: DEPLOY_TOKEN }, contacts: { owner: "o.w+ner@example.com" } };
   assert.equal(masked(ctx, `near O.W+NER@Example.com and o.w+ner@example.com with ${DEPLOY_TOKEN}`), "near *** and *** with ***");
@@ -546,6 +879,14 @@ test("check-env refuses a repo with a database and no declaration for it, from t
   assert.equal(declared.code, 0, declared.out);
   assert.match(declared.out, /✓ preprod\/contact-columns\.json: in the pre-prod copy of "demo", other people's addresses in users\.email, invites\.sent_to are replaced by placeholders/);
   assert.deepEqual(declared.proc.calls.filter((c) => c.cmd === "gh"), [], "without --repo no GitHub setting is read");
+
+  const freeText = await checkEnv(declare(USERS, NOTES_BODY));
+  assert.equal(freeText.code, 0, freeText.out);
+  assert.match(freeText.out, /✓ preprod\/contact-columns\.json: in the pre-prod copy of "demo", other people's addresses in users\.email are replaced by placeholders; a seed fails if another column holds one/);
+  assert.match(freeText.out, /✓ preprod\/contact-columns\.json: in the pre-prod copy of "demo", notes\.body is kept as free text that may hold addresses: what people typed into a note, which may quote an address/, "a reviewer reads the reason beside the column it excuses");
+  const unreasoned = await checkEnv(declare(USERS, { table: "notes", column: "body", freeText: " " }));
+  assert.equal(unreasoned.code, 1);
+  assert.match(unreasoned.out, /✗ preprod\/contact-columns\.json: entry 2 of "demo" gives no reason/);
 
   // A repo that binds no database has nothing a seed copies, and needs no file.
   const bare = parseJsonc(T2);
@@ -605,6 +946,10 @@ test("bootstrap does not guess the owner among several addresses, and plans no s
   assert.equal(none.code, 0, none.out);
   assert.doesNotMatch(none.out, /PREPROD_OWNER_EMAIL/);
   assert.ok(!("PREPROD_OWNER_EMAIL" in none.world.local.github.environments.preprod.values));
+
+  const onlyFreeText = await bootstrap(declare(NOTES_BODY), { apply: true });
+  assert.equal(onlyFreeText.code, 0, onlyFreeText.out);
+  assert.doesNotMatch(onlyFreeText.out, /PREPROD_OWNER_EMAIL/, "a free-text column is not rewritten, so the address is not needed for it");
 
   const undeclared = await bootstrap({});
   assert.equal(undeclared.code, 0, undeclared.out);

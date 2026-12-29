@@ -10,10 +10,11 @@
 //   3. print the Time Travel bookmark (the point to restore to; none for a copy that lacks a
 //      declared contact column, which may hold addresses not replaced yet), then
 //      `wrangler d1 migrations apply`
-//   4. pre-prod only: replace and prove the declared contact columns the seed did not find, and
-//      check that those it proved still hold only placeholders and the owner's address; also
-//      when a migration failed, since one before it may have been applied (unless the seed did
-//      not find a declared column: then a failed migration empties the database at once)
+//   4. pre-prod only: replace and prove the declared contact columns the seed did not find,
+//      check that those it proved still hold only placeholders and the owner's address, and
+//      scan every other column for an address, as the seed does; also when a migration
+//      failed, since one before it may have been applied (unless the seed did not find a
+//      declared column: then a failed migration empties the database at once)
 //   5. `PRAGMA foreign_key_check` must come back empty; it runs when nothing was pending too,
 //      so re-running a step that failed on it fails again
 //   6. print each table's row count before and after
@@ -24,7 +25,8 @@
 //   export prod → put the dump in an order D1 can import (dump.mjs) → drop everything in the
 //   twin → import the dump → replace other people's addresses in the app's contact columns and
 //   prove it (contacts.mjs) → check the copy → run the app's `preprod/after-seed.sql` if it
-//   has one, and prove the contact columns again → delete the dump.
+//   has one, and prove the contact columns again → scan every other column for an email
+//   address (`scanContacts`) → delete the dump.
 // The check: the twin has as many tables as the dump creates, each with as many rows as the
 // dump inserts, and `PRAGMA foreign_key_check` is empty. It runs before after-seed.sql, which
 // may delete rows.
@@ -34,6 +36,10 @@
 // goes on, since it applies the pending migrations and then replaces and proves that column in
 // the same run; if anything fails before that, it empties the twin. For those two steps seed
 // prints one yes/no line per column and nothing else: no count, no value.
+// The scan comes last, on the copy as the seed leaves it, so that rows `after-seed.sql`
+// deletes are not held against the app and rows it adds are looked at. It reads every row of
+// every table once. An address in a column the declaration does not name fails the seed, and
+// the message names the table and the column and nothing else.
 // The dump carries prod's migrations table, so afterwards the twin is at exactly prod's
 // schema level (wrangler 4.152.0, local databases; test/fixtures/wrangler-d1-lab.json).
 // The dump holds real rows and may pass through a public CI log, so seed prints table and
@@ -42,7 +48,7 @@
 // failure nobody can read cannot be fixed; without such a reason, and when a query that drops,
 // counts or checks the copy fails, only that the output is withheld. A failed migration's output
 // is the app's own SQL, so it is printed, with the token and account id masked.
-// If the import, the contact columns, the check or after-seed.sql fails, the twin is emptied
+// If the import, the contact columns, the check, after-seed.sql or the scan fails, the twin is emptied
 // again: it never keeps prod's rows uncleared, and the next migrate finds every migration pending and seeds afresh.
 //
 // Neither touches a pre-prod database that is not the derived twin of a live one: the config
@@ -53,7 +59,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { d1Bookmark, getD1 } from "./cloudflare.mjs";
 import { databasesOf } from "./configs.mjs";
-import { CONTACTS_FILE, columnLabel, entriesFor, foldName, placeholderFormSql, proofSql, provesPlaceholders, rewriteSql } from "./contacts.mjs";
+import { CONTACTS_FILE, OWNER_EMAIL_HOW, SCAN_READ_SQL, SCAN_TABLE, columnKey, columnLabel, entriesFor, foldName, freeTextFor, placeholderFormSql, proofSql, provesPlaceholders, rewriteSql, scanFileSql } from "./contacts.mjs";
 import { dependenciesFirst, fold, orderDump, referencedTables } from "./dump.mjs";
 import { PREPROD, PRODUCTION, twinName } from "./env.mjs";
 import { D1_PLACEHOLDERS } from "./wrangler-config.mjs";
@@ -315,10 +321,93 @@ function proveContacts(ctx, configPath, database, present, sqlOf) {
   return present.map((entry) => `contact columns: ${columnLabel(entry)}: placeholders verified: yes`);
 }
 
+/** A virtual table stores nothing under its own name: what it holds is in the tables it keeps beside it. */
+const isVirtual = (object) => /^\s*CREATE\s+VIRTUAL\s+TABLE\b/i.test(object.sql ?? "");
+
+/**
+ * Scans every column of a pre-prod database that the declaration of `source`, its live one,
+ * does not name as a contact column, for a value shaped like an email address that is neither
+ * the owner's nor a placeholder (contacts.mjs says what that is, exactly). Returns the lines
+ * for the log. Throws when a column the declaration does not name holds one: the message
+ * names table and column, never a value, a row or how many.
+ *
+ * Which columns. Every column of every table the app owns, whatever type it declares: in
+ * SQLite a declared type is an affinity, so a column declared INTEGER stores `ada@example.com`
+ * as text all the same. The two kinds that cannot hold text, a rowid alias (`INTEGER PRIMARY
+ * KEY`) and a column of a STRICT table declared INT, INTEGER, REAL or BLOB, are scanned like
+ * the rest and never match, because the scan asks each value what it is stored as and looks
+ * at text only. So no table is left out for its declared types, and a value stored as a BLOB
+ * is not looked at, whatever its bytes spell. Generated columns are columns (`table_xinfo`
+ * lists them; `table_info` would not). Not scanned: a view, which stores nothing; a virtual
+ * table, whose text is in the ordinary tables it keeps beside it, which are scanned under
+ * their own names; SQLite's and Cloudflare's own tables (`sqlite_…`, `_cf_…`), which the copy
+ * does not carry. A WITHOUT ROWID table is scanned like any other.
+ *
+ * One pass for each table: one statement reads its rows once for all its columns. The
+ * statements name the owner's address, so they go in a file of their own, as the rewrite
+ * does, written outside the checkout and deleted at once; the file leaves one row for each
+ * table in a table of the twin that the next query reads and drops, and that row holds the
+ * table's name and a 0 or 1 for each column.
+ *
+ * A declared free-text column is scanned too. It never fails the run: the log says whether
+ * it holds an address, yes or no, and no more than that, since the log may be public.
+ */
+function scanContacts(ctx, configPath, database, source) {
+  const { listed, owner } = ctx.contacts;
+  const replaced = new Set(entriesFor(listed, source).map(columnKey));
+  const freeText = freeTextFor(listed, source);
+  const tables = listObjects(ctx, configPath, PREPROD, database, { quiet: true })
+    .filter((object) => object.type === "table" && !isVirtual(object) && foldName(object.name) !== SCAN_TABLE).map((object) => object.name);
+  const schema = tables.length === 0 ? [] : querySets(ctx, configPath, PREPROD, database, tables.map((table) => `PRAGMA table_xinfo(${ident(table)})`).join("; "), { quiet: true });
+  // A table always has a column: an empty answer is a question that was not answered, and its table would go unscanned.
+  if (schema.length !== tables.length || schema.some((columns) => columns.length === 0)) throw new Error(`reading the columns of "${database}" for the scan did not answer for every table`);
+  const columnsOf = tables.map((table, i) => ({ table, columns: schema[i].map((column) => column.name) }));
+  // A declared contact column was replaced and proved just now, strictly; the scan is for the rest.
+  const plan = columnsOf.map(({ table, columns }) => ({ table, columns: columns.filter((column) => !replaced.has(columnKey({ table, column }))) })).filter(({ columns }) => columns.length > 0);
+
+  const found = new Set();
+  if (plan.length > 0) {
+    const scratch = mkdtempSync(join(tmpdir(), "portfolio-app-scan-"));
+    try {
+      const file = join(scratch, "scan.sql");
+      writeFileSync(file, scanFileSql(plan, owner), { mode: 0o600 });
+      const res = wrangler(ctx, configPath, PREPROD, ["d1", "execute", database, "--yes", "--file", file]);
+      if (res.code !== 0) throw wranglerFailed(ctx, `scanning the columns of "${database}" for email addresses failed`, res);
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+    const [answers] = querySets(ctx, configPath, PREPROD, database, SCAN_READ_SQL, { quiet: true });
+    const flagsOf = new Map((answers ?? []).map((row) => [row.name, String(row.flags)]));
+    for (const { table, columns } of plan) {
+      const flags = flagsOf.get(table);
+      // No answer is not "no address": a table the scan did not report on fails the run.
+      if (flagsOf.size !== plan.length || flags === undefined || flags.length !== columns.length || /[^01]/.test(flags)) throw new Error(`the scan of "${database}" for email addresses did not answer for every table and column`);
+      columns.forEach((column, i) => flags[i] === "1" && found.add(columnKey({ table, column })));
+    }
+  }
+
+  const exists = new Set(columnsOf.flatMap(({ table, columns }) => columns.map((column) => columnKey({ table, column }))));
+  const excused = new Set(freeText.map(columnKey));
+  const stray = plan.flatMap(({ table, columns }) => columns.map((column) => ({ table, column }))).filter((column) => found.has(columnKey(column)) && !excused.has(columnKey(column)));
+  if (stray.length > 0) {
+    const whose = owner ? "neither the owner's nor a placeholder" : `not a placeholder (the owner's address did not reach this run, so the owner's own counts as anyone's: ${OWNER_EMAIL_HOW})`;
+    throw new Error(`${CONTACTS_FILE} does not name ${labels(stray)}, and in "${database}" a value there is shaped like an email address that is ${whose}: declare each in ${CONTACTS_FILE}, as a contact column ({ "table", "column", "id" }) so that it is replaced, or, when it is free text in which people may have written an address, as { "table", "column", "freeText": "<the reason>" }`);
+  }
+  return [
+    "contact columns: every other column scanned: no email address found",
+    ...freeText.map((entry) => {
+      if (!exists.has(columnKey(entry))) return `contact columns: ${columnLabel(entry)}: declared free text, and the copy has no such column: the entry excuses nothing here`;
+      return `contact columns: ${columnLabel(entry)}: declared free text: holds an email address: ${found.has(columnKey(entry)) ? "yes (warning: it is kept as copied)" : "no"}`;
+    }),
+  ];
+}
+
 /**
  * Replaces one verified pre-prod database with a copy of its live one. A declared contact column
  * the copy does not have fails it, unless `migrationsFollow`: then the caller applies the pending
- * migrations, then replaces and proves it in the same run. Returns `{ lagging }`, those columns.
+ * migrations, then replaces and proves it in the same run, and the scan of the other columns
+ * waits for that too, since until then the addresses may be under another name. Returns
+ * `{ lagging }`, those columns.
  */
 async function seedDatabase(ctx, configPath, { source, target }, cloneDir, { migrationsFollow = false } = {}) {
   const scratch = mkdtempSync(join(tmpdir(), "portfolio-app-seed-"));
@@ -327,6 +416,7 @@ async function seedDatabase(ctx, configPath, { source, target }, cloneDir, { mig
   const entries = entriesFor(ctx.contacts.listed, source.name);
   let counts;
   let contact;
+  let scan = null;
   try {
     const exported = wrangler(ctx, configPath, PRODUCTION, ["d1", "export", source.name, "--output", dump]);
     if (exported.code !== 0 || !existsSync(dump)) {
@@ -355,6 +445,8 @@ async function seedDatabase(ctx, configPath, { source, target }, cloneDir, { mig
         counts = tableCounts(ctx, configPath, PREPROD, target.name, { quiet: true });
         contact.lines = proveContacts(ctx, configPath, target.name, contact.present, proofSql);
       }
+      // Last, on the copy as the seed leaves it: what after-seed.sql deleted is gone, what it added is looked at.
+      if (contact.lagging.length === 0) scan = scanContacts(ctx, configPath, target.name, source.name);
     });
   } finally {
     rmSync(scratch, { recursive: true, force: true });
@@ -364,6 +456,7 @@ async function seedDatabase(ctx, configPath, { source, target }, cloneDir, { mig
   if (entries.length === 0) ctx.log(`  contact columns: none declared for "${source.name}" in ${CONTACTS_FILE}`);
   for (const line of contact.lines) ctx.log(`  ${line}`);
   for (const entry of contact.lagging) ctx.log(`  contact columns: ${columnLabel(entry)}: prod does not have it yet; migrate replaces and proves it once the pending migration has added it`);
+  for (const line of scan ?? ["contact columns: the other columns are scanned after the migration, once every declared column is there"]) ctx.log(`  ${line}`);
   for (const [table, n] of Object.entries(counts)) ctx.log(`  ${table}: ${n}`);
   return { lagging: contact.lagging };
 }
@@ -373,7 +466,9 @@ async function seedDatabase(ctx, configPath, { source, target }, cloneDir, { mig
  * in `missingAtSeed`, which the seed did not find, are replaced and proved now, as a seed does
  * it, and must exist. Those the seed proved are checked without their id column, as far as they
  * still exist: every value is a placeholder or the owner's address, so a migration that wrote
- * another address into one fails. If this throws, the caller empties the database.
+ * another address into one fails. Then every other column is scanned, as at the end of a seed,
+ * so a migration that wrote an address into a column the declaration does not name fails too.
+ * If this throws, the caller empties the database.
  */
 function contactsAfterMigration(ctx, configPath, { source, target }, missingAtSeed) {
   const { lines, lagging } = replaceContacts(ctx, configPath, target.name, missingAtSeed);
@@ -381,7 +476,8 @@ function contactsAfterMigration(ctx, configPath, { source, target }, missingAtSe
   const provedAtSeed = entriesFor(ctx.contacts.listed, source.name).filter((entry) => !missingAtSeed.includes(entry));
   const has = readColumns(ctx, configPath, target.name, provedAtSeed);
   const still = provedAtSeed.filter((entry) => has(entry, entry.column));
-  for (const line of [...proveContacts(ctx, configPath, target.name, still, placeholderFormSql), ...lines]) ctx.log(`  after the migration, ${line}`);
+  const proved = [...proveContacts(ctx, configPath, target.name, still, placeholderFormSql), ...lines];
+  for (const line of [...proved, ...scanContacts(ctx, configPath, target.name, source.name)]) ctx.log(`  after the migration, ${line}`);
 }
 
 /** Fails on any row of `PRAGMA foreign_key_check`; `state` says what is true of the migrations by then. */

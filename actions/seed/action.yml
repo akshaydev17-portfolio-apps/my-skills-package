@@ -2,7 +2,7 @@
 # Inputs reach the tool as environment variables, never as text in the shell line.
 # The job needs Node 20 or newer on its PATH.
 name: portfolio-app seed
-description: "Replace each pre-prod D1 database with a copy of prod, replace other people's email addresses in the columns of preprod/contact-columns.json with placeholders and prove it, check the copy, then run the app's preprod/after-seed.sql. Prints counts and one yes/no line per contact column only. When the export, the import, the replacing or after-seed.sql fails, also wrangler's error reason with its SQLite or D1 code, never statement text; otherwise only that the output is withheld."
+description: "Replace each pre-prod D1 database with a copy of prod, replace other people's email addresses in the columns of preprod/contact-columns.json with placeholders and prove it, check the copy, run the app's preprod/after-seed.sql, then scan every other column for an email address and fail if a column the app did not declare holds one that is neither the owner's nor a placeholder. Prints counts and one yes/no line per contact column and per free-text column only, never a value or how many. When the export, the import, the replacing or after-seed.sql fails, also wrangler's error reason with its SQLite or D1 code, never statement text; otherwise only that the output is withheld."
 inputs:
   clone:
     description: "The checkout of the app's repo."
@@ -18,7 +18,7 @@ inputs:
     description: "The Cloudflare account id (the environment's CLOUDFLARE_ACCOUNT_ID secret)."
     required: true
   preprod-owner-email:
-    description: "The owner's own email address (the preprod environment's PREPROD_OWNER_EMAIL secret): the one address the copy keeps. Needed when preprod/contact-columns.json declares a column."
+    description: "The owner's own email address (the preprod environment's PREPROD_OWNER_EMAIL secret): the one address the copy keeps. Needed when preprod/contact-columns.json declares a contact column; given without one, it lets the scan tell the owner's address from another person's."
     required: false
 runs:
   using: composite

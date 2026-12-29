@@ -748,9 +748,10 @@ wrong id pasted into `env.preprod` stops there, not at a dropped table.
    still [lacks a declared contact column](#contact-columns-no-address-but-the-owners-in-the-copy)) and runs
    `wrangler d1 migrations apply`;
 4. in `preprod`, [proves the declared contact columns](#contact-columns-no-address-but-the-owners-in-the-copy)
-   after the migrations, also when a migration failed, since one before it may have been applied;
-   if that fails, the database is emptied. A failed migration empties it without that proof when
-   the seed did not find a declared column;
+   after the migrations and scans every other column for an email address, also when a
+   migration failed, since one before it may have been applied; if either fails, the database
+   is emptied. A failed migration empties it without that proof when the seed did not find a
+   declared column;
 5. runs `PRAGMA foreign_key_check` and fails if it returns a row, saying that the migration
    was applied and is not rolled back. The check runs when nothing was pending too, so
    re-running a failed job does not pass over the violation;
@@ -764,9 +765,9 @@ every table and view of the twin, import the dump, replace other people's email 
 app's contact columns and prove it
 ([below](#contact-columns-no-address-but-the-owners-in-the-copy)), check the copy, run
 `preprod/after-seed.sql` from the app's repo if there is one and prove the contact columns again,
-delete the dump. The dump carries
+scan every other column for an email address, delete the dump. The dump carries
 prod's migrations table, so afterwards the twin is at exactly prod's schema level. If the
-import, the contact columns, the check or `after-seed.sql` fails, the twin is emptied again, so
+import, the contact columns, the check, `after-seed.sql` or the scan fails, the twin is emptied again, so
 pre-prod never keeps a copy whose stored keys and addresses were not cleared; the next `migrate`
 or `seed` fills it.
 
@@ -807,8 +808,8 @@ deploy that has a migration pending. An app whose prod database is still empty h
 
 `seed` refuses any target that is not the derived twin of its source
 with a database id of its own. The dump holds real rows and a deploy log may be public, so
-`seed` prints table names and counts only, one yes/no line for each contact column, and keeps
-the dump outside the checkout. When
+`seed` prints table names and counts only, one yes/no line for each contact column and each
+column declared free text, and keeps the dump outside the checkout. When
 the export, the import, the replacing of addresses or `after-seed.sql` fails, `seed` prints one thing of wrangler's output:
 the error reason with its SQLite or D1 code, such as
 `[ERROR] no such table: main.country: SQLITE_ERROR`. It never prints statement text: everything
@@ -851,18 +852,24 @@ what an app says about its pre-prod copy, and because a file in the checkout is 
 machine can all read. It maps each live database name to its list:
 
 ```json
-{ "time-track": [{ "table": "users", "column": "email", "id": "id" }] }
+{ "time-track": [
+  { "table": "users", "column": "email", "id": "id" },
+  { "table": "notes", "column": "body", "freeText": "what a person typed into a note, which may quote an address" }
+] }
 ```
 
-| key | meaning |
+An entry is one of two kinds, and a column has at most one entry:
+
+| entry | what the seed does with the column |
 |---|---|
-| `table`, `column` | the column that stores an address |
-| `id` | the column of the same table the placeholder is built from: the row's primary key. It must be unique wherever `column` is, and must not itself be a contact column |
+| `table`, `column`, `id` | a **contact column**: it stores an address. Every value but the owner's is replaced, and that is proved. `id` is the column of the same table the placeholder is built from: the row's primary key. It must be unique wherever `column` is, and must be neither a contact column nor a free-text column itself |
+| `table`, `column`, `freeText` | a column of **free text**, in which a person may have written an address: a note, a chat message. It is kept as copied. `freeText` is the reason, in words, on one line; an entry without one is refused. The [scan](#the-scan-every-other-column) still looks at it and says what it found |
 
 An app that stores no address writes the empty list, `{ "election-atlas": [] }`. A database with
-no entry is refused by `check-env`, `seed` and `migrate --env preprod`; an entry with a key
-other than these three, a column named twice, or a file that is not this shape is refused too.
-The file is JSON with comments.
+no entry is refused by `check-env`, `seed` and `migrate --env preprod`; an entry that is neither
+kind or both, one with a key of neither, a column named twice, or a file that is not this shape
+is refused too. The file is JSON with comments. `check-env` prints each free-text column with
+its reason, so the pull request that excuses a column shows why.
 
 **The rewrite** runs straight after the import, before the copy is checked and before
 `after-seed.sql`, inside the same failure envelope: if it fails, the twin is emptied. For each
@@ -901,6 +908,124 @@ was emptied again, …`. An app with the empty list gets
 `contact columns: none declared for "<db>" in preprod/contact-columns.json`, so a log shows that
 the copy was left as copied because the app said so.
 
+<a id="the-scan-every-other-column"></a>
+**The scan: every other column.** The list of contact columns is the app's, and a list can be
+wrong: a column nobody thought of, a JSON value that carries a contact, a column a migration
+filled. So the last thing a seed does, after `after-seed.sql`, is read every other column of
+the copy and look for a value shaped like an email address. One that is neither the owner's
+address nor a placeholder, in a column the file does not name, fails the seed and the twin is
+emptied:
+
+```
+preprod/contact-columns.json does not name notes.body, users.backup_email, and in "demo-preprod"
+a value there is shaped like an email address that is neither the owner's nor a placeholder:
+declare each in preprod/contact-columns.json, as a contact column ({ "table", "column", "id" })
+so that it is replaced, or, when it is free text in which people may have written an address,
+as { "table", "column", "freeText": "<the reason>" }; "demo-preprod" was emptied again, …
+```
+
+It names every such column of the database at once, table and column and nothing else: no
+value, no row, no statement, and not how many. A seed that finds nothing prints `contact
+columns: every other column scanned: no email address found`. So an empty list is checked too:
+it is the app saying it stores no address, and the scan is what holds it to that.
+
+*What "shaped like an email address" means.* A value is looked at when SQLite stores it as
+text, and it is lower-cased first. It is a finding when either holds:
+
+- **inside the value**: somewhere in it there is an `@` with a letter, a digit or one of
+  `._%+-` directly before it, a letter or a digit directly after it, and later a `.` directly
+  followed by two letters. That is `ada@example.com` in a sentence, in a JSON value, in a URL
+  (`https://ada@files.example.com/…`);
+- **the whole value**, without the spaces, tabs and line ends around it, is
+  `something@something.xx`: one `@`, something before it, after it a `.` with at least two
+  characters behind, and no space, tab, line end or `/` inside. This sees an address written in
+  any script, which the first rule, made of Latin letters, does not.
+
+D1 has no regular expressions, so both are `GLOB` patterns, and they are wider than an address
+in one way: the first cannot say that the dot belongs to the `@`, so `see x@y, then a.bc` is a
+finding. They are narrower than "has an `@`" on purpose: `thanks @ada`, `https://example.com/@ada`,
+`RAM KUMAR @ PAPPU`, `admin@localhost` and `FIRST@ALIAS.Y` are not findings (election-atlas's
+published candidate lists write an alias in the last three forms). A file name such as
+`logo@2x.png` is one. A finding that is no address is answered like any other: the column is
+declared free text, with that as the reason.
+
+The owner's address and placeholders are no finding wherever they stand, as a whole value or
+inside longer text, so `{"email":"<the owner's>"}` in a settings column needs no entry. Before
+the patterns run, each occurrence of the owner's address and each `@preprod.invalid` is taken
+out of the value. An occurrence with more of an address around it belongs to someone else and
+is a finding: more before the owner's (`xowner@…`), or more after either
+(`…@example.com.au`, `…@preprod.invalid.example.com`). In the scan, then, a placeholder is any
+address at `preprod.invalid`, whatever stands before the `@`; only in a contact column can the
+tool tie `user-<id>` to its row, and that strict proof is unchanged. The domain is reserved, so
+no person has an address there.
+
+*Which columns.* Every column of every table of the app, whatever type it declares. In SQLite
+a declared type is an affinity, not a rule: a column declared `INTEGER` or `BLOB` stores
+`ada@example.com` as text all the same, so no table is left out for having "no text column".
+Two kinds of column cannot hold text, a rowid alias (`INTEGER PRIMARY KEY`) and a column of a
+`STRICT` table declared `INT`, `INTEGER`, `REAL` or `BLOB`; the scan does not single them out,
+it asks each value what it is stored as (`typeof(value) = 'text'`) and they never match. What
+follows from that rule:
+
+| what | how the scan treats it |
+|---|---|
+| a table `WITHOUT ROWID` | scanned like any other; the scan uses no rowid |
+| a generated column | scanned: it is a column, and one that joins two other columns around an `@` holds an address neither of them does |
+| a value stored as a `BLOB` | not looked at, whatever its bytes spell: it is not text |
+| a view | not scanned: it stores nothing, and what it shows is in a table that is |
+| a virtual table (FTS5) | scanned where its text is stored: in the ordinary tables it keeps beside it, under their own names (`notes_fts_content.c0`). A seed never meets one, since D1 refuses to export a database that has one; a migration can make one |
+| SQLite's and Cloudflare's own tables (`sqlite_…`, `_cf_…`) | not scanned: the copy does not carry them |
+| a declared contact column | not scanned: it has the strict proof |
+
+*A column declared free text* is scanned like the rest and never fails the seed. The log gets
+one line for it, yes or no and nothing more, since three of the app repos and their logs are
+public:
+
+```
+  contact columns: notes.body: declared free text: holds an email address: yes (warning: it is kept as copied)
+  contact columns: notes.meta: declared free text: holds an email address: no
+```
+
+A `yes` is a warning that the pre-prod copy holds an address of somebody else there, as the app
+said it might. A `no` on every seed says the entry excuses nothing and can go. An entry for a
+column the copy does not have gets a line that says so. The count is not printed, on a public
+repo or a private one: the tool cannot tell them apart in a way that lasts. GitHub gives a run
+no variable for it, and a private repository that is made public shows the logs of its earlier
+runs to everyone ("Actions history and logs will be visible to everyone", GitHub's page on
+repository visibility, read 2026-12-29).
+
+*How it runs.* One statement for each table reads its rows once, for all its columns. The
+statements name the owner's address, so, like the rewrite, they are a file of their own outside
+the checkout that is deleted as soon as wrangler has run it. A file's answer cannot be read
+back from wrangler, so the file writes it into a table of the twin,
+`_portfolio_app_contact_scan`, one row for each table with the table's name and a `0` or `1`
+for each column; the next query reads that table and drops it, and names no address. An answer
+that lacks a table or a column fails the seed: no answer is never read as "no address".
+
+*When it runs.* At the end of every seed; and after the migrations in `migrate --env preprod`,
+with the two proofs below, so a migration that writes an address into a column nobody declared
+fails the run. When a declared column is still to come with a pending migration, the seed's own
+scan waits for that migration too, because until then the addresses are in the copy under a name
+the file does not have; `migrate` prints `the other columns are scanned after the migration`.
+
+*The owner's address in the scan.* A run that declares no contact column does not need the
+owner's address, and bootstrap sets no secret for it. If the address reaches the run all the
+same, the scan uses it. If it does not, the owner's own address counts as anyone's, and the
+message says so. A column that holds an address, even if only the owner's today, is a contact
+column: declare it.
+
+*What a scan reads on D1.* Every row of every table, once: a scan cannot read less and still
+have looked at every value. D1's free plan allows 5,000,000 rows read and 100,000 rows written a
+day, and counts a row read for each row a query scans (Cloudflare's pricing page, read
+2026-12-29). For election-atlas, the largest database: 106,439 rows in 24 tables and 166
+columns, counted on 2026-12-29 in a local SQLite file built from its three migrations and the
+data commit it pins, with its own import script; the live database was not read and may hold
+more. One scan is then about 106,000 rows read, 2.1% of the day's allowance, and it writes one
+row for each table. A pre-prod deploy that seeds once scans once. One with a pending migration
+whose workflow also has a `seed` step scans three times, 6.4%: the step's seed, the seed inside
+`migrate`, and after the migrations. On that local file the scan's statements took a third of a
+second and found nothing. Not measured: what D1 itself reports for these statements.
+
 **The owner's address** reaches a run as `PREPROD_OWNER_EMAIL`. In a job it is a secret of the
 repo's GitHub `preprod` environment, which `bootstrap --env preprod --apply` sets
 ([above](#bootstrap---env-preprod-an-apps-twins)), handed to the step by the `seed` and
@@ -927,26 +1052,30 @@ holds real addresses under another name, and the tool cannot tell the three apar
   same change; the first pre-prod deploy prints `…: prod does not have it yet; migrate replaces
   and proves it once the pending migration has added it`, and after the migrations `migrate`
   replaces that column and proves it strictly, as a seed does. While a
-  declared column is still to come, anything that fails before that proof (a query, the
+  declared column is still to come, the scan of the other columns waits for the migration as
+  well, anything that fails before that proof (a query, the
   migration, a check) empties the twin, and no Time Travel bookmark is printed: restoring to it
   would bring the unreplaced addresses back. Fix the migration and run `migrate` again, which
   seeds afresh. The twin is emptied too for a declared column that was
   found neither by the seed nor after the migrations: a misspelt declaration never passes.
 
-**After the migrations there are two proofs.** `migrate --env preprod` runs them straight after the
-migrations, and a failure of either empties the twin:
+**After the migrations there are two proofs and the scan.** `migrate --env preprod` runs them straight after the
+migrations, and a failure of any empties the twin:
 
 - **a column the seed did not find** is replaced then, and gets the strict proof of the seed: each
   value is the owner's address or its own row's placeholder;
 - **a column the seed replaced and proved** is not rewritten. It is checked without its `id`
   column, which a migration may have renamed: each value is the owner's address or has the form
   `user-<something>@preprod.invalid`. NULL and a value that is empty once trimmed hold no address, as in the seed.
-  Any other value was written by a migration, for example from a column the declaration does not
-  name (`UPDATE users SET email = legacy_email`), and fails the run: declare that column too. If
-  the column or its table is gone, there is nothing left to check.
+  Any other value was written by a migration, for example from a free-text column
+  (`UPDATE users SET email = legacy_email`), and fails the run. If
+  the column or its table is gone, there is nothing left to check;
+- **every other column** is [scanned](#the-scan-every-other-column) as at the end of a seed, so
+  an address a migration writes into a column the file does not name fails the run: declare it
+  in the pull request that adds the migration.
 
 Each column checked gets the line `after the migration, contact columns: …: placeholders
-verified: yes`.
+verified: yes`, and the scan its own lines, with the same words in front.
 
 **When an entry may go.** An entry stays for as long as live has the column, since every seed
 copies it. So a pull request that drops a contact column, or its table, leaves the entry in place,
@@ -959,10 +1088,18 @@ the pull request that renames the column, and remove the old one after the relea
 
 **What this does not do.**
 
-- It replaces what is in the declared columns and nothing else. An address inside free text, a
-  JSON value or a column nobody declared is copied as it is, and an address a migration writes
-  into a column that is not declared is not seen. The declaration list is what the rule covers;
-  it is the app's to keep right.
+- It replaces what is in the contact columns and nothing else. An address in a column declared
+  free text stays in the copy: the app said so, with its reason, and the log says `yes`. That
+  is an exception to the owner's rule that the app states in its own file, not one the tool
+  makes quietly.
+- The scan finds what is shaped like an address, by the two patterns above. It does not see an
+  address stored as a `BLOB`, one written in another script inside longer text, one with no dot
+  and two characters after the `@`, or one that is encoded or split over two columns that no
+  generated column joins. It reads names and numbers as what they are: a person's name or phone
+  number is not an address, and the rule is about addresses.
+- A value that only looks like an address fails a seed until its column is declared, and that
+  stops every pre-prod deploy of the app meanwhile. The message names every such column at
+  once, so one pull request answers it.
 - The rule takes hold at a seed. A twin that was seeded before the app declared its columns
   keeps its old copy until the next seed: run one after the upgrade (`seed` from the owner's
   machine, or the app's pre-prod deploy with its refresh input if its workflow has one).
@@ -971,7 +1108,8 @@ the pull request that renames the column, and remove the old one after the relea
   migration that renames a contact column, the old column holds them until that migration and the
   step after it have run, in the same command.
 - A person who signs in on pre-prod, or types an address into it, stores a real address there.
-  The proofs run only in a `seed`, or a `migrate` that seeded first, so nothing fails for that.
+  The proofs and the scan run only in a `seed`, or a `migrate` that seeded first, so nothing
+  fails for that.
 - With the owner's address wrong, the copy has no row of the owner's: every address is replaced,
   the proof passes, and the owner signed in on pre-prod sees an empty account. The seed cannot
   tell that from an owner who has no data.
@@ -1166,7 +1304,8 @@ line. The job needs Node 20 or newer; `migrate` and `seed` also download wrangle
 `migrate` and `seed` take one input that is not a flag, `preprod-owner-email`
 (`${{ secrets.PREPROD_OWNER_EMAIL }}`, in a job that declares `environment: preprod`): it
 reaches the tool as the environment variable `PREPROD_OWNER_EMAIL`, like the two credentials,
-and an app that declares no contact column leaves it out.
+and an app that declares no contact column leaves it out (given all the same, it lets the scan
+tell the owner's address from another person's).
 `release-gate` needs `contents: read` and `deployments: read` on the job's token. `check-env`
 reads the repo's two environments with the job's token unless `files-only` is `"true"`.
 `flags-check` needs a checkout and no token. `rollback` takes `broken`, `seen` and `by` for a
@@ -1266,6 +1405,42 @@ upgrade, run a seed once (`seed` from the owner's machine, or the app's pre-prod
 refresh input if its workflow has one). An app whose twin has never been seeded, or is empty, needs no extra step:
 its first copy is made under the rule, provided the app is on `v4.0.0` with its declaration and
 the secret before that first seed.
+
+#### Moving an app from version 4 to version 5
+
+The scan of every other column, and free-text entries, come with the first version cut after
+`v4.0.0`. By RELEASING.md's rule that is a major version, `v5.0.0`, because a command refuses
+what it did not refuse before: `seed` and `migrate --env preprod` fail, and empty the twin, when
+a column the app did not declare holds a value shaped like an email address that is neither the
+owner's nor a placeholder
+([The scan](#the-scan-every-other-column)). Two smaller refusals come with it: a
+`PREPROD_OWNER_EMAIL` that is given and is not one address is refused also when no contact
+column is declared, and a `freeText` entry without a reason is refused by `check-env`, `seed`
+and `migrate --env preprod`.
+
+**An app whose data holds no address outside its contact columns adds nothing**: no file, no
+input, no secret. Its `preprod/contact-columns.json` from version 4 is read as before, the
+empty list included, and its next seed prints `every other column scanned: no email address
+found`.
+
+An app whose data does hold one finds out at its first seed on `v5.0.0`, which fails, names
+every such column at once and leaves the twin empty. In the pull request that names `@v5.0.0`,
+or the one after that failure, each named column gets an entry:
+
+1. **a column that stores an address** becomes a contact column, `{ "table", "column", "id" }`.
+   If it is the app's first, the app also passes `preprod-owner-email` and the owner re-runs
+   `bootstrap --env preprod`, as under
+   [version 4](#moving-an-app-from-version-3-to-version-4);
+2. **a column of free text**, where a person may have written an address, or whose values only
+   look like one, becomes `{ "table", "column", "freeText": "<the reason>" }`. An app that keeps
+   what people type (the chat archive's transcripts, a notes app's notes) can declare those
+   columns before its first seed on `v5.0.0` and spare itself the failed one.
+
+Nothing needs to be seeded again for the upgrade: the scan is part of every seed from then on,
+and a twin copied by version 4 is not looked at until its next seed.
+
+What a scan costs on D1 is under [The scan](#the-scan-every-other-column): one read of every
+row for each seed, 2.1% of the free plan's daily allowance for election-atlas.
 
 ## Feature switches
 
@@ -2221,6 +2396,31 @@ statements in one `--command` with one result set each, in order, an empty one f
 `DROP TRIGGER`, `UPDATE` and `CREATE TRIGGER … BEGIN … END`. `test/preprod-contacts.test.mjs`
 runs the same statements in SQLite.
 
+On 2026-12-29, for the scan of every other column, a fifth local database was built the same
+way from the contact lab's two migrations and a third: a table of notes, a table whose
+`INTEGER` and `BLOB` columns hold text and a real BLOB, a `STRICT` table with an `ANY` column, a
+`WITHOUT ROWID` table, a table with a generated column that joins two halves of an address, and
+a view. With the same local switch, `seed` ran on it with the real wrangler 4.152.0. With only
+the two contact columns declared it failed and named exactly the five columns that held another
+person's address (the note, the text in the `INTEGER` column, the `ANY` column, the
+`WITHOUT ROWID` table's column, the generated column), not the BLOB, not the JSON value that
+held the owner's address and a placeholder, not the view; the twin was empty afterwards. With
+those columns declared it passed, printed a `yes` line for each free-text column that held an
+address and a `no` for the one that did not, and left neither its table nor its file behind.
+`migrate --env preprod` then rehearsed a migration that makes an FTS5 table from the notes and
+fills a new column with addresses: the scan after the migration named `notes_fts_content.c0`
+and the new column, and the twin, virtual table included, was emptied. So locally wrangler runs
+the scan's file (`CREATE TABLE`, `INSERT … SELECT` with `typeof`, `instr`, `lower`, `replace`,
+`trim`, `char`, `max`, `coalesce` and `GLOB`), answers `PRAGMA table_xinfo` with a generated
+column in it, and exports and imports a table with a generated column. The same statements ran
+on a local SQLite file of election-atlas's schema and pinned data (24 tables, 166 columns,
+106,439 rows; the longest statement 7,365 bytes): no finding. Of its candidate names 56 hold an
+`@`, all as an alias (`NAME @ ALIAS`), two of them with no space around it; under a first draft
+of the patterns those two were findings, which is why the patterns ask for two characters after
+the dot. A name published as `FIRST@ALIAS.XY` would be a finding, and the app would then declare
+`candidacy.candidate` free text. `test/preprod-contacts.test.mjs` runs the same statements in
+SQLite.
+
 **Run for real, with every write refused by a harness.** `bootstrap --env preprod` against
 election-atlas's main branch printed only `election-atlas-preprod` and
 `election-atlas-docs-preprod` and attempted no write; `bootstrap-site`, `check-env`,
@@ -2321,7 +2521,19 @@ services accept them.
     action's input, and that `bootstrap --env preprod --apply` sets it: `gh secret set` for this
     name was never run;
   - that an app's declaration names every column that holds an address. The tool was run on no
-    app's database; time-track's `users.email` is from its builder's notes.
+    app's database; time-track's `users.email` is from its builder's notes. From the version
+    with the scan on, a seed checks this itself, as far as the patterns see.
+- The scan of every other column against a remote database, at all. What only a real pre-prod
+  seed can show:
+  - that a remote D1 runs the scan's file as the local one does: that it allows the functions
+    the statements use and a `GLOB` against a pattern built with `char()`, and that an
+    `INSERT … SELECT` over a whole table goes through the import a file is run by;
+  - that the table the file leaves, `_portfolio_app_contact_scan`, is there for the query that
+    follows, and is dropped by it. If it were not there, the query fails and the seed with it;
+  - what D1 counts for it: the rows read of one scan, and whether the reads of a file run by
+    import are counted like a query's. The figure in the text is the number of rows in the
+    tables, by Cloudflare's definition of a row read; no run reported it;
+  - how long the four wrangler calls of a scan take against a remote database.
 - That a copied value equals the source's. The check counts tables and rows and runs the
   foreign-key check; it compares no value. D1's documentation says an exported number passes
   through JavaScript's 52-bit precision, so an integer beyond it would arrive changed.
