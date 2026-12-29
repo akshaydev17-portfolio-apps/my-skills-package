@@ -10,9 +10,11 @@
 //   3. print the Time Travel bookmark (the point to restore to; none for a copy that lacks a
 //      declared contact column, which may hold addresses not replaced yet), then
 //      `wrangler d1 migrations apply`
-//   4. `PRAGMA foreign_key_check` must come back empty; it runs when nothing was pending too,
+//   4. pre-prod only: replace and prove the declared contact columns again, also when a
+//      migration failed, since one before it may have been applied
+//   5. `PRAGMA foreign_key_check` must come back empty; it runs when nothing was pending too,
 //      so re-running a step that failed on it fails again
-//   5. print each table's row count before and after
+//   6. print each table's row count before and after
 // `wrangler d1 migrations apply` reports no rows read or written, only the commands it ran,
 // so the row counts per table are what stands in for a forecast of the same migration on prod.
 //
@@ -361,16 +363,13 @@ async function seedDatabase(ctx, configPath, { source, target }, cloneDir, { mig
  * After the migrations of a pre-prod database that was seeded in this run: every declared
  * contact column must exist by now, and each is replaced and proved once more. A migration can
  * rename a column, or fill a declared one from a column the declaration no longer names, and
- * what it moved was not replaced by the seed. If this fails the database is emptied.
+ * what it moved was not replaced by the seed. If this throws, the caller empties the database.
  */
-async function contactsAfterMigration(ctx, configPath, { source, target }) {
+function contactsAfterMigration(ctx, configPath, { source, target }) {
   const entries = entriesFor(ctx.contacts.listed, source.name);
   if (entries.length === 0) return;
-  const { lines } = await orEmptied(ctx, configPath, target.name, () => {
-    const contact = replaceContacts(ctx, configPath, target.name, entries);
-    if (contact.lagging.length > 0) throw new Error(`${CONTACTS_FILE} names ${labels(contact.lagging)}, which "${target.name}" does not have with every migration applied: correct the declaration`);
-    return contact;
-  });
+  const { lines, lagging } = replaceContacts(ctx, configPath, target.name, entries);
+  if (lagging.length > 0) throw new Error(`${CONTACTS_FILE} names ${labels(lagging)}, which "${target.name}" does not have after the migrations: correct the declaration`);
   for (const line of lines) ctx.log(`  after the migration, ${line}`);
 }
 
@@ -428,6 +427,7 @@ export async function migrateConfig(ctx, loaded, { environment, cloneDir, done }
       log(`"${database.name}": ${state.pending.length} migration(s) pending — refreshing it from prod first, so they run on today's data`);
       ({ lagging } = await seedDatabase(ctx, loaded.path, pair, cloneDir, { migrationsFollow: true }));
     }
+    const emptiedIf = (condition, work) => (condition ? orEmptied(ctx, loaded.path, database.name, work) : work());
     const migrateSeeded = async () => {
       if (environment === PREPROD) state = pendingMigrations(ctx, loaded, environment, database);
       if (state.pending.length === 0) {
@@ -442,20 +442,29 @@ export async function migrateConfig(ctx, loaded, { environment, cloneDir, done }
       }
       const counts = tableCounts(ctx, loaded.path, environment, database.name);
       const res = wrangler(ctx, loaded.path, environment, ["d1", "migrations", "apply", database.name]);
-      if (res.code !== 0) throw new Error(`wrangler d1 migrations apply on "${database.name}" failed (exit ${res.code}):\n${masked(ctx, (res.stderr.trim() || res.stdout.trim()).split("\n").slice(-12).join("\n"))}`);
+      const failed = res.code === 0 ? null : new Error(`wrangler d1 migrations apply on "${database.name}" failed (exit ${res.code}):\n${masked(ctx, (res.stderr.trim() || res.stdout.trim()).split("\n").slice(-12).join("\n"))}`);
+      if (environment === PREPROD && !(failed && lagging.length > 0)) {
+        await emptiedIf(lagging.length === 0, () => {
+          try {
+            contactsAfterMigration(ctx, loaded.path, pair);
+          } catch (err) {
+            throw failed ? new Error(withSaid(`${failed.message}\n  ${err.message}`, err)) : err;
+          }
+        });
+      }
+      if (failed) throw failed;
       checkForeignKeys(ctx, loaded.path, environment, database.name,
         (tables) => `after the migration (in ${tables}); ${lagging.length > 0 ? seedAfresh : "it was applied and is NOT rolled back — restore to the bookmark above, or fix forward"}`);
       return counts;
     };
     // A copy with a declared contact column still to come may hold addresses under another
     // name (a column the migration renames), so it is not kept if anything fails before the proof.
-    const before = await (lagging.length > 0 ? orEmptied(ctx, loaded.path, database.name, migrateSeeded) : migrateSeeded());
+    const before = await emptiedIf(lagging.length > 0, migrateSeeded);
     if (before === null) {
       checkForeignKeys(ctx, loaded.path, environment, database.name, noneLeft);
       log(`"${database.name}": prod already has every migration — nothing left to apply`);
       continue;
     }
-    if (environment === PREPROD) await contactsAfterMigration(ctx, loaded.path, pair);
     const after = tableCounts(ctx, loaded.path, environment, database.name);
     log(`  applied ${state.pending.length} migration(s); 0 foreign-key violations; rows per table, before → after:`);
     for (const table of [...new Set([...Object.keys(before), ...Object.keys(after)])].sort()) {

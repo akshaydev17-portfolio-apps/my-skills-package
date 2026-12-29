@@ -368,6 +368,34 @@ test("a copy whose addresses are not replaced yet is never offered as a restore 
   assert.equal(emails(replaced.twin)[2], "user-2@preprod.invalid", "a copy whose addresses were replaced is kept, and may be restored");
 });
 
+test("a migration that moves addresses into a declared column leaves none there, whatever fails after it", async () => {
+  const fills = { "migrations/0003_fill.sql": "UPDATE users SET email = 'moved-' || id || '@example.com' WHERE id <> 1;\n" };
+  const replaced = { 1: "owner@example.com", 2: "user-2@preprod.invalid", 3: "user-3@preprod.invalid", 7: "user-7@preprod.invalid" };
+
+  const unchecked = scene({ extraFiles: fills });
+  answerQuery(unchecked, /^PRAGMA foreign_key_check$/, 2);
+  const r = await migrate(unchecked);
+  assert.equal(r.code, 1);
+  assert.deepEqual(emails(unchecked.twin), replaced, "the foreign-key check could not run");
+  const again = await migrate(unchecked);
+  assert.equal(again.code, 0, again.out);
+  assert.deepEqual(emails(unchecked.twin), replaced, "and a re-run, with nothing pending, passes over no address");
+
+  const next = { ...fills, "migrations/0004_bad.sql": "INSERT INTO no_such_table VALUES (1);\n" };
+  const halfway = scene({ extraFiles: next });
+  const failed = await migrate(halfway);
+  assert.equal(failed.code, 1);
+  assert.match(failed.out, /migrations apply on "demo-preprod" failed \(exit 1\):\n.*no such table: no_such_table/);
+  assert.deepEqual(emails(halfway.twin), replaced, "the migration after it failed");
+
+  let rewrites = 0;
+  const unproved = scene({ extraFiles: next, stub: { afterFile: (name, twin) => name === "contacts.sql" && ++rewrites === 2 && twin.exec("UPDATE users SET email = 'ada@example.com' WHERE id = 2") } });
+  const both = await migrate(unproved);
+  assert.equal(both.code, 1);
+  assert.match(both.out, /no such table: no_such_table[^]*users\.email: placeholders verified: no; "demo-preprod" was emptied again/, "both reasons are shown");
+  assert.deepEqual(rows(unproved.twin, APP_TABLES), []);
+});
+
 test("when a migration that was to bring a declared column fails, the copy it left unreplaced is not kept", async () => {
   // The rename is rolled back with the statement after it, so the twin still has users.email, which this declaration does not name.
   const sc = scene({ declared: declare({ table: "users", column: "contact", id: "id" }), extraFiles: { "migrations/0003_rename.sql": "ALTER TABLE users RENAME COLUMN email TO contact;\nINSERT INTO no_such_table VALUES (1);\n" } });
@@ -399,7 +427,7 @@ test("a declared name the database does not have is refused and the twin emptied
   const pending = scene({ declared: typo, extraFiles: more });
   const later = await migrate(pending);
   assert.equal(later.code, 1);
-  assert.match(later.out, /names users\.emial, which "demo-preprod" does not have with every migration applied: correct the declaration; "demo-preprod" was emptied again/);
+  assert.match(later.out, /names users\.emial, which "demo-preprod" does not have after the migrations: correct the declaration; "demo-preprod" was emptied again/);
   assert.deepEqual(rows(pending.twin, APP_TABLES), []);
 
   const noId = scene({ declared: declare({ table: "users", column: "email", id: "uid" }) });

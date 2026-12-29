@@ -747,10 +747,12 @@ wrong id pasted into `env.preprod` stops there, not at a dropped table.
 3. prints the D1 Time Travel bookmark (the point to restore to; not for a pre-prod copy that
    still [lacks a declared contact column](#contact-columns-no-address-but-the-owners-in-the-copy)) and runs
    `wrangler d1 migrations apply`;
-4. runs `PRAGMA foreign_key_check` and fails if it returns a row, saying that the migration
+4. in `preprod`, replaces and proves the declared contact columns again, also when a migration
+   failed, since one before it may have been applied; if that fails, the database is emptied;
+5. runs `PRAGMA foreign_key_check` and fails if it returns a row, saying that the migration
    was applied and is not rolled back. The check runs when nothing was pending too, so
    re-running a failed job does not pass over the violation;
-5. prints each table's row count before and after.
+6. prints each table's row count before and after.
 
 `wrangler d1 migrations apply` reports the commands it ran and no rows read or written, so the
 per-table counts are what a pre-prod run gives as a forecast of the same migration on prod.
