@@ -691,7 +691,7 @@ branch policy with exactly one entry, the branch `main`. An environment that doe
 takes jobs from any branch, from every protected branch, from any other or further branch or
 tag, or that cannot be read, fails. The `check-env` action passes the job's own repository and
 token by default, so an app's pull-request job checks it without being told; `files-only:
-"true"` (`--files-only`) reads the configs alone. Without `--repo` the command reads files only
+"true"` (`--files-only`) reads the files of the checkout alone. Without `--repo` the command reads files only
 and says the environments were not read. For a public repo both readings answer with no token
 at all (tried against `election-atlas` on 2026-12-29), so any job's token can make them. Not
 verified: that a job's default `GITHUB_TOKEN` may read them in a private repository whose
@@ -749,7 +749,8 @@ wrong id pasted into `env.preprod` stops there, not at a dropped table.
    `wrangler d1 migrations apply`;
 4. in `preprod`, [proves the declared contact columns](#contact-columns-no-address-but-the-owners-in-the-copy)
    after the migrations, also when a migration failed, since one before it may have been applied;
-   if that fails, the database is emptied;
+   if that fails, the database is emptied. A failed migration empties it without that proof when
+   the seed did not find a declared column;
 5. runs `PRAGMA foreign_key_check` and fails if it returns a row, saying that the migration
    was applied and is not rolled back. The check runs when nothing was pending too, so
    re-running a failed job does not pass over the violation;
@@ -869,7 +870,7 @@ declared column:
 
 - a value that equals the owner's address stays exactly as stored;
 - every other value becomes `user-<id>@preprod.invalid`, from that row's `id` column;
-- NULL and the empty string hold no address and stay as they are.
+- NULL and a value that is empty once trimmed hold no address and stay as they are.
 
 The owner's address is trimmed and lower-cased; a stored value counts as the owner's when
 `lower(trim(value))` equals it, which is how the apps store addresses. SQLite's `lower` folds
@@ -939,7 +940,7 @@ migrations, and a failure of either empties the twin:
   value is the owner's address or its own row's placeholder;
 - **a column the seed replaced and proved** is not rewritten. It is checked without its `id`
   column, which a migration may have renamed: each value is the owner's address or has the form
-  `user-<something>@preprod.invalid`. NULL and the empty string hold no address, as in the seed.
+  `user-<something>@preprod.invalid`. NULL and a value that is empty once trimmed hold no address, as in the seed.
   Any other value was written by a migration, for example from a column the declaration does not
   name (`UPDATE users SET email = legacy_email`), and fails the run: declare that column too. If
   the column or its table is gone, there is nothing left to check.
@@ -970,7 +971,7 @@ the pull request that renames the column, and remove the old one after the relea
   migration that renames a contact column, the old column holds them until that migration and the
   step after it have run, in the same command.
 - A person who signs in on pre-prod, or types an address into it, stores a real address there.
-  The proof runs only as part of a seed, so it does not fail for that.
+  The proofs run only in a `seed`, or a `migrate` that seeded first, so nothing fails for that.
 - With the owner's address wrong, the copy has no row of the owner's: every address is replaced,
   the proof passes, and the owner signed in on pre-prod sees an empty account. The seed cannot
   tell that from an owner who has no data.

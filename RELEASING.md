@@ -261,8 +261,8 @@ The tool's pull request rewrites every `uses:` line of the app that names this r
 the new version. Merging it deploys to that app's pre-prod like any other
 change, and the release to live waits for the owner's word. A major version may refuse or need
 more than the last; what an app needs before `v2.0.0` is in packages/portfolio-app/README.md,
-"Moving an app from version 1 to version 2", and what the version after it changes is in
-"Moving an app from version 2 to version 3".
+"Moving an app from version 1 to version 2", and what each version after it changes is in the
+"Moving an app from version …" sections that follow it there.
 
 **What was observed on GitHub.** Two Dependabot runs in `akshaydev17-portfolio-apps/site-themes` on
 2026-12-29, both started about 08:45 UTC, 15 minutes after `v2.0.0` was cut (runs 52484426014

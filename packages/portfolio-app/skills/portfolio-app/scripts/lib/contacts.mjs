@@ -21,8 +21,8 @@
 // How values are compared. The owner's address is trimmed and lower-cased; a stored value
 // counts as the owner's when `lower(trim(value))` equals it, which is how the apps store
 // addresses. SQLite's `lower` folds ASCII letters only and its `trim` removes spaces only, so
-// any other spelling of the owner's address is replaced like anyone else's. NULL and the empty
-// string hold no address and stay as they are.
+// any other spelling of the owner's address is replaced like anyone else's. NULL and a value
+// that is empty once trimmed hold no address and stay as they are.
 //
 // The owner's address reaches a run as PREPROD_OWNER_EMAIL, a secret of the repo's GitHub
 // `preprod` environment that `bootstrap --env preprod` sets from the config on the owner's

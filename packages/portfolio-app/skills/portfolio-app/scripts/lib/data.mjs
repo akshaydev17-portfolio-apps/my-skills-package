@@ -12,7 +12,8 @@
 //      `wrangler d1 migrations apply`
 //   4. pre-prod only: replace and prove the declared contact columns the seed did not find, and
 //      check that those it proved still hold only placeholders and the owner's address; also
-//      when a migration failed, since one before it may have been applied
+//      when a migration failed, since one before it may have been applied (unless the seed did
+//      not find a declared column: then a failed migration empties the database at once)
 //   5. `PRAGMA foreign_key_check` must come back empty; it runs when nothing was pending too,
 //      so re-running a step that failed on it fails again
 //   6. print each table's row count before and after
