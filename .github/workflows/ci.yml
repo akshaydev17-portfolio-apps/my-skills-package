@@ -118,6 +118,12 @@ jobs:
           OPENFEATURE_SDK_DIR="$dir" node --test packages/portfolio-app/test/flags-provider.test.mjs | tee "$dir/out.txt"
           grep -q '^# skipped 0$' "$dir/out.txt" || { echo "::error title=openfeature::the test behind the real SDK did not run"; exit 1; }
 
+      # The version and tag of the portfolio-app actions (scripts/actions-tag.mjs), which
+      # the release workflow cuts. The tests push only to a repository they make in a
+      # temporary directory.
+      - name: Release script tests
+        run: node --test scripts/test/*.test.mjs
+
       - name: Scripts parse
         run: |
           set -euo pipefail

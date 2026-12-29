@@ -9,6 +9,10 @@
 # One-time prerequisite (see RELEASING.md): on npmjs.com, a Trusted Publisher for
 # package `coursework-author` pointing at this repo + this workflow file, with
 # "Allow npm publish" checked. Nothing is ever published with a long-lived token.
+#
+# One choice is not an npm package: `portfolio-app-actions` cuts the fixed tag `vX.Y.Z`
+# of the actions under actions/ and publishes nothing (job `actions-tag`, and RELEASING.md,
+# "Versions of the portfolio-app actions"). Every other choice runs job `release` alone.
 name: release
 
 on:
@@ -19,7 +23,7 @@ on:
         required: true
         type: choice
         default: "coursework-author"
-        options: ["coursework-author", "@akshaydev17/portfolio-app", "coursework-tutor", "coursework-simplify", "design-decision-audit"]
+        options: ["coursework-author", "@akshaydev17/portfolio-app", "portfolio-app-actions", "coursework-tutor", "coursework-simplify", "design-decision-audit"]
       bump:
         description: "Semver increment (ignored if you set an explicit version)"
         required: true
@@ -30,6 +34,10 @@ on:
         description: "Explicit version, e.g. 1.1.0 (optional — overrides bump)"
         required: false
         type: string
+      commit:
+        description: "portfolio-app-actions only: the full sha of the commit of main to tag, with an explicit version (optional — default: the head of main)"
+        required: false
+        type: string
 
 permissions:
   contents: write        # push the release commit + tag
@@ -37,6 +45,7 @@ permissions:
 
 jobs:
   release:
+    if: inputs.package != 'portfolio-app-actions'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -71,8 +80,10 @@ jobs:
           PKG: ${{ inputs.package }}
           BUMP: ${{ inputs.bump }}
           VERSION_OVERRIDE: ${{ inputs.version }}
+          COMMIT: ${{ inputs.commit }}
         run: |
           set -euo pipefail
+          [ -z "$COMMIT" ] || { echo "::error::commit is for portfolio-app-actions only: a package is released from the head of main"; exit 1; }
           DIR="packages/${PKG##*/}"
           [ -d "$DIR" ] || { echo "no such package: $PKG"; exit 1; }
           [ "$(node -p "require('./$DIR/package.json').name")" = "$PKG" ] || { echo "$DIR is not $PKG"; exit 1; }
@@ -141,3 +152,74 @@ jobs:
           echo "released=true"     >> "$GITHUB_OUTPUT"
           echo "version=$NEXT"     >> "$GITHUB_OUTPUT"
           echo "package=$PKG"      >> "$GITHUB_OUTPUT"
+
+  # The portfolio-app actions (actions/) are used by the app repos straight from this
+  # repository, as `uses: <owner>/my-skills-package/actions/<command>@vX.Y.Z`. Their release
+  # is one tag and nothing else: no manifest changes, no commit, no npm. So this job has no
+  # OIDC permission, and the job above does not run.
+  #
+  # scripts/actions-tag.mjs holds every rule and is run twice: once to decide, changing
+  # nothing, and once to tag and push exactly the version and commit decided. If that tag
+  # appeared between the two, the second run refuses it, and its push is without force.
+  actions-tag:
+    if: inputs.package == 'portfolio-app-actions'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write      # push the one tag
+      actions: read        # read the ci run of the commit to be tagged
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Set git identity
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Decide the tag
+        id: plan
+        env:
+          BUMP: ${{ inputs.bump }}
+          VERSION_OVERRIDE: ${{ inputs.version }}
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          set -euo pipefail
+          [ "$GITHUB_REF" = "refs/heads/main" ] || { echo "::error::dispatch this from main, not $GITHUB_REF"; exit 1; }
+          if ! out=$(node scripts/actions-tag.mjs --bump "$BUMP" --version "$VERSION_OVERRIDE" --commit "$COMMIT" 2>&1); then
+            echo "::error title=no tag was created::$(printf '%s' "$out" | tr '\n' ' ')"
+            exit 1
+          fi
+          echo "$out"
+          echo "$out" >> "$GITHUB_OUTPUT"
+
+      # The tag goes only on a commit this repository's own checks passed: the newest `ci`
+      # run for the push of that commit to main must have ended in success.
+      - name: The commit passed ci on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ steps.plan.outputs.sha }}
+          TAG: ${{ steps.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          conclusion=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$SHA&event=push&branch=main&per_page=1" --jq '.workflow_runs[0].conclusion // "none"')
+          hint=""
+          if [ "$conclusion" = "none" ]; then
+            hint=" No ci run has finished for this commit. If one is running, wait for it and dispatch again. A chore(release) commit, pushed by this workflow, never gets one: dispatch with version set, and commit set to the full sha of the last commit of main that passed ci."
+          fi
+          [ "$conclusion" = "success" ] || { echo "::error title=no tag was created::ci for $SHA on main: $conclusion. $TAG is not created.$hint"; exit 1; }
+          echo "ci passed for $SHA"
+
+      - name: Tag
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+          TAG: ${{ steps.plan.outputs.tag }}
+          SHA: ${{ steps.plan.outputs.sha }}
+        run: |
+          set -euo pipefail
+          node scripts/actions-tag.mjs --version "$VERSION" --commit "$SHA" --push
+          echo "created $TAG at $SHA" | tee -a "$GITHUB_STEP_SUMMARY"

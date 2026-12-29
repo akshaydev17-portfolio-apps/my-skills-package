@@ -1,7 +1,9 @@
 # Releasing
 
 One repo, one npm package per skill, independent versions. Nothing publishes on a merge:
-a release is a **manual dispatch** of `.github/workflows/release.yml`.
+a release is a **manual dispatch** of `.github/workflows/release.yml`. The same workflow cuts
+the versions of the portfolio-app actions, which are tags and not npm packages
+([below](#versions-of-the-portfolio-app-actions)).
 
 ## One-time setup — a Trusted Publisher per package
 
@@ -59,37 +61,155 @@ publish, and finishes the commit + tag.
 `<package>@<semver>` — e.g. `coursework-author@1.0.0`. Per-package tags keep
 `git describe --match "$PKG@*"` unambiguous when several packages carry different versions.
 
-## The `v1` and `v2` tags: the portfolio-app actions
+The one other kind of tag is `v<major>.<minor>.<patch>`, a version of the portfolio-app actions
+(next section). It holds no `@`, so neither kind is read as the other.
+
+## Versions of the portfolio-app actions
 
 The directories under `actions/` are GitHub actions that run the `portfolio-app` tool from this
-repository's own checkout (packages/portfolio-app/README.md, "Pre-prod"). The app repos use
-them as `uses: akshaydev17-portfolio-apps/my-skills-package/actions/<command>@v2`. They are not
-published to npm and the release workflow has no part in them.
+repository's own checkout (packages/portfolio-app/README.md, "Pre-prod"). They are not on npm.
+An app repo uses them at one exact version:
 
-`v1` and `v2` are a second kind of tag, beside `<package>@<semver>`: one **moving** tag for each
-version of the actions' interface. `git describe --match "<package>@*"` does not see it, so it cannot disturb a
-release. The repo owner creates and moves the newest one by hand, on a commit of `main` whose CI is green:
-
-```sh
-git fetch origin main
-git tag -f v2 <commit on main> && git push -f origin v2
+```yaml
+- uses: akshaydev17-portfolio-apps/my-skills-package/actions/<command>@v2.0.0
 ```
 
-Create `v2` once, after the pull request that adds feature switches is merged. Move it after any later
-merge that changes `actions/` or `packages/portfolio-app/skills/portfolio-app/scripts/`, once
-CI on `main` has passed: every app repo that uses it then runs the new code on its next workflow run, so a
-bad move reaches all of them at once. Their pre-prod deploys run before any release, which is
-where a broken action shows first. A change that removes or renames an action input, or
-changes what a command refuses, goes out under a new tag (next, `v3`), with the older ones left
-where they are.
+### The tag
 
-**Feature switches go out under `v2`, and `v1` is not moved**: `check-env` now also refuses a repo
-whose GitHub environments are open to other branches. An app moves by naming `@v2` in its own
-workflows. Before it does, its GitHub environments `preprod` and `production` must both exist and
-take jobs from the `main` branch only, and its `check-env` job must have `gh` and a token that may
-read them; or its `check-env` step passes `files-only: "true"`. Nothing else in `v2` refuses more
-or needs more than `v1`. `flags-check`, and a `FLAGS` binding that passes `check-env`, need `v2`
-(packages/portfolio-app/README.md, "Moving an app from `@v1` to `@v2`").
+One version of the actions is one **fixed** tag, `v<major>.<minor>.<patch>`: `v2.0.0`. It names
+a commit of `main`, the release workflow creates it, and it is never moved or deleted. Nobody
+creates one by hand.
+
+- **GitHub accepts it.** In `uses: {owner}/{repo}/{path}@{ref}` the ref is a commit sha, a tag or
+  a branch, and the part after the repository is a directory inside it. `v2.0.0` is a plain tag,
+  of the same kind as the `v1` the apps have used since pre-prod began.
+- **It cannot be taken for a package tag.** A package tag is `<package>@<semver>` and always
+  holds an `@`; a fixed tag never does. The package release reads only
+  `git describe --match "<package>@*"`, which no `v…` tag matches. The actions' release reads
+  only tags that are exactly `v`, three numbers and two dots, which no package tag is, and which
+  the moving `v1` is not either.
+- **Dependabot sees it.** See "Dependabot" below.
+
+The version of the actions is its own number. It is **not** the `version` in
+`packages/portfolio-app/package.json`, which is the version of the npm package and changes only
+when that package is published. The two are released separately and neither reads the other.
+The actions run the tool's scripts from the tagged commit, so a tag fixes the scripts as well as
+the files under `actions/`.
+
+Which number to raise: **major** when an action input is removed or renamed, or a command
+refuses or needs something it did not before; **minor** for a new action, input or command;
+**patch** for a fix that changes neither.
+
+### Cutting a version
+
+1. Actions → **release** → *Run workflow*, on `main`.
+2. `package`: **`portfolio-app-actions`**. `bump`: `patch`, `minor` or `major`. Leave `version`
+   and `commit` empty.
+3. The workflow counts the next version from the highest existing `vX.Y.Z` tag, checks that the
+   head of `main` passed `ci`, creates the tag there and pushes that one tag.
+
+It publishes nothing to npm, changes no file and makes no commit: the `release` job, which
+publishes packages, does not run for this choice, and the job that tags has no npm permission.
+The package choice `@akshaydev17/portfolio-app` is unchanged and still releases the npm package
+alone, once its first publish is done.
+
+`version` sets the version instead of counting it, and `commit` (a full sha, with `version`)
+tags a commit of `main` other than its head. The first two releases need them:
+
+| What | `package` | `bump` | `version` | `commit` |
+|---|---|---|---|---|
+| The first version with feature switches | `portfolio-app-actions` | any (ignored) | `2.0.0` | `ee6cdf33bd0f676dabb7846ee27b8cccedd787f5` |
+| The commit the moving `v1` names, as a version an app can pin | `portfolio-app-actions` | any (ignored) | `1.0.0` | `39c475ecc4457c8918d89682534ec841cdb868ed` |
+
+They can be run in either order. While no `vX.Y.Z` tag exists there is nothing to count from,
+so a dispatch with a bump alone is refused: the first one names its version.
+
+**Unverified risk for these two.** GitHub can reject a push made with the workflow's own token
+when it brings in workflow files the token may not write ("refusing to allow a GitHub App to
+create or update workflow without `workflows` permission"). Both commits hold versions of
+`ci.yml` and `release.yml` that differ from those on `main`. Whether GitHub applies this to a
+tag on a commit it already has is not known; no source was found that says. The same workflow
+files are also on the branches `fm/pf-flags-tool` (for `ee6cdf3`) and
+`fm/pf-preprod-tool-seedorder` (for `39c475e`), which may satisfy the check, so cut both
+versions before deleting those branches. A rejected push creates no tag on GitHub.
+
+The workflow refuses, before it creates anything:
+
+- a tag that already exists, on GitHub or in the job's clone, whatever commit was asked for;
+- a `version` that is not three plain numbers (`2.0.0`; not `v2.0.0`, not `2.0.0-rc.1`);
+- a `commit` without a `version`, a `commit` that is not a full sha, and a commit that is not on
+  `main`;
+- a commit whose newest `ci` run for its push to `main` did not end in success, or that has no
+  finished run;
+- a dispatch from a branch other than `main`.
+
+**Right after a package release, a bump alone is refused.** The head of `main` is then the
+`chore(release): …` commit that the `release` job pushed with the workflow's own token, and
+GitHub starts no `ci` run for such a push, so running it again does not help. Dispatch with
+`version` set to the next version, and `commit` set to the full sha of the last commit of `main`
+that passed `ci`.
+
+The step that tags cuts exactly the version and commit those checks passed, without force. If the
+same tag appeared in between, from a second dispatch, it is refused and no other version is cut.
+`scripts/actions-tag.mjs` holds these rules and `scripts/test/actions-tag.test.mjs` runs them in
+CI, against a repository in a temporary directory.
+
+What the workflow cannot prevent: somebody with push access moving or deleting a tag from their
+own machine. A tag ruleset on `v*.*.*` that blocks updates and deletions would; none is set.
+
+A version that turns out wrong is not corrected in place. Fix `main` and cut the next version.
+
+### Apps pin the exact version
+
+Every `uses:` line of an app names the full version, `@v2.0.0`, and every line of one app names
+the same one. No app uses a moving tag. So an app runs new tool code only after a change in its
+own repo, which goes through that app's pre-prod and, for live, the owner's release word.
+
+A moving `v<major>` tag may exist for convenience, for a workflow outside the portfolio apps.
+The workflow does not create or move one. `v1` exists, at `39c475e`, from the time when the
+apps used it; it stays there while any app still names it and is not moved again.
+
+### Dependabot
+
+Each app repo has the `github-actions` updater turned on in `.github/dependabot.yml`:
+
+```yaml
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: daily
+```
+
+When a new version is cut here, Dependabot opens a pull request in the app that rewrites its
+`uses:` lines to the new version. Merging it deploys to that app's pre-prod like any other
+change, and the release to live waits for the owner's word. A major version may refuse or need
+more than the last; what an app needs before `v2.0.0` is in packages/portfolio-app/README.md,
+"Moving an app from version 1 to version 2".
+
+How Dependabot finds a version of an action that sits in a directory of a repository. This was
+**read** in Dependabot's source (`dependabot/dependabot-core`, commit `b6ba589`, 2026-12-29)
+and in GitHub's documentation, and the tag rules below were re-run on this repository's tag
+names outside Dependabot. **No Dependabot run against this repository has been observed yet**;
+the first app's first upgrade pull request is the proof.
+
+- It reads `owner/repo/path@ref` as the dependency `owner/repo` with the ref; the directory
+  plays no part in finding versions (`github_actions/lib/dependabot/github_actions/file_parser.rb`).
+  So all nine actions are one dependency, and one pull request moves every line together.
+- It lists the repository's tags as git advertises them. A plain git tag is enough; no GitHub
+  release is needed (`common/lib/dependabot/git_metadata_fetcher.rb`).
+- A tag is a candidate only when the text before its version equals that of the pinned ref
+  (`matches_existing_prefix?` in `common/lib/dependabot/git_commit_checker.rb`). For a pin of
+  `v1.0.0` that text is `v`, so `coursework-author@1.0.2` is never proposed, whatever its
+  number. The one tag shape that would leak in is a bare `X.Y.Z`, so this repository never
+  creates one.
+- It proposes tags with as many numbers as the pin (`select_matching_existing_precision`, same
+  file). A pin of `v1.0.0` is offered `v2.0.0`, never the moving `v1` or `v2`. A pin of `v1`
+  would be offered only a `v2`, which is one more reason apps pin all three numbers.
+- GitHub's documentation says Dependabot updates actions referenced "using the GitHub repository
+  syntax", and that it supports public and private repositories. This repository is public, so
+  an app repo needs no extra access for Dependabot to read its tags.
 
 ## Adding a skill
 

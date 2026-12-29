@@ -843,10 +843,10 @@ The shared steps are published from this repository as composite actions, one pe
 deploy job runs, so an app's workflow needs no npm install:
 
 ```yaml
-- uses: akshaydev17-portfolio-apps/my-skills-package/actions/check-env@v2
+- uses: akshaydev17-portfolio-apps/my-skills-package/actions/check-env@v2.0.0
   with:
     domain: <the site's hostname>
-- uses: akshaydev17-portfolio-apps/my-skills-package/actions/check-access@v2
+- uses: akshaydev17-portfolio-apps/my-skills-package/actions/check-access@v2.0.0
   with:
     env: ${{ inputs.environment }}
     domain: <the site's hostname>
@@ -866,17 +866,24 @@ reads the repo's two environments with the job's token unless `files-only` is `"
 or `bootstrap-site`, which need the setup token, none for `verify`, and none for the commands
 that turn a switch, which must not run in a job that declares `preprod` or `production`.
 
-`@v2` is a moving tag the repository owner creates and moves by hand (RELEASING.md); it does
-not exist until the owner creates it. Until then, and for a workflow that must not move, use a
-full commit sha in its place.
+`@v2.0.0` is a fixed tag: one version of the actions, on one commit, never moved. This
+repository's release workflow cuts each version, and nobody tags by hand (RELEASING.md,
+"Versions of the portfolio-app actions"). An app names the full version on every `uses:` line,
+the same one on each, and never a moving tag such as `@v1` or `@v2`. So an app's tool code
+changes only with a change in the app's own repo. Dependabot's `github-actions` updater, turned
+on in each app repo, opens that change as a pull request when a new version is cut; it then goes
+through the app's pre-prod and the owner's release word like any other. The version of the
+actions is not the `version` in this package's `package.json`.
 
-#### Moving an app from `@v1` to `@v2`
+#### Moving an app from version 1 to version 2
 
-Feature switches and the branch restriction go out under `@v2`. `@v1` stays where it is, so an
-app that still uses it sees no change until its own workflows name `@v2`. Before they do:
+Version 1 is `v1.0.0`, the commit the moving tag `v1` names. An app that still names `@v1`
+moves to `@v1.0.0` first, in a change of its own; that changes no behaviour. Feature switches
+and the branch restriction are in `v2.0.0`. An app sees neither until its own workflows name
+`@v2.0.0`. Before they do:
 
 - **The GitHub environments `preprod` and `production` both exist in the app's repo, and each
-  takes jobs from the `main` branch only.** `check-env` under `@v2` reads them and fails
+  takes jobs from the `main` branch only.** `check-env` from `v2.0.0` on reads them and fails
   otherwise. `bootstrap --env preprod --repo <owner/name> --apply` sets it. To move first and
   restrict later, pass `files-only: "true"` to the `check-env` step.
 - **The `check-env` job can read those environments**: `gh` on its PATH (GitHub's own runners
@@ -884,10 +891,12 @@ app that still uses it sees no change until its own workflows name `@v2`. Before
   token and repository; `github-token` and `repo` replace them. With `files-only` neither is
   needed.
 
-Nothing else refuses more or needs more than under `@v1`. On one point `check-env` refuses
-less: `@v1` refuses every key-value binding, and `@v2` accepts `FLAGS` under rule C9. So an app
-moves to `@v2` before it, or in the same pull request as, it binds a switch store.
-`flags-check` exists only under `@v2`; it needs a checkout and no token.
+Nothing else refuses more or needs more than in `v1.0.0`. On one point `check-env` refuses
+less: `v1.0.0` refuses every key-value binding, and `v2.0.0` accepts `FLAGS` under rule C9. So an
+app moves to `@v2.0.0` before it, or in the same pull request as, it binds a switch store.
+`flags-check` exists from `v2.0.0` on; it needs a checkout and no token.
+[ADR 0002](docs/adr/0002-fixed-version-tags-for-the-actions.md) records why the versions are
+fixed tags.
 
 ## Feature switches
 
@@ -957,7 +966,7 @@ portfolio-app flags check [--clone <dir>]
 ```
 
 ```yaml
-- uses: akshaydev17-portfolio-apps/my-skills-package/actions/flags-check@v2
+- uses: akshaydev17-portfolio-apps/my-skills-package/actions/flags-check@v2.0.0
 ```
 
 It needs no token. It exits 1 on:

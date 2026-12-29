@@ -113,5 +113,6 @@ hand-maintained range rots without a symptom, which is exactly what happened in 
 
 Nothing publishes on a merge. (A plugin under `plugins/` has no npm package: merging a change to
 it is its release.) A release is a manual dispatch of `release.yml`, one package at a
-time, with an independent version and a `<package>@<semver>` tag — see
+time, with an independent version and a `<package>@<semver>` tag. The same workflow cuts the
+versions of the GitHub actions under `actions/`, which are tags and not npm packages. See
 [`RELEASING.md`](./RELEASING.md).

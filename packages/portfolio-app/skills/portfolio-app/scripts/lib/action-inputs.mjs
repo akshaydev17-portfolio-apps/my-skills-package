@@ -1,5 +1,5 @@
 // How a GitHub action hands its inputs to the tool: as environment variables, never as
-// text pasted into a shell line. `uses: …/actions/check-env@v2` runs
+// text pasted into a shell line. `uses: …/actions/check-env@v2.0.0` runs
 // `portfolio-app action check-env`, and each input `domain` arrives as `INPUT_DOMAIN`.
 // An input that is empty is an input that was not given. A repeatable option takes one
 // value per line. Each value is passed as `--name=value`, so a value that starts with a
