@@ -312,6 +312,24 @@ test("rollback --broken: a log entry that cannot be read is never passed over fo
   }
 });
 
+test("rollback --broken: a switch-off made while live's commit was unknown counts as made under the version returned to", async () => {
+  const world = flagsWorld();
+  world.site.workers.demo = worker([workerVersion("v-a", SHA_A)]);
+  await ok(live(world, ["release", "--sha", SHA_A, "--word", "release a with both", "--flag", "mp-attendance", "--flag", "bill-search"]));
+  // A secret set on the Worker leaves a version with no commit tag; bill-search breaks and is switched off then.
+  world.site.workers.demo = worker([workerVersion("v-secret", null, 2), workerVersion("v-a", SHA_A, 1)]);
+  await ok(live(world, ["off", "--flag", "bill-search", ...BROKEN]));
+  assert.equal(logEntries(world, LIVE_STORE).at(-1).commit, null);
+  goesLive(world, SHA_B);
+  await ok(live(world, ["release", "--sha", SHA_B, "--word", "release b with search", "--flag", "bill-search"]));
+  assert.deepEqual(onNames(world), ["bill-search", "mp-attendance"]);
+
+  const done = await ok(rollback(world, SHA_A, APPLY));
+  assert.deepEqual(onNames(world), ["mp-attendance"], "what was on throughout stays, what was switched off goes off");
+  assert.match(done.out, /3\. Switched off with it, .*: bill-search\n/);
+  assert.deepEqual(logEntries(world, LIVE_STORE).at(-1).on_then, ["mp-attendance"]);
+});
+
 test("rollback --broken prints a name with a space so that the command can be pasted", async () => {
   const by = [...BROKEN, "--by", "First Mate", "--apply"];
   const unread = await brokenWorld();

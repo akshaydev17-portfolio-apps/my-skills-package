@@ -882,8 +882,9 @@ order:
 2. **One write to the app's live switch store**, holding all of:
    - *the switch-offs.* Every switch that is stored as on now and was not stored as on when
      that version was last live goes off. "Was on then" is read from the store's own log: the
-     newest entry written while live ran that commit (the 200 newest entries are read). A
-     switch that was on then and is on now is left as it is. A switch that was on then and has
+     newest entry written while live ran that commit (the 200 newest entries are read). A newer
+     entry that was written while live's commit could not be read may be from that time too, so
+     a switch that is off in such an entry does not count as on then. A switch that was on then and is on now is left as it is. A switch that was on then and has
      been switched off since stays off: the command never turns anything on. When the log has
      no entry from that version (it was live before the app had a store, or more than 200
      entries ago), nothing is known to have been on then, and every switch stored as on goes

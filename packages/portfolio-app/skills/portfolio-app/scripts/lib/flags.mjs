@@ -390,15 +390,19 @@ function formatRollbackReport(entry, { repo }) {
  * `{ on: [<name>], entry }`, from the newest log entry written while live ran `sha`; `entry` is
  * null, and `on` empty, when the newest `limit` entries hold none. Every write to the store adds
  * an entry that names the commit live ran then and what was stored as on after it, so the
- * newest one for `sha` is the state at the end of its time live. Throws when an entry on the
+ * newest one for `sha` is the state at the end of its time live. A newer entry whose commit is
+ * not known may be from that time too. Nothing is turned on while the commit is unknown, so such
+ * an entry can only take switches away: `on` holds what is on in it as well. Throws when an entry on the
  * way there cannot be read: it may be that newest one.
  */
 export async function lastLiveState(cf, storeId, sha, { limit = 200 } = {}) {
   const keys = (await listKeys(cf, storeId, LOG_PREFIX)).sort().slice(-limit).reverse();
+  const unplaced = [];
   for (const key of keys) {
     const entry = await readKey(cf, storeId, key);
     if (!isObject(entry) || entry.commit === undefined || !Array.isArray(entry.stored_on_after)) throw new Error(`the store's "${key}" could not be read as a log entry, and it may be the one that says which switches were on when ${sha.slice(0, 7)} was last live`);
-    if (entry.commit === sha) return { on: entry.stored_on_after, entry: entry.id ?? key.slice(LOG_PREFIX.length), read: keys.length };
+    if (entry.commit === null) unplaced.push(entry.stored_on_after);
+    if (entry.commit === sha) return { on: entry.stored_on_after.filter((name) => unplaced.every((on) => on.includes(name))), entry: entry.id ?? key.slice(LOG_PREFIX.length), read: keys.length };
   }
   return { on: [], entry: null, read: keys.length };
 }
