@@ -118,7 +118,7 @@ tags a commit of `main` other than its head. The first two releases need them:
 
 | What | `package` | `bump` | `version` | `commit` |
 |---|---|---|---|---|
-| The first version with feature switches | `portfolio-app-actions` | any (ignored) | `2.0.0` | `ee6cdf33bd0f676dabb7846ee27b8cccedd787f5`, or empty for the head of `main` |
+| The first version with feature switches | `portfolio-app-actions` | any (ignored) | `2.0.0` | `ee6cdf33bd0f676dabb7846ee27b8cccedd787f5` |
 | The commit the moving `v1` names, as a version an app can pin | `portfolio-app-actions` | any (ignored) | `1.0.0` | `39c475ecc4457c8918d89682534ec841cdb868ed` |
 
 They can be run in either order. While no `vX.Y.Z` tag exists there is nothing to count from,
@@ -149,7 +149,8 @@ GitHub starts no `ci` run for such a push, so running it again does not help. Di
 `version` set to the next version, and `commit` set to the full sha of the last commit of `main`
 that passed `ci`.
 
-The push that follows is without force, so if the same tag appeared in between, git refuses it.
+The step that tags cuts exactly the version and commit those checks passed, without force. If the
+same tag appeared in between, from a second dispatch, it is refused and no other version is cut.
 `scripts/actions-tag.mjs` holds these rules and `scripts/test/actions-tag.test.mjs` runs them in
 CI, against a repository in a temporary directory.
 

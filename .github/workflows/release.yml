@@ -159,8 +159,8 @@ jobs:
   # OIDC permission, and the job above does not run.
   #
   # scripts/actions-tag.mjs holds every rule and is run twice: once to decide, changing
-  # nothing, and once to tag and push. A tag that exists is refused in the first run; the
-  # push in the second is without force, so git refuses it too if the tag appeared between.
+  # nothing, and once to tag and push exactly the version and commit decided. If that tag
+  # appeared between the two, the second run refuses it, and its push is without force.
   actions-tag:
     if: inputs.package == 'portfolio-app-actions'
     runs-on: ubuntu-latest
@@ -216,12 +216,10 @@ jobs:
 
       - name: Tag
         env:
-          BUMP: ${{ inputs.bump }}
-          VERSION_OVERRIDE: ${{ inputs.version }}
-          COMMIT: ${{ inputs.commit }}
+          VERSION: ${{ steps.plan.outputs.version }}
           TAG: ${{ steps.plan.outputs.tag }}
           SHA: ${{ steps.plan.outputs.sha }}
         run: |
           set -euo pipefail
-          node scripts/actions-tag.mjs --bump "$BUMP" --version "$VERSION_OVERRIDE" --commit "$COMMIT" --push
+          node scripts/actions-tag.mjs --version "$VERSION" --commit "$SHA" --push
           echo "created $TAG at $SHA" | tee -a "$GITHUB_STEP_SUMMARY"

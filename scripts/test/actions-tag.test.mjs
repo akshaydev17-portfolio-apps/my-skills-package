@@ -177,6 +177,21 @@ test("a tag that exists is refused before anything changes, also when only the r
   assert.deepEqual(originTags(repo), before);
 });
 
+test("two releases that planned the same version cut it once: the second is refused, not counted again", () => {
+  const repo = repository();
+  assert.equal(cut(repo, "--version", "2.0.0", "--commit", repo.third, "--push").code, 0);
+  const one = cut(repo, "--bump", "patch");
+  const two = cut(repo, "--bump", "patch");
+  assert.deepEqual([one.tag, two.tag], ["v2.0.1", "v2.0.1"]);
+
+  assert.equal(cut(repo, "--version", one.version, "--commit", one.sha, "--push").code, 0);
+  const before = originTags(repo);
+  const late = cut(repo, "--version", two.version, "--commit", two.sha, "--push");
+  assert.equal(late.code, 1);
+  assert.match(late.stderr, /v2\.0\.1 already exists/);
+  assert.deepEqual(originTags(repo), before);
+});
+
 test("a commit off main, a short sha and a commit without a version are refused by the script too", () => {
   const repo = repository();
   const before = originTags(repo);
