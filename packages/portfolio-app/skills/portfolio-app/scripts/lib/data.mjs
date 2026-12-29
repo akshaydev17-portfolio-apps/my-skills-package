@@ -30,7 +30,7 @@
 // short a time as a separate step allows. A seed copies prod's schema, and the declaration is
 // the repo's: a declared column the copy does not have fails a seed on its own. Only migrate
 // goes on, since it applies the pending migrations and then replaces and proves every declared
-// column once more in the same run; if anything fails before that, it empties the twin. For those two
+// column once more in the same run (one the seed proved and a migration then removed is done); if anything fails before that, it empties the twin. For those two
 // steps seed prints one yes/no line per column and nothing else: no count, no value.
 // The dump carries prod's migrations table, so afterwards the twin is at exactly prod's
 // schema level (wrangler 4.152.0, local databases; test/fixtures/wrangler-d1-lab.json).
@@ -247,6 +247,9 @@ async function orEmptied(ctx, configPath, database, work) {
 
 const labels = (entries) => entries.map(columnLabel).join(", ");
 
+/** What to do about a declared column that was not found. */
+const FIX_DECLARATION = "correct the entry if its name is misspelt or the column was renamed; take an entry out only when live no longer has its column, after the release that drops it";
+
 /**
  * Replaces other people's addresses in the declared columns of a pre-prod database, then proves
  * it: per column, no value is left that is neither the owner's address nor its row's
@@ -336,7 +339,7 @@ async function seedDatabase(ctx, configPath, { source, target }, cloneDir, { mig
       contact = replaceContacts(ctx, configPath, target.name, entries);
       // A column the copy lacks may be new, renamed or misspelt; the addresses may be under another name.
       if (contact.lagging.length > 0 && !migrationsFollow) {
-        throw new Error(`${CONTACTS_FILE} names ${labels(contact.lagging)}, which the copy in "${target.name}" does not have, so it could not be replaced: if a pending migration brings it, run migrate --env ${PREPROD}, which seeds, migrates and then replaces it; otherwise correct the declaration`);
+        throw new Error(`${CONTACTS_FILE} names ${labels(contact.lagging)}, which the copy in "${target.name}" does not have, so it could not be replaced: if a pending migration brings it, run migrate --env ${PREPROD}, which seeds, migrates and then replaces it; otherwise ${FIX_DECLARATION}`);
       }
       counts = checkCopy(ctx, configPath, target.name, expected);
       checkForeignKeys(ctx, configPath, PREPROD, target.name, (tables) => `in the copy (in ${tables})`, { quiet: true });
@@ -360,17 +363,21 @@ async function seedDatabase(ctx, configPath, { source, target }, cloneDir, { mig
 }
 
 /**
- * After the migrations of a pre-prod database that was seeded in this run: every declared
- * contact column must exist by now, and each is replaced and proved once more. A migration can
+ * After the migrations of a pre-prod database that was seeded in this run: each declared
+ * contact column is replaced and proved once more. One that is gone was removed by a migration
+ * if the seed had found and proved it; one of `missingAtSeed`, the columns the seed did not
+ * find, was never there, and throws. A migration can
  * rename a column, or fill a declared one from a column the declaration no longer names, and
  * what it moved was not replaced by the seed. If this throws, the caller empties the database.
  */
-function contactsAfterMigration(ctx, configPath, { source, target }) {
+function contactsAfterMigration(ctx, configPath, { source, target }, missingAtSeed) {
   const entries = entriesFor(ctx.contacts.listed, source.name);
   if (entries.length === 0) return;
   const { lines, lagging } = replaceContacts(ctx, configPath, target.name, entries);
-  if (lagging.length > 0) throw new Error(`${CONTACTS_FILE} names ${labels(lagging)}, which "${target.name}" does not have after the migrations: correct the declaration`);
+  const neverFound = lagging.filter((entry) => missingAtSeed.includes(entry));
+  if (neverFound.length > 0) throw new Error(`${CONTACTS_FILE} names ${labels(neverFound)}, which "${target.name}" had neither before nor after the migrations: ${FIX_DECLARATION}`);
   for (const line of lines) ctx.log(`  after the migration, ${line}`);
+  for (const entry of lagging) ctx.log(`  after the migration, contact columns: ${columnLabel(entry)}: removed by a migration, after the seed had replaced and proved it; keep its entry until the release has dropped it from live`);
 }
 
 /** Fails on any row of `PRAGMA foreign_key_check`; `state` says what is true of the migrations by then. */
@@ -431,7 +438,7 @@ export async function migrateConfig(ctx, loaded, { environment, cloneDir, done }
     const migrateSeeded = async () => {
       if (environment === PREPROD) state = pendingMigrations(ctx, loaded, environment, database);
       if (state.pending.length === 0) {
-        if (lagging.length > 0) throw new Error(`${CONTACTS_FILE} names ${labels(lagging)}, which "${database.name}" does not have, and no migration is pending that could add it: correct the declaration`);
+        if (lagging.length > 0) throw new Error(`${CONTACTS_FILE} names ${labels(lagging)}, which "${database.name}" does not have, and no migration is pending that could add it: ${FIX_DECLARATION}`);
         return null;
       }
       log(`"${database.name}": applying ${state.pending.join(", ")}`);
@@ -446,7 +453,7 @@ export async function migrateConfig(ctx, loaded, { environment, cloneDir, done }
       if (environment === PREPROD && !(failed && lagging.length > 0)) {
         await emptiedIf(lagging.length === 0, () => {
           try {
-            contactsAfterMigration(ctx, loaded.path, pair);
+            contactsAfterMigration(ctx, loaded.path, pair, lagging);
           } catch (err) {
             throw failed ? new Error(withSaid(`${failed.message}\n  ${err.message}`, err)) : err;
           }

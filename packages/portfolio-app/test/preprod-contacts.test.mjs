@@ -253,11 +253,14 @@ test("on the owner's machine the address comes from the tool's config: the expli
   assert.equal(parseConfig(JSON.stringify({ ...config, ownerEmail: "Owner@Example.com" }), "c.json").ownerEmail, "Owner@Example.com");
 });
 
+/** The advice for a declared column that was not found: it never says to drop an entry whose column live still has. */
+const FIX_ENTRY = "correct the entry if its name is misspelt or the column was renamed; take an entry out only when live no longer has its column, after the release that drops it";
+
 /** `seed` alone on a copy that lacks the declared column `label` (a pattern): it fails, keeps nothing and names the way on. */
 async function refusedAlone(sc, label) {
   const r = await seed(sc);
   assert.equal(r.code, 1, r.out);
-  assert.match(r.out, new RegExp(`names ${label}, which the copy in "demo-preprod" does not have, so it could not be replaced: if a pending migration brings it, run migrate --env preprod, .*; otherwise correct the declaration; "demo-preprod" was emptied again`));
+  assert.match(r.out, new RegExp(`names ${label}, which the copy in "demo-preprod" does not have, so it could not be replaced: if a pending migration brings it, run migrate --env preprod, .*; otherwise ${FIX_ENTRY}; "demo-preprod" was emptied again`));
   assert.doesNotMatch(r.out, /seeded "demo-preprod"|placeholders verified: yes/);
   assert.deepEqual(rows(sc.twin, APP_TABLES), [], "the copy is not kept");
   assertSaysNoValue(r.out);
@@ -368,6 +371,36 @@ test("a copy whose addresses are not replaced yet is never offered as a restore 
   assert.equal(emails(replaced.twin)[2], "user-2@preprod.invalid", "a copy whose addresses were replaced is kept, and may be restored");
 });
 
+test("a migration that removes a contact column passes with its entry kept, and no real address was in the copy it ran on", async () => {
+  const drops = {
+    "the column": ["ALTER TABLE invites DROP COLUMN sent_to;\n", "invites\\.sent_to"],
+    "the table": ["DROP TABLE invites;\n", "invites\\.sent_to"],
+  };
+  for (const [what, [sql, label]] of Object.entries(drops)) {
+    // The migration first records what it saw, so the twin shows what the dropped column held.
+    const sc = scene({ extraFiles: { "migrations/0003_drop.sql": `INSERT INTO audit (what) SELECT sent_to FROM invites WHERE sent_to <> '' ORDER BY code;\n${sql}` } });
+    const r = await migrate(sc);
+    assert.equal(r.code, 0, `${what}: ${r.out}`);
+    assert.match(r.out, new RegExp(`^  after the migration, contact columns: ${label}: removed by a migration, after the seed had replaced and proved it; keep its entry until the release has dropped it from live$`, "m"), what);
+    assert.match(r.out, /^  after the migration, contact columns: users\.email: placeholders verified: yes$/m, `${what}: the column that is left is proved`);
+    assert.deepEqual(rows(sc.twin, "SELECT what FROM audit ORDER BY id").map((x) => x.what), ["user-a1@preprod.invalid", "user-b2@preprod.invalid", "Owner@Example.com", "user-f6@preprod.invalid"], what);
+    assert.deepEqual(rows(sc.twin, "SELECT name FROM pragma_table_info('invites') WHERE name = 'sent_to'"), [], what);
+    assertSaysNoValue(r.out);
+  }
+
+  const both = scene({ declared: declare(USERS, { ...USERS, column: "contact" }, INVITES), extraFiles: { "migrations/0003_rename.sql": "ALTER TABLE users RENAME COLUMN email TO contact;\n" } });
+  const renamedToo = await migrate(both);
+  assert.equal(renamedToo.code, 0, renamedToo.out);
+  assert.match(renamedToo.out, /users\.email: removed by a migration/);
+  assert.match(renamedToo.out, /after the migration, contact columns: users\.contact: placeholders verified: yes/, "old and new name may both be declared until the release");
+
+  const typoToo = scene({ declared: declare(INVITES, { ...USERS, column: "emial" }), extraFiles: { "migrations/0003_drop.sql": "DROP TABLE invites;\n" } });
+  const refused = await migrate(typoToo);
+  assert.equal(refused.code, 1);
+  assert.match(refused.out, /names users\.emial, which "demo-preprod" had neither before nor after the migrations/, "only the column that was never found is named");
+  assert.deepEqual(rows(typoToo.twin, APP_TABLES), []);
+});
+
 test("a migration that moves addresses into a declared column leaves none there, whatever fails after it", async () => {
   const fills = { "migrations/0003_fill.sql": "UPDATE users SET email = 'moved-' || id || '@example.com' WHERE id <> 1;\n" };
   const replaced = { 1: "owner@example.com", 2: "user-2@preprod.invalid", 3: "user-3@preprod.invalid", 7: "user-7@preprod.invalid" };
@@ -421,13 +454,13 @@ test("a declared name the database does not have is refused and the twin emptied
   const prodHasAll = scene({ declared: typo });
   const r = await migrate(prodHasAll);
   assert.equal(r.code, 1);
-  assert.match(r.out, /names users\.emial, which "demo-preprod" does not have, and no migration is pending that could add it: correct the declaration; "demo-preprod" was emptied again/);
+  assert.match(r.out, new RegExp(`names users\\.emial, which "demo-preprod" does not have, and no migration is pending that could add it: ${FIX_ENTRY}; "demo-preprod" was emptied again`));
   assert.deepEqual(rows(prodHasAll.twin, APP_TABLES), []);
 
   const pending = scene({ declared: typo, extraFiles: more });
   const later = await migrate(pending);
   assert.equal(later.code, 1);
-  assert.match(later.out, /names users\.emial, which "demo-preprod" does not have after the migrations: correct the declaration; "demo-preprod" was emptied again/);
+  assert.match(later.out, new RegExp(`names users\\.emial, which "demo-preprod" had neither before nor after the migrations: ${FIX_ENTRY}; "demo-preprod" was emptied again`));
   assert.deepEqual(rows(pending.twin, APP_TABLES), []);
 
   const noId = scene({ declared: declare({ table: "users", column: "email", id: "uid" }) });

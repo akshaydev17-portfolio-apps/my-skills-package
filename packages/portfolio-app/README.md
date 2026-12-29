@@ -919,7 +919,7 @@ migration renames the old column to it, or the declaration is misspelt. In the l
 holds real addresses under another name, and the tool cannot tell the three apart. So:
 
 - **`seed` on its own fails**, whatever is pending, empties the twin and says to run
-  `migrate --env preprod`, or to correct the declaration.
+  `migrate --env preprod`, or how to correct the declaration.
 - **`migrate --env preprod` goes on**, because it applies the pending migrations and then replaces
   and proves in the same run. A pull request that adds a column for an address declares it in the
   same change; the first pre-prod deploy prints `…: prod does not have it yet; migrate replaces
@@ -930,8 +930,18 @@ holds real addresses under another name, and the tool cannot tell the three apar
   declared column is still to come, anything that fails before that proof (a query, the
   migration, a check) empties the twin, and no Time Travel bookmark is printed: restoring to it
   would bring the unreplaced addresses back. Fix the migration and run `migrate` again, which
-  seeds afresh. The twin is emptied too for a declared column that is still
-  missing when no migration is left to apply: a misspelt declaration never passes.
+  seeds afresh. The twin is emptied too for a declared column that was
+  found neither by the seed nor after the migrations: a misspelt declaration never passes.
+
+**A column a migration removes.** An entry stays for as long as live has the column, since every
+seed copies it. So a pull request that drops a contact column, or its table, leaves the entry in
+place: `migrate --env preprod` replaces and proves the column in the seed, applies the migration,
+and says `after the migration, contact columns: …: removed by a migration, after the seed had
+replaced and proved it; …`, which is a success. **Remove the entry after the release that drops
+the column from live, and not before**: without it, every seed until then copies the real
+addresses into pre-prod, and nothing can notice. After that release the entry names a column no
+copy has, and the next seed fails until it is removed. A rename is the same: add the new name in
+the pull request that renames the column, and remove the old one after the release.
 
 **What this does not do.**
 
