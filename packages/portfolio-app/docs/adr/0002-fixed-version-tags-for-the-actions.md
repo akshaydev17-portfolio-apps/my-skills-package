@@ -116,6 +116,7 @@ That rule had three faults.
   an app is the check.
   *Corrected on 2026-12-29: that reading missed the 3-day wait. Runs in site-themes on that day
   found `v2.0.0` and held it back as too new; RELEASING.md, "Dependabot", says what was observed.
-  A run that offers the tool's upgrade is still the check.*
+  A later run that day, with the tool excluded from the wait, offered the upgrade and opened the
+  first upgrade pull request, site-themes #21.*
 - The moving `v1` stays at `39c475e` until no app names it. After that it can be left or
   deleted; it is not moved again.
