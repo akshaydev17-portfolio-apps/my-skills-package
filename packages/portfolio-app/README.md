@@ -2923,7 +2923,7 @@ services accept them.
 | `gh` setting the `preprod` environment's variables, and its secrets other than the two deploy secrets | `bootstrap --env preprod --apply` |
 | `PUT /workers/scripts/{name}/secrets` | `bootstrap --env preprod --apply` |
 | `PUT /workers/scripts/{name}` (the placeholder upload, multipart) and `POST /workers/scripts/{name}/subdomain` | the Workers step of `bootstrap --apply`, with and without `--env preprod` |
-| `GET /workers/services/{name}`, `GET /workers/workers/{name}`, `GET /workers/scripts/{name}/subdomain` | the Workers step of both bootstraps, and `check-workers`. wrangler sends all three on every deploy; this tool never has |
+| `GET /workers/services/{name}`, `GET /workers/workers/{name}`, `GET /workers/scripts/{name}/subdomain` | the Workers step of both bootstraps, and `check-workers`. By its source, wrangler sends the first two on every deploy, and the subdomain `GET` only as a fallback on a first deploy; this tool has sent none of them |
 | `POST /workers/scripts/{name}/deployments` | `rollback --apply` |
 | every `wrangler d1` command with `--remote` (export, execute, migrations apply) | `migrate`, `seed` |
 | `uses: akshaydev17-portfolio-apps/my-skills-package/actions/<x>@<ref>` from another repo for any action but `check-env` and `check-access` | an app's workflow (this repo's CI runs one by local path) |
