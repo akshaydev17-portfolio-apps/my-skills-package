@@ -381,8 +381,8 @@ than showing a value. The tag is not a secret; no token or secret value is ever 
 Without `--apply`, the command prints the plan and changes nothing: planning makes Cloudflare
 `GET`s (with the setup token read from the keychain), `gh` reads, `git remote get-url` and
 `git ls-files`. It also reads the deploy token's value from the keychain, to ask Cloudflare
-with it whether each of the app's Workers exists (`GET` only) and, for a repo with a
-`flags.json`, to list the account's key-value stores. Before the Workers step existed, a plan
+with it whether each of the app's Workers exists and what it serves (`GET` only) and, for a repo
+with a `flags.json`, to list the account's key-value stores. Before the Workers step existed, a plan
 only checked that the deploy-token entry was there. Exit codes: `0` ok, `1` a step failed,
 `2` usage error or a conflict in the plan.
 
@@ -419,7 +419,9 @@ only checked that the deploy-token entry was there. Exit codes: `0` ok, `1` a st
   - with `--public`, a setup token that may not read R2 buckets, the zone, its Worker routes
     or the Worker scripts (the line names the permission; see the keychain table);
   - a missing deploy-token keychain entry, or a deploy token that Cloudflare refuses when it
-    is asked about the app's Workers.
+    is asked about the app's Workers;
+  - a Worker whose serving version cannot be told from the placeholder, now or by waiting
+    ([the rules](#workers-exist-before-their-first-deploy)).
 - **Reported but left alone (`!` or `·`):**
   - a policy whose emails differ from the config;
   - an exact-match Access app that is not attached to the policy;
