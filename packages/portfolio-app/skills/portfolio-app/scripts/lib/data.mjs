@@ -10,9 +10,9 @@
 //   3. print the Time Travel bookmark (the point to restore to; none for a copy that lacks a
 //      declared contact column, which may hold addresses not replaced yet), then
 //      `wrangler d1 migrations apply`
-//   4. pre-prod only: replace and prove the declared contact columns the seed did not find,
-//      check that those it proved still hold only placeholders and the owner's address, and
-//      scan every other column for an address, as the seed does; also when a migration
+//   4. pre-prod only: replace the declared contact columns the seed did not find, redact the
+//      declared free-text columns, scan every column but the contact columns for an address,
+//      as the seed does, and prove the contact columns; also when a migration
 //      failed, since one before it may have been applied (unless the seed did not find a
 //      declared column: then a failed migration empties the database at once)
 //   5. `PRAGMA foreign_key_check` must come back empty; it runs when nothing was pending too,
@@ -25,8 +25,9 @@
 //   export prod → put the dump in an order D1 can import (dump.mjs) → drop everything in the
 //   twin → import the dump → replace other people's addresses in the app's contact columns and
 //   prove it (contacts.mjs) → check the copy → run the app's `preprod/after-seed.sql` if it
-//   has one, and prove the contact columns again → scan every other column for an email
-//   address (`scanContacts`) → delete the dump.
+//   has one → redact the declared free-text columns and scan every column but the contact
+//   columns for an email address (`redactAndScan`) → prove the contact columns again, if
+//   after-seed.sql or a redaction ran → delete the dump.
 // The check: the twin has as many tables as the dump creates, each with as many rows as the
 // dump inserts, and `PRAGMA foreign_key_check` is empty. It runs before after-seed.sql, which
 // may delete rows.
@@ -36,10 +37,12 @@
 // goes on, since it applies the pending migrations and then replaces and proves that column in
 // the same run; if anything fails before that, it empties the twin. For those two steps seed
 // prints one yes/no line per column and nothing else: no count, no value.
-// The scan comes last, on the copy as the seed leaves it, so that rows `after-seed.sql`
+// The scan comes after all that writes, on the copy as the seed leaves it, so that rows `after-seed.sql`
 // deletes are not held against the app and rows it adds are looked at. It reads every row of
-// every table once. An address in a column the declaration does not name fails the seed, and
-// the message names the table and the column and nothing else.
+// every table once. An address in any of them fails the seed, a free-text column
+// included, and the message names the table and the column and nothing else. An app's triggers
+// fire on the redaction, and may write into any table, so the contact columns, which the scan
+// leaves out, are proved after it.
 // The dump carries prod's migrations table, so afterwards the twin is at exactly prod's
 // schema level (wrangler 4.152.0, local databases; test/fixtures/wrangler-d1-lab.json).
 // The dump holds real rows and may pass through a public CI log, so seed prints table and
@@ -59,7 +62,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { d1Bookmark, getD1 } from "./cloudflare.mjs";
 import { databasesOf } from "./configs.mjs";
-import { CONTACTS_FILE, OWNER_EMAIL_HOW, SCAN_READ_SQL, SCAN_TABLE, columnKey, columnLabel, entriesFor, foldName, freeTextFor, placeholderFormSql, proofSql, provesPlaceholders, rewriteSql, scanFileSql } from "./contacts.mjs";
+import { CONTACTS_FILE, OWNER_EMAIL_HOW, SCAN_READ_SQL, SCAN_TABLE, columnKey, columnLabel, entriesFor, foldName, freeTextFor, placeholderFormSql, proofSql, provesPlaceholders, rewriteSql, scanFileSql, scanParts } from "./contacts.mjs";
 import { dependenciesFirst, fold, orderDump, referencedTables } from "./dump.mjs";
 import { PREPROD, PRODUCTION, twinName } from "./env.mjs";
 import { D1_PLACEHOLDERS } from "./wrangler-config.mjs";
@@ -325,11 +328,12 @@ function proveContacts(ctx, configPath, database, present, sqlOf) {
 const isVirtual = (object) => /^\s*CREATE\s+VIRTUAL\s+TABLE\b/i.test(object.sql ?? "");
 
 /**
- * Scans every column of a pre-prod database that the declaration of `source`, its live one,
- * does not name as a contact column, for a value shaped like an email address that is neither
- * the owner's nor a placeholder (contacts.mjs says what that is, exactly). Returns the lines
- * for the log. Throws when a column the declaration does not name holds one: the message
- * names table and column, never a value, a row or how many.
+ * Redacts the free-text columns that the declaration of `source`, the live database, names, then
+ * scans every column of the pre-prod one that is not a declared contact column for a value
+ * shaped like an email address that is neither the owner's nor a placeholder (contacts.mjs says
+ * what that is, exactly). Returns the lines for the log. Throws when a column holds one,
+ * declared free text or not: the message names table and column, never a value, a row or how
+ * many.
  *
  * Which columns. Every column of every table the app owns, whatever type it declares: in
  * SQLite a declared type is an affinity, so a column declared INTEGER stores `ada@example.com`
@@ -343,16 +347,14 @@ const isVirtual = (object) => /^\s*CREATE\s+VIRTUAL\s+TABLE\b/i.test(object.sql 
  * their own names; SQLite's and Cloudflare's own tables (`sqlite_…`, `_cf_…`), which the copy
  * does not carry. A WITHOUT ROWID table is scanned like any other.
  *
- * One pass for each table: one statement reads its rows once for all its columns. The
- * statements name the owner's address, so they go in a file of their own, as the rewrite
- * does, written outside the checkout and deleted at once; the file leaves one row for each
- * table in a table of the twin that the next query reads and drops, and that row holds the
- * table's name and a 0 or 1 for each column.
- *
- * A declared free-text column is scanned too. It never fails the run: the log says whether
- * it holds an address, yes or no, and no more than that, since the log may be public.
+ * One statement reads the rows of a table once for up to `SCAN_COLUMNS` of its columns; a
+ * wider table takes several. The redaction's statements stand before them in the same file. All
+ * name the owner's address, so they go in a file of their own, as the rewrite does, written
+ * outside the checkout and deleted at once; the file leaves one row for each scan statement in
+ * a table of the twin that the next query reads and drops, and that row holds the table's name,
+ * the part of it that was scanned and a 0 or 1 for each column.
  */
-function scanContacts(ctx, configPath, database, source) {
+function redactAndScan(ctx, configPath, database, source) {
   const { listed, owner } = ctx.contacts;
   const replaced = new Set(entriesFor(listed, source).map(columnKey));
   const freeText = freeTextFor(listed, source);
@@ -365,40 +367,40 @@ function scanContacts(ctx, configPath, database, source) {
   // A declared contact column was replaced and proved just now, strictly; the scan is for the rest.
   const plan = columnsOf.map(({ table, columns }) => ({ table, columns: columns.filter((column) => !replaced.has(columnKey({ table, column }))) })).filter(({ columns }) => columns.length > 0);
 
-  const found = new Set();
-  if (plan.length > 0) {
+  const parts = scanParts(plan);
+  const declaredText = new Set(freeText.map(columnKey));
+  const toRedact = plan.map(({ table, columns }) => ({ table, columns: columns.filter((column) => declaredText.has(columnKey({ table, column }))) })).filter(({ columns }) => columns.length > 0);
+
+  const found = [];
+  if (parts.length > 0) {
     const scratch = mkdtempSync(join(tmpdir(), "portfolio-app-scan-"));
     try {
       const file = join(scratch, "scan.sql");
-      writeFileSync(file, scanFileSql(plan, owner), { mode: 0o600 });
+      writeFileSync(file, scanFileSql(parts, owner, toRedact), { mode: 0o600 });
       const res = wrangler(ctx, configPath, PREPROD, ["d1", "execute", database, "--yes", "--file", file]);
-      if (res.code !== 0) throw wranglerFailed(ctx, `scanning the columns of "${database}" for email addresses failed`, res);
+      if (res.code !== 0) throw wranglerFailed(ctx, `${toRedact.length > 0 ? "redacting the free-text columns and " : ""}scanning the columns of "${database}" for email addresses failed`, res);
     } finally {
       rmSync(scratch, { recursive: true, force: true });
     }
-    const [answers] = querySets(ctx, configPath, PREPROD, database, SCAN_READ_SQL, { quiet: true });
-    const flagsOf = new Map((answers ?? []).map((row) => [row.name, String(row.flags)]));
-    for (const { table, columns } of plan) {
-      const flags = flagsOf.get(table);
-      // No answer is not "no address": a table the scan did not report on fails the run.
-      if (flagsOf.size !== plan.length || flags === undefined || flags.length !== columns.length || /[^01]/.test(flags)) throw new Error(`the scan of "${database}" for email addresses did not answer for every table and column`);
-      columns.forEach((column, i) => flags[i] === "1" && found.add(columnKey({ table, column })));
+    const [answers = []] = querySets(ctx, configPath, PREPROD, database, SCAN_READ_SQL, { quiet: true });
+    for (const { table, part, columns } of parts) {
+      const flags = String(answers.find((row) => row.name === table && row.part === part)?.flags ?? "");
+      // No answer is not "no address": a table, or a part of one, the scan did not report on fails the run.
+      if (answers.length !== parts.length || flags.length !== columns.length || /[^01]/.test(flags)) throw new Error(`the scan of "${database}" for email addresses did not answer for every table and column`);
+      found.push(...columns.filter((_, i) => flags[i] === "1").map((column) => ({ table, column })));
     }
   }
 
-  const exists = new Set(columnsOf.flatMap(({ table, columns }) => columns.map((column) => columnKey({ table, column }))));
-  const excused = new Set(freeText.map(columnKey));
-  const stray = plan.flatMap(({ table, columns }) => columns.map((column) => ({ table, column }))).filter((column) => found.has(columnKey(column)) && !excused.has(columnKey(column)));
+  const whose = owner ? "neither the owner's nor a placeholder" : `not a placeholder (the owner's address did not reach this run, so the owner's own counts as anyone's: ${OWNER_EMAIL_HOW})`;
+  const stray = found.filter((column) => !declaredText.has(columnKey(column)));
   if (stray.length > 0) {
-    const whose = owner ? "neither the owner's nor a placeholder" : `not a placeholder (the owner's address did not reach this run, so the owner's own counts as anyone's: ${OWNER_EMAIL_HOW})`;
-    throw new Error(`${CONTACTS_FILE} does not name ${labels(stray)}, and in "${database}" a value there is shaped like an email address that is ${whose}: declare each in ${CONTACTS_FILE}, as a contact column ({ "table", "column", "id" }) so that it is replaced, or, when it is free text in which people may have written an address, as { "table", "column", "freeText": "<the reason>" }`);
+    throw new Error(`${CONTACTS_FILE} does not name ${labels(stray)}, and in "${database}" a value there is shaped like an email address that is ${whose}: declare each in ${CONTACTS_FILE}, as a contact column ({ "table", "column", "id" }) so that the whole value is replaced, or, when it is free text in which people may have written an address, as { "table", "column", "freeText": "<the reason>" } so that the addresses inside it are`);
   }
+  if (found.length > 0) throw new Error(`${labels(found)}: declared free text and redacted, and in "${database}" a value there is still shaped like an email address that is ${whose}: a trigger of the app may have written it back`);
+  const stored = new Set(toRedact.flatMap(({ table, columns }) => columns.map((column) => columnKey({ table, column }))));
   return [
-    "contact columns: every other column scanned: no email address found",
-    ...freeText.map((entry) => {
-      if (!exists.has(columnKey(entry))) return `contact columns: ${columnLabel(entry)}: declared free text, and the copy has no such column: the entry excuses nothing here`;
-      return `contact columns: ${columnLabel(entry)}: declared free text: holds an email address: ${found.has(columnKey(entry)) ? "yes (warning: it is kept as copied)" : "no"}`;
-    }),
+    "contact columns: every other column scanned: no email address found but the owner's and placeholders",
+    ...freeText.filter((entry) => !stored.has(columnKey(entry))).map((entry) => `contact columns: ${columnLabel(entry)}: declared free text, and no table of the copy stores such a column: nothing to redact`),
   ];
 }
 
@@ -442,11 +444,13 @@ async function seedDatabase(ctx, configPath, { source, target }, cloneDir, { mig
       if (existsSync(afterSeed)) {
         const cleared = wrangler(ctx, configPath, PREPROD, ["d1", "execute", target.name, "--yes", "--file", afterSeed]);
         if (cleared.code !== 0) throw wranglerFailed(ctx, `${AFTER_SEED_FILE} failed on "${target.name}"`, cleared);
+      }
+      // On the copy as the seed leaves it: what after-seed.sql deleted is gone, what it added is looked at.
+      if (contact.lagging.length === 0) scan = redactAndScan(ctx, configPath, target.name, source.name);
+      if (existsSync(afterSeed) || freeTextFor(ctx.contacts.listed, source.name).length > 0) {
         counts = tableCounts(ctx, configPath, PREPROD, target.name, { quiet: true });
         contact.lines = proveContacts(ctx, configPath, target.name, contact.present, proofSql);
       }
-      // Last, on the copy as the seed leaves it: what after-seed.sql deleted is gone, what it added is looked at.
-      if (contact.lagging.length === 0) scan = scanContacts(ctx, configPath, target.name, source.name);
     });
   } finally {
     rmSync(scratch, { recursive: true, force: true });
@@ -466,18 +470,20 @@ async function seedDatabase(ctx, configPath, { source, target }, cloneDir, { mig
  * in `missingAtSeed`, which the seed did not find, are replaced and proved now, as a seed does
  * it, and must exist. Those the seed proved are checked without their id column, as far as they
  * still exist: every value is a placeholder or the owner's address, so a migration that wrote
- * another address into one fails. Then every other column is scanned, as at the end of a seed,
- * so a migration that wrote an address into a column the declaration does not name fails too.
+ * another address into one fails. Before those proofs the free-text columns are redacted and
+ * every other column is scanned, as at the end of a seed, so a migration that wrote an address
+ * into a column the declaration does not name fails too.
  * If this throws, the caller empties the database.
  */
 function contactsAfterMigration(ctx, configPath, { source, target }, missingAtSeed) {
-  const { lines, lagging } = replaceContacts(ctx, configPath, target.name, missingAtSeed);
+  const { present, lagging } = replaceContacts(ctx, configPath, target.name, missingAtSeed);
   if (lagging.length > 0) throw new Error(`${CONTACTS_FILE} names ${labels(lagging)}, which "${target.name}" had neither before nor after the migrations: ${FIX_DECLARATION}`);
   const provedAtSeed = entriesFor(ctx.contacts.listed, source.name).filter((entry) => !missingAtSeed.includes(entry));
   const has = readColumns(ctx, configPath, target.name, provedAtSeed);
   const still = provedAtSeed.filter((entry) => has(entry, entry.column));
-  const proved = [...proveContacts(ctx, configPath, target.name, still, placeholderFormSql), ...lines];
-  for (const line of [...proved, ...scanContacts(ctx, configPath, target.name, source.name)]) ctx.log(`  after the migration, ${line}`);
+  const scanned = redactAndScan(ctx, configPath, target.name, source.name);
+  const proved = [...proveContacts(ctx, configPath, target.name, still, placeholderFormSql), ...proveContacts(ctx, configPath, target.name, present, proofSql)];
+  for (const line of [...proved, ...scanned]) ctx.log(`  after the migration, ${line}`);
 }
 
 /** Fails on any row of `PRAGMA foreign_key_check`; `state` says what is true of the migrations by then. */

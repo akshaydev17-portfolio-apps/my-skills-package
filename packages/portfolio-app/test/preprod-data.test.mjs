@@ -84,7 +84,7 @@ function wranglerStub(dbs, { files, failImport = false, failAfterSeed = false, f
       // The scan's file: one statement for each table, which leaves that table's row of the answer.
       if (file.endsWith("scan.sql")) {
         if (failScan) return { code: 1, stdout: "", stderr: "✘ [ERROR] no such column: v: SQLITE_ERROR" };
-        db.scan = [...readFileSync(file, "utf8").matchAll(/^INSERT INTO "_portfolio_app_contact_scan" \(name, flags\) SELECT '([^']+)', /gm)].map(([, name]) => name);
+        db.scan = [...readFileSync(file, "utf8").matchAll(/^INSERT INTO "_portfolio_app_contact_scan" \(name, part, flags\) SELECT '([^']+)', 0, /gm)].map(([, name]) => name);
         return { code: 0, stdout: lab.executeFile.stdout, stderr: "" };
       }
       // An import that fails may quote the statement it failed on: that is a row of real data.
@@ -118,7 +118,7 @@ function wranglerStub(dbs, { files, failImport = false, failAfterSeed = false, f
       }
       // Every table of the stub has the one column `v`, and none of its rows holds an address.
       if (/^PRAGMA table_xinfo\(/.test(sql)) return jsonAnswer(...sql.split("; ").map(() => [{ cid: 0, name: "v", type: "", notnull: 0, dflt_value: null, pk: 0, hidden: 0 }]));
-      if (sql === 'SELECT name, flags FROM "_portfolio_app_contact_scan"; DROP TABLE "_portfolio_app_contact_scan"') return jsonAnswer((db.scan ?? []).map((name) => ({ name, flags: "0" })), []);
+      if (sql === 'SELECT name, part, flags FROM "_portfolio_app_contact_scan"; DROP TABLE "_portfolio_app_contact_scan"') return jsonAnswer((db.scan ?? []).map((name) => ({ name, part: 0, flags: "0" })), []);
       if (sql === "PRAGMA foreign_key_check") return jsonAnswer(typeof violations === "function" ? violations(checks++) : violations);
     }
     return { code: 1, stdout: "", stderr: `unexpected wrangler call: ${args.join(" ")}` };
@@ -337,14 +337,14 @@ test("seed replaces the twin with a copy of prod, runs after-seed.sql, prints co
   assert.equal(r.code, 0, r.out);
   const twin = "demo-preprod [env preprod]";
   assert.deepEqual(d1(sc.ran), ["export demo", `sql ${twin}`, `sql ${twin}`, `file ${twin}`, `sql ${twin}`, `sql ${twin}`, `sql ${twin}`, `file ${twin}`, `sql ${twin}`, `sql ${twin}`,
-    `sql ${twin}`, `sql ${twin}`, `file ${twin}`, `sql ${twin}`], "the scan for addresses is the last thing: the tables, their columns, the scan's file, its answer");
+    `file ${twin}`, `sql ${twin}`, `sql ${twin}`, `sql ${twin}`], "after after-seed.sql comes the scan (the tables, their columns, the scan's file, its answer), then the counts to print");
   const sqlOf = (call) => call.args[call.args.indexOf("--command") + 1];
   const fileOf = (call) => call.args[call.args.indexOf("--file") + 1];
-  assert.equal(sqlOf(sc.ran[11]), 'PRAGMA table_xinfo("d1_migrations"); PRAGMA table_xinfo("people")', "every table the copy has, and no view");
-  assert.ok(fileOf(sc.ran[12]).endsWith("scan.sql") && !existsSync(fileOf(sc.ran[12])) && !fileOf(sc.ran[12]).startsWith(sc.cloneDir), "the scan's file is outside the checkout and is deleted");
+  assert.equal(sqlOf(sc.ran[9]), 'PRAGMA table_xinfo("d1_migrations"); PRAGMA table_xinfo("people")', "every table the copy has, and no view");
+  assert.ok(fileOf(sc.ran[10]).endsWith("scan.sql") && !existsSync(fileOf(sc.ran[10])) && !fileOf(sc.ran[10]).startsWith(sc.cloneDir), "the scan's file is outside the checkout and is deleted");
   assert.deepEqual(sc.dbs["demo-preprod"].scan, ["d1_migrations", "people"], "one statement for each table: its rows are read once");
-  assert.equal(sqlOf(sc.ran[13]), 'SELECT name, flags FROM "_portfolio_app_contact_scan"; DROP TABLE "_portfolio_app_contact_scan"', "the answer is read and its table dropped");
-  assert.match(r.out, /^  contact columns: none declared for "demo" in preprod\/contact-columns\.json\n  contact columns: every other column scanned: no email address found$/m);
+  assert.equal(sqlOf(sc.ran[11]), 'SELECT name, part, flags FROM "_portfolio_app_contact_scan"; DROP TABLE "_portfolio_app_contact_scan"', "the answer is read and its table dropped");
+  assert.match(r.out, /^  contact columns: none declared for "demo" in preprod\/contact-columns\.json\n  contact columns: every other column scanned: no email address found but the owner's and placeholders$/m);
   assert.equal(sqlOf(sc.ran[2]), 'PRAGMA defer_foreign_keys = on; DROP TABLE IF EXISTS "old"; DROP VIEW IF EXISTS "old_view"');
   assert.equal(sqlOf(sc.ran[5]), countSql(["d1_migrations", "people"]), "the copy is counted");
   assert.equal(sqlOf(sc.ran[6]), "PRAGMA foreign_key_check", "and checked, before after-seed.sql changes it");

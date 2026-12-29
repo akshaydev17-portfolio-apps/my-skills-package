@@ -145,8 +145,8 @@ async function planR2({ cf }, { file, config }, known) {
 }
 
 /**
- * The secret a seed reads the owner's address from. Planned for an app that declares contact
- * columns; the plan says where the value comes from and never the value. A repo with a database
+ * The secret a seed reads the owner's address from. Planned for an app that declares a
+ * column, contact or free text; the plan says where the value comes from and never the value. A repo with a database
  * and no declaration is told that `check-env` and `seed` refuse it, which is theirs to enforce.
  */
 function planOwnerEmail({ present, cloneDir, configs, config }, line) {
@@ -156,7 +156,7 @@ function planOwnerEmail({ present, cloneDir, configs, config }, line) {
   if (!declaresColumns(listed)) return [];
   if (present.includes(OWNER_EMAIL_SECRET)) return [line("gh-secret", "ok", `secret ${OWNER_EMAIL_SECRET} is set`, { name: OWNER_EMAIL_SECRET })];
   const owner = ownerAddress(config);
-  if (owner.problem) return [line("gh-secret", "conflict", `${OWNER_EMAIL_SECRET} cannot be set (${CONTACTS_FILE} declares contact columns, so a seed needs the owner's address): ${owner.problem}`)];
+  if (owner.problem) return [line("gh-secret", "conflict", `${OWNER_EMAIL_SECRET} cannot be set (${CONTACTS_FILE} declares columns whose addresses are replaced, so a seed needs the owner's address): ${owner.problem}`)];
   return [line("gh-secret", "create", `set secret ${OWNER_EMAIL_SECRET} from ${owner.source}: the one address a seed leaves as it is`, { name: OWNER_EMAIL_SECRET, ownerEmail: true })];
 }
 
