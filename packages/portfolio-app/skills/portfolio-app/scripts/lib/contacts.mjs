@@ -1,12 +1,13 @@
 // Contact columns: in a pre-prod copy, nobody's stored email address but the owner's.
 //
 // A seed copies live rows, and four of the apps store other people's addresses. So after
-// every copy, in every app, each column the app has declared as holding an address is
+// every copy, in every app, each contact column the app has declared is
 // rewritten: a row whose value is the owner's address keeps it, so the owner signed in on
 // pre-prod sees their own data; every other row gets `user-<id>@preprod.invalid`, built from
 // that row's id column. `.invalid` is reserved (RFC 2606) and can never be delivered to. A
 // placeholder is unique where the id is, so a UNIQUE constraint on the column keeps holding.
-// Names, times and every other column stay as copied.
+// An address inside a column declared as free text is replaced in place (below). Names, times
+// and every other column stay as copied.
 //
 // The declaration is `preprod/contact-columns.json` in the app's repo, beside the two other
 // files the tool reads from there (`preprod/after-seed.sql`, `preprod/secrets.json`): it is in

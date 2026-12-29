@@ -14,8 +14,8 @@
 //   GitHub    the `preprod` environment, the two deploy credentials, and the service token's
 //             two values when the keychain holds them; with --access-vars, ACCESS_AUD (the
 //             whole-host app's) and ACCESS_TEAM_DOMAIN, in `preprod` only; for an app that
-//             declares contact columns, PREPROD_OWNER_EMAIL, the one address a seed leaves as
-//             it is (contacts.mjs), taken from the config and never printed
+//             declares a column, contact or free text, PREPROD_OWNER_EMAIL, the one address a
+//             seed leaves as it is (contacts.mjs), taken from the config and never printed
 //   secrets   the Worker secrets the app lists in `preprod/secrets.json`
 //
 // Every name is derived from the live one (see env.mjs) and the plan prints only the

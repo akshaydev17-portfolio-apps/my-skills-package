@@ -673,8 +673,8 @@ config schema of two wrangler releases.
 
 **Every database says which of its columns hold a person's email address.** A seed copies live
 rows into pre-prod, so `check-env` also refuses a repo whose configs bind a D1 database unless
-`preprod/contact-columns.json` has an entry for it: the list of its contact columns, or an empty
-list for a database that stores no address
+`preprod/contact-columns.json` has an entry for it: the list of its contact columns and
+free-text columns, or an empty list for a database that stores no address
 ([Contact columns](#contact-columns-no-address-but-the-owners-in-the-copy)). The tool cannot
 know whether an app stores addresses, so a missing file or a missing entry is never read as
 "none": only the explicit empty list passes. This reads files only and runs with `--files-only`
@@ -749,7 +749,7 @@ wrong id pasted into `env.preprod` stops there, not at a dropped table.
    `wrangler d1 migrations apply`;
 4. in `preprod`, [proves the declared contact columns](#contact-columns-no-address-but-the-owners-in-the-copy)
    after the migrations, redacts the free-text columns and scans every other column for an email
-   address, also when a migration failed, since one before it may have been applied; if either fails, the database
+   address, also when a migration failed, since one before it may have been applied; if any of these fails, the database
    is emptied. A failed migration empties it without that proof when the seed did not find a
    declared column;
 5. runs `PRAGMA foreign_key_check` and fails if it returns a row, saying that the migration
@@ -876,7 +876,7 @@ address, which stays: a seed without it is refused.
 
 **The rewrite** runs straight after the import, before the copy is checked and before
 `after-seed.sql`, inside the same failure envelope: if it fails, the twin is emptied. For each
-declared column:
+contact column:
 
 - a value that equals the owner's address stays exactly as stored;
 - every other value becomes `user-<id>@preprod.invalid`, from that row's `id` column;
@@ -891,7 +891,7 @@ such a column, and the seed with it. A trigger on a declared table would fire on
 change rows the copy must keep, so the triggers of those tables are dropped for the rewrite and
 created again, word for word, by the same file.
 
-**The proof** follows at once, and it is strict. For each declared column the seed asks the twin for the values
+**The proof** follows at once, and it is strict. For each contact column the seed asks the twin for the values
 that are not their own row's placeholder and compares them with the owner's address: the count
 of values that are neither must be 0, or the seed fails and the twin is emptied. When there is an
 `after-seed.sql` or a free-text entry, the proof runs once more after the scan, so a statement there that stores another
