@@ -4,13 +4,15 @@
 // leaves it: a note that is no longer served stays, marked withdrawn with when and why.
 //
 //   { version: 1, live: "<commit>",
-//     releases: [{ sha, at, version, version_at, notes: [{ note, at, withdrawn }] }],
+//     releases: [{ sha, at, version, version_at, notes: [{ note, at, withdrawn, versioned }] }],
 //     before: [{ note, at, withdrawn }] }
 //   withdrawn: null, or { at, why, entry, with: "rollback" | "note" }
 //
 // The first `version` is the document's format. A release's `version` is its own, "v1.0.0", with
-// `version_at`, when this environment first recorded it; a release recorded before the app had
-// versions has neither, and so has a pre-prod release whose version moved to a newer commit.
+// `version_at`, when it was recorded under it. In live that happens once. In pre-prod a version
+// is a preview label: `version_at` is its newest recording, and a release whose label went to
+// another commit has neither, like one recorded before the app had versions. `versioned` marks a
+// note that was recorded while its release had a version.
 // `before` holds the lines that belong to no release and no date: what changed before the first
 // version. It is absent until one is recorded.
 //
@@ -34,7 +36,7 @@ const versionsOf = (record) => record.releases.map((r) => r.version).filter(isVe
 /** The version `sha` was recorded with, or null. */
 export const versionOf = (record, sha) => record.releases.find((r) => r.sha === sha)?.version ?? null;
 /** The commit recorded with `version`, or null. */
-const holderOf = (record, version) => record.releases.find((r) => r.version === version)?.sha ?? null;
+export const holderOf = (record, version) => record.releases.find((r) => r.version === version)?.sha ?? null;
 /** The highest version the record holds, live or rolled back, or null. */
 export const lastVersion = (record) => versionsOf(record).at(-1) ?? null;
 /** The first version this environment ever recorded, or null while it has none. The lines from before versions are headed with it. */
@@ -51,45 +53,25 @@ export function recordProblem(record, { sha, rollback, where }) {
 }
 
 /**
- * Why a release of `sha` cannot be recorded under `version` (undefined when none was given), or
- * null when it can:
- *   - a release keeps the version it was first recorded with;
- *   - a new version is higher than every version the record holds, the rolled-back ones included;
- *   - once the record holds a version, every release recorded has one.
- * The one exception to the second is a preview that moves: see movesFrom.
+ * Why live's record could not hold `sha` as `version`, or null when it does or could. Live's
+ * record is the only authority on versions: a release keeps the version it was recorded with,
+ * and a new one is higher than every version live recorded, the rolled-back ones included.
  */
-export function versionProblem(record, { sha, version, where }) {
-  const own = versionOf(record, sha);
-  const last = lastVersion(record);
-  if (version === undefined) {
-    if (!own && last) return `${where} has recorded its releases by version since ${firstVersion(record)}, so a release needs one: --version vX.Y.Z, higher than ${last}`;
-    return null;
-  }
-  if (own) return own === version ? null : `${sha} is recorded in ${where} as ${own}, and a release keeps the version it was recorded with`;
-  if (last && compareVersions(version, last) <= 0) return `${version} is not higher than ${last}, the last version recorded in ${where}: a version is given once, and its tag cannot be moved`;
-  return null;
+export function versionProblem(live, { sha, version }) {
+  const own = versionOf(live, sha);
+  if (own) return own === version ? null : `${sha} is recorded in live as ${own}, and a release keeps the version it was recorded with`;
+  const last = lastVersion(live);
+  return last && compareVersions(version, last) <= 0 ? `${version} is not higher than ${last}, the last version recorded in live: a version is given once, and its tag cannot be moved` : null;
 }
 
 /**
- * The commit pre-prod's newest version would move from if `sha` were recorded under it, or null
- * when that is not what recording it does. Pre-prod's page is a preview: until live records the
- * version, a newer commit may take it over. Whether live has is for the caller to ask.
+ * `release` without its version. The notes recorded while it had one are withdrawn for good,
+ * those a rollback had withdrawn included; its notes from before versions stay. Each note that
+ * was served until now is added to `withdrawn`.
  */
-export function movesFrom(record, { sha, version }) {
-  if (version === undefined || version !== lastVersion(record) || versionOf(record, sha)) return null;
-  const from = holderOf(record, version);
-  const position = positionOf(record, sha);
-  return position === -1 || position > positionOf(record, from) ? from : null;
-}
-
-/**
- * `release` without its version. The notes recorded under it are withdrawn for good, those a
- * rollback had withdrawn included; notes from before it had the version stay. Each note that was
- * served until now is added to `withdrawn`.
- */
-function withoutVersion({ version: _version, version_at: since, ...release }, { withdrawn, ...how }) {
+function withoutVersion({ version: _version, version_at: _at, ...release }, { withdrawn, ...how }) {
   return { ...release, notes: release.notes.map((n) => {
-    if (n.at < since || n.withdrawn?.with === "note") return n;
+    if (!n.versioned || n.withdrawn?.with === "note") return n;
     if (!n.withdrawn) withdrawn.push(n.note);
     return { ...n, withdrawn: { ...how, with: "note" } };
   }) };
@@ -99,8 +81,8 @@ function withoutVersion({ version: _version, version_at: since, ...release }, { 
  * The record once `sha` is live: `{ record, withdrawn, restored }`, the last two the notes that
  * stop and start being served. The notes of every later release are withdrawn. `sha`'s own notes
  * are served again if a rollback had withdrawn them, and `notes` are added to them. `version` is
- * given to a release that has none yet (versionProblem and movesFrom say when it may be), and
- * taken from the release that held it.
+ * the one it is recorded under now, from this moment on: it takes the place of the one `sha` had
+ * and is taken from any other release that held it. Without it `sha` keeps what it has.
  */
 export function goLive(record, { sha, notes = [], version, why, at, entry }) {
   const withdrawn = [];
@@ -124,7 +106,7 @@ export function goLive(record, { sha, notes = [], version, why, at, entry }) {
     });
     const fresh = notes.filter((note) => !own.some((n) => n.note === note && !n.withdrawn));
     const { notes: _held, ...rest } = release;
-    return { ...rest, ...(version && !release.version ? { version, version_at: at } : {}), notes: [...fresh.map((note) => ({ note, at, withdrawn: null })), ...own] };
+    return { ...rest, ...(version ? { version, version_at: at } : {}), notes: [...fresh.map((note) => ({ note, at, withdrawn: null, ...(version || release.version ? { versioned: true } : {}) })), ...own] };
   });
   return { record: { version: 1, live: sha, releases: next, ...(record.before ? { before: record.before } : {}) }, withdrawn, restored };
 }

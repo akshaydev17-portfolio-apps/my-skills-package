@@ -18,7 +18,7 @@
 //   - Every flip, release, rollback, recorded or withdrawn note and recorded check writes one log entry that is never changed afterwards.
 //   - The tool removes no switch. It lists the candidates; the owner decides.
 
-import { publicReleaseNotes, resolveFlags, retiredOn } from "../../reader/flags-provider.mjs";
+import { compareVersions, publicReleaseNotes, resolveFlags, retiredOn } from "../../reader/flags-provider.mjs";
 import { notRunning, runningVersion } from "./deploys.mjs";
 import { PREPROD, PRODUCTION } from "./env.mjs";
 import { bindingsOf } from "./configs.mjs";
@@ -266,9 +266,12 @@ export function nextState(state, changes, { at, entry }) {
  * `before`, and in the block from before the first version once there is.
  * `declaration` is the flags.json of the commit the environment runs, or null when that could
  * not be read or is not sound: then, of the features, only the lines of switches that are off go.
+ * `before` is headed by the first version live recorded. In pre-prod, where a version is a preview
+ * label, it is the lowest one the page has a line under, or the one now live: an abandoned label
+ * names nothing.
  * `refresh` re-reads each feature line's words from the declaration (a release does that).
  */
-export function nextNotes(notes, { declaration, state, changes = [], record, at, refresh = false }) {
+export function nextNotes(notes, { environment = PRODUCTION, declaration, state, changes = [], record, at, refresh = false }) {
   const date = at.slice(0, 10);
   const flags = declaration?.flags ?? {};
   const kept = retiredOn(declaration);
@@ -296,7 +299,8 @@ export function nextNotes(notes, { declaration, state, changes = [], record, at,
     .map(([name]) => under({ date: typeof state.flags[name].since === "string" ? state.flags[name].since.slice(0, 10) : date, kind: "feature", flag: name, note: flags[name].release_note }, current));
   // Newest first; lines of one day keep the order they were written in.
   const entries = [...noteLines(record), ...features, ...lines].map((e, i) => [e, i]).sort(([a, i], [b, j]) => b.date.localeCompare(a.date) || i - j).map(([e]) => e);
-  const first = firstVersion(record);
+  const shown = environment === PREPROD ? [...entries.map((e) => e.version), current].filter(Boolean).sort(compareVersions) : [];
+  const first = shown[0] ?? firstVersion(record);
   const before = first ? { version: first, notes: beforeLines(record) } : null;
   const changed = !isObject(notes) || JSON.stringify([entries, before]) !== JSON.stringify([stored, notes.before ?? null]);
   return { doc: { version: 1, updated: changed ? at : notes.updated ?? at, entries, ...(before ? { before } : {}) }, changed };
@@ -445,7 +449,7 @@ export function rollbackSwitchOffs(state, then, shown = new Set()) {
 
 /**
  * Writes one log entry of `kind` and what goes with it: the state after `changes`, the release
- * record and the release notes, in one request. Returns `{ entry, state }`. `declaration` is the
+ * record and the release notes, in one request. Returns `{ entry, state, notes }`. `declaration` is the
  * running commit's, or null when it could not be read or is not sound. `nextRecord`, given when
  * and by which entry, returns the record after this entry and the notes it withdrew and restored
  * (goLive, withdrawNote, addBefore). `logged` is what else the entry holds. `owed` marks a rollback whose
@@ -462,8 +466,9 @@ export async function writeEntry({ cf, randomBytes, now }, { store, environment,
   const pairs = [{ key: entryKey(id), value: entry }];
   if (changes.some((c) => !c.by_release)) pairs.push({ key: STATE_KEY, value: after });
   if (recorded) pairs.push({ key: RELEASES_KEY, value: recorded.record });
+  let noted = null;
   if (withNotes) {
-    const noted = nextNotes(notes, { declaration, state: after, changes, record: recorded?.record ?? record, at, refresh: kind === "release" || kind === "rollback" });
+    noted = nextNotes(notes, { environment, declaration, state: after, changes, record: recorded?.record ?? record, at, refresh: kind === "release" || kind === "rollback" });
     if (noted.changed) pairs.push({ key: NOTES_KEY, value: noted.doc });
   }
   if (also) pairs.push(...also(entry));
@@ -472,7 +477,7 @@ export async function writeEntry({ cf, randomBytes, now }, { store, environment,
   } catch (err) {
     throw permissionError(err, { token: DEPLOY_TOKEN, doing: `write to the switch store "${store.title}"` });
   }
-  return { entry, state: after };
+  return { entry, state: after, notes: noted?.doc ?? null };
 }
 
 /** A log entry as writeEntry would write it, not written: what a command prints when the store cannot take it. */

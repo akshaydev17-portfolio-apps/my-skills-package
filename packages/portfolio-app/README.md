@@ -1950,11 +1950,12 @@ version cut after `v6.0.0`
 ([The release record and the release-notes page](#the-release-record-and-the-release-notes-page)).
 By RELEASING.md's rule that is a major version, because a command refuses what it did not refuse
 before: once an environment has recorded a release with a version, `flags release` there refuses
-a commit that has no version when no `--version` is given. The new action (`release-tag`), the new command
+a commit that has no version when no `--version` is given, and on live it refuses a version
+that pre-prod does not hold that commit under. The new action (`release-tag`), the new command
 (`flags before-notes`) and the new flag (`--version`) would by themselves be a minor. The
 version's number is set when it is cut: `v7.0.0` if no other major change is cut before it.
 
-The refusal starts only when an environment records its first version, which is a step the
+The refusals start only when an environment records its first version, which is a step the
 operator takes on the owner's word. Until then nothing refuses or needs anything it did not
 before: `flags release` without `--version` records as on `v6.0.0`, the notes are served as the
 same document, and no action input is removed or renamed. An app that only changes its `uses:`
@@ -2553,16 +2554,25 @@ release fixes the number; the tool never picks one and never raises one. The rel
 keeps it on the release, and the page heads that release's notes with the version and the day
 that environment recorded it: `v1.0.0 · 30 December 2026`.
 
+**The rule.** Live's record is the only authority on versions; a version on pre-prod is a preview
+label. On live: strict, a commit gets one version once, each higher than the last, never moved.
+On pre-prod: a recording is accepted whenever its version is higher than live's highest (or is
+exactly the version live already holds for that same commit); pre-prod's own earlier labels never
+block it, so a preview may move to a newer commit and a commit may be given a different number,
+and the newest recording wins for what the page shows. The tag step and the production recording
+key on live only, with one cross-check: pre-prod must be showing that commit under that version
+at release time, so the owner released what he read.
+
 `flags release` refuses these, and writes nothing:
 
-| refused | why |
-|---|---|
-| a `--version` that is not `vX.Y.Z` (exit 2, before anything is read) | one form, so a version, its tag and its heading are the same text |
-| a version that is not higher than every version that environment has recorded, the versions of releases that were rolled back included | a version is given once, and its tag cannot be moved. On pre-prod alone, [a preview may move](#a-preview-that-moves) |
-| on pre-prod, a version that is not higher than every version live has recorded, unless live recorded this same commit under it. This holds for every recording on pre-prod: a first one, a preview that moves, and a commit recorded again | live could not record the release under it. If live's record cannot be read, the command says so on a `!` line and records, except that a preview does not move |
-| another version for a commit that already has one | a release keeps the version it was first recorded with. Recorded again, with the same `--version` or with none, it is that version still |
-| a commit that has no version in the record and no `--version`, with notes or without, once that environment has recorded a version | a release also brings features' lines, so every release after the first version has one of its own to put them under |
-| a version for a commit that the other environment recorded under another version | one commit is one version, in pre-prod and in live. If the other environment's record cannot be read, the command says so on a `!` line and records |
+| refused | on | why |
+|---|---|---|
+| a `--version` that is not `vX.Y.Z` (exit 2, before anything is read) | both | one form, so a version, its tag and its heading are the same text |
+| a version that is not higher than every version live has recorded, the versions of releases that were rolled back included, unless live holds it for this same commit | both | a version is given once, and its tag cannot be moved |
+| another version for a commit live has recorded under one | both | a release keeps the version it was recorded with. Recorded again on live, with the same `--version` or with none, it is that version still |
+| a version pre-prod's record does not hold this commit under now | live | the owner released what he read. Record it on pre-prod first |
+| a commit that has no version in that environment's record and no `--version`, with notes or without, once that environment has recorded a version | both | a release also brings features' lines, so every release after the first version has one of its own to put them under |
+| a version, when live's record cannot be read; on live, also when pre-prod's cannot | both | the check is the rule. The message names the record. A store that does not exist, and that no Worker config binds, holds no versions |
 
 Until an environment records its first version, none of this applies: a release is recorded
 without `--version` as before, and its notes are shown under the day they were recorded.
@@ -2574,20 +2584,24 @@ environment heads the block with the day it recorded the version itself, so pre-
 the day of the preview and live's the day the release was recorded.
 
 <a id="a-preview-that-moves"></a>
-**A preview that moves.** If the owner asks for a fix after reading pre-prod's page, the commit
-with the fix is recorded there under the same version:
-`flags release --env preprod --sha <the new commit> --version v1.0.0 --note "…"`. The newest
-version pre-prod has recorded moves to a newer commit in this way as long as it is
-higher than every version live has recorded, or live recorded that same new commit under it. A
-lower version never moves, and on live no version ever does. In the same write:
+**A preview that changes.** Until live has recorded the release, pre-prod's label is whatever was
+recorded last, with the same command: `flags release --env preprod --sha <commit> --version
+vX.Y.Z --note "…"`.
 
-- the older commit keeps its place in pre-prod's record, without a version;
-- the notes recorded on it under that version are withdrawn, and the command prints them. **Give
-  again, with `--note`, every line that still holds**: the new commit starts with none;
-- the version's day becomes the day it was recorded on the new commit.
+- **A fix: the same version on a new commit.** The label moves. The older commit keeps its place
+  in pre-prod's record without a version, and the notes recorded on it under a version are
+  withdrawn in the same write and printed. **Give again, with `--note`, every line that still
+  holds**: the new commit starts with none.
+- **Another number for the same commit**, higher or lower, when the owner's word names one: the
+  commit is shown under the new number, its notes go with it, and the old number is gone.
+- **The label's day** is the day of its newest recording, a note added later included.
+- **A new commit under a new number** leaves the older preview on the page, under its own label.
+  Take its lines off with `flags withdraw-note --env preprod`, one by one; a label with no line
+  left has no block. The command withdraws a line wherever it stands, so if the new preview has
+  the same line, give it again afterwards with `--note`.
 
-If live's record cannot be read, the move is refused. Pre-prod sees only what live has
-*recorded*: once a release has run, record it on live before pre-prod records another commit.
+Pre-prod sees only what live has *recorded*: once a release has run, record it on live before
+pre-prod records another commit.
 
 **The tag.** The app's release workflow creates the tag `vX.Y.Z` on the app's repository, at the
 released commit, as its last step:
@@ -2618,10 +2632,11 @@ It makes one annotated tag and pushes that one ref, without force. It refuses, a
 unless all of these hold:
 
 - every live Worker runs the commit: a release is tagged after it has finished;
-- a release record of the app holds the commit under exactly that version. That is pre-prod's
-  record, written before the release as above, or live's. A record that holds the commit under
-  another version refuses, and so does a version live's record could not take (one that is not
-  higher than the last version live recorded);
+- live's release record holds the commit under exactly that version, or could take it: it does not
+  hold the commit under another version, and the version is higher than every version live
+  recorded;
+- pre-prod's release record holds the commit under that version now;
+- both records can be read;
 - the commit is a commit of `origin/main`;
 - the remote has no tag of that name on another commit, and the clone has none that the remote
   lacks.
@@ -2650,8 +2665,8 @@ this tool. Without `--apply` the command prints what it would do; the action alw
   without `--version`, and its notes are served again.
 
 **A withdrawn note and versions.** `flags withdraw-note` takes one line away. It never changes a
-version and never frees one: a version whose every line was withdrawn has no block, and is still
-taken.
+version and never frees one: a version whose every line was withdrawn has no block, and on live
+it is still taken.
 
 #### What came before versions
 
@@ -2663,7 +2678,9 @@ Lines for what changed before the app had versions. They belong to no release an
 page shows them as one block, last, headed `Before vX.Y.Z`, where `vX.Y.Z` is the first version
 that environment recorded. The heading is worked out from the record and never typed, so it
 cannot name a version that did not exist, and it stays the same when later versions are recorded
-and when a rollback goes back to or past the first one.
+and when a rollback goes back to or past the first one. On pre-prod, where a version is a preview
+label, it is the lowest one the page has a line under, or the one of the commit recorded last, so
+an abandoned number does not name the block.
 
 - **In live it needs `--word`**, the owner's words for these lines, like a release's notes. In
   pre-prod it needs none.
@@ -2795,9 +2812,10 @@ portfolio-app flags notes --env preprod
 
 The owner reads pre-prod's page: `v1.0.0 · <today>` with its line, then `Before v1.0.0` with the
 others. If the owner wants a fix first, run the second command again for the new commit pre-prod
-runs, with the same version and every line that still holds
-([a preview that moves](#a-preview-that-moves)); `before-notes` is not run again. On the owner's
-word for the release, which names the version:
+runs, with the same version and every line that still holds; `before-notes` is not run again. If
+the owner's word names another version, run it again for the same commit with that `--version`
+([a preview that changes](#a-preview-that-moves)). On the owner's word for the release, with the
+version pre-prod now shows for that commit:
 
 ```sh
 gh workflow run release.yml -f sha=<commit> -f version=v1.0.0     # the app's release workflow; the input names are the app's
@@ -2817,10 +2835,18 @@ portfolio-app flags notes --env production
 `before-notes` goes first so that live's page gets both blocks in one write. Every later release
 is the two `flags release` lines and the workflow, with the next version.
 
-If the version was not recorded on pre-prod, the tag step refuses and the release itself has
-still run: record it on live with `flags release … --version`, then make the tag from the
-fleet's machine with `portfolio-app release-tag --sha <commit> --version vX.Y.Z --repo
-<owner/name> --clone <dir>`, read the plan, and `--apply`.
+If pre-prod's record did not hold the commit under that version, the tag step refuses and the
+release itself has still run. Live's `flags release` refuses for the same reason. Record it on
+pre-prod first, which needs pre-prod to still run that commit: `flags release --env preprod --sha
+<commit> --version vX.Y.Z …`. Then make the tag, by running the job again or from the fleet's
+machine with `portfolio-app release-tag --sha <commit> --version vX.Y.Z --repo <owner/name>
+--clone <dir>` (read the plan, then `--apply`), and record the release on live.
+
+If pre-prod has moved on to another commit, two things are left. Put pre-prod back on the released
+commit (`rollback --env preprod --to <commit> --apply`, while Cloudflare still has that version),
+and do the above. Or leave that release without a version: it stays live with no tag and no entry
+in live's record, and its notes go with the next release, which is previewed under its version
+first. No command records a version on live that pre-prod does not hold.
 
 ### What is not built yet
 

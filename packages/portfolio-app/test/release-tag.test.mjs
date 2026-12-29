@@ -89,8 +89,10 @@ function runs(world, environment, sha) {
   world.local.commits[sha] = flagsJson(DECLARED);
   world.site.workers[environment === "production" ? "demo" : "demo-preprod"] = worker([workerVersion(`v-${sha.slice(0, 7)}-${environment}`, sha)]);
 }
-const record = async (world, repo, environment, sha, version, extra = []) => {
-  const r = await tool(world, repo, ["flags", "release", "--env", environment, "--sha", sha, "--version", version, "--by", "first-mate", ...(environment === "production" ? ["--word", "release it"] : []), ...extra]);
+const attempt = (world, repo, environment, sha, version, extra = []) =>
+  tool(world, repo, ["flags", "release", "--env", environment, "--sha", sha, "--version", version, "--by", "first-mate", ...(environment === "production" ? ["--word", "release it"] : []), ...extra]);
+const record = async (...release) => {
+  const r = await attempt(...release);
   assert.equal(r.code, 0, r.out);
 };
 
@@ -104,7 +106,7 @@ test("release-tag creates the tag at the released commit once pre-prod has recor
   assert.equal(planned.code, 0, planned.out);
   assert.match(planned.out, /plan only; nothing changes without --apply/);
   assert.match(planned.out, new RegExp(`✓ live is running ${repo.third}`));
-  assert.match(planned.out, /✓ recorded as v1\.0\.0 in pre-prod$/m);
+  assert.match(planned.out, /✓ recorded as v1\.0\.0 in pre-prod, and live's record holds it so or can take it$/m);
   assert.match(planned.out, new RegExp(`\\+ create the tag v1\\.0\\.0 at ${repo.third} and push it to origin`));
   assert.deepEqual(originTags(repo), {});
   assert.equal(git(repo.clone, "tag", "--list"), "", "no tag was made in the clone either");
@@ -123,7 +125,7 @@ test("release-tag creates the tag at the released commit once pre-prod has recor
   assert.equal(stored(world, LIVE_STORE, "releases").releases[0].version, "v1.0.0");
   const again = await tag(world, repo, repo.third, "v1.0.0");
   assert.equal(again.code, 0, again.out);
-  assert.match(again.out, /✓ recorded as v1\.0\.0 in live and in pre-prod$/m);
+  assert.match(again.out, /✓ the tag v1\.0\.0 already names/);
 });
 
 /** What a visitor reads on an environment's page: `[heading, notes]` for each block. */
@@ -156,7 +158,7 @@ test("a first version previewed on one commit is released, tagged and recorded o
   runs(world, "production", a);
   const old = await tag(world, repo, a, "v1.0.0");
   assert.equal(old.code, 1, old.out);
-  assert.match(old.out, /✗ no release record holds/);
+  assert.match(old.out, /✗ pre-prod's release record does not hold/);
   assert.deepEqual(originTags(repo), {});
 
   // The release of B: the tag, made in the release job, then live's record.
@@ -171,14 +173,70 @@ test("a first version previewed on one commit is released, tagged and recorded o
   assert.deepEqual(originTags(repo), { "v1.0.0": b });
 });
 
-test("release-tag from the fleet's machine, after live alone recorded the version, creates the tag", async () => {
+test("a version live holds on another commit is not previewed; the commit goes out under a higher one", async () => {
+  const repo = repository();
+  const [a, b] = [repo.second, repo.third];
+  const world = appOn(a);
+  await record(world, repo, "preprod", a, "v1.0.0");
+  await record(world, repo, "production", a, "v1.0.0");
+  runs(world, "preprod", b);
+  const before = JSON.stringify(world.site.kv.values);
+  const refusal = await attempt(world, repo, "preprod", b, "v1.0.0");
+  assert.equal(refusal.code, 1, refusal.out);
+  assert.match(refusal.out, /✗ v1\.0\.0 is not higher than v1\.0\.0, the last version recorded in live/);
+  assert.equal(JSON.stringify(world.site.kv.values), before);
+
+  await record(world, repo, "preprod", b, "v1.1.0", ["--note", "From B."]);
+  runs(world, "production", b);
+  assert.equal((await tag(world, repo, b, "v1.0.0")).code, 1);
+  const done = await tag(world, repo, b, "v1.1.0");
+  assert.equal(done.code, 0, done.out);
+  await record(world, repo, "production", b, "v1.1.0", ["--note", "From B."]);
+  assert.deepEqual(originTags(repo), { "v1.1.0": b });
+  assert.deepEqual(await page(world, LIVE_STORE), [["v1.1.0 · 20 January 2027", ["From B."]]]);
+});
+
+for (const number of ["v2.0.0", "v1.0.1"]) {
+  test(`a commit previewed as v1.1.0 and released as ${number} is tagged and recorded under ${number} only`, async () => {
+    const repo = repository();
+    const [a, b] = [repo.second, repo.third];
+    const world = appOn(a);
+    await record(world, repo, "preprod", a, "v1.0.0");
+    await record(world, repo, "production", a, "v1.0.0");
+    runs(world, "preprod", b);
+    await record(world, repo, "preprod", b, "v1.1.0", ["--note", "From B."]);
+    await record(world, repo, "preprod", b, number);
+    assert.deepEqual(await page(world, PREPROD_STORE), [[`${number} · 20 January 2027`, ["From B."]]]);
+
+    runs(world, "production", b);
+    const old = await tag(world, repo, b, "v1.1.0");
+    assert.equal(old.code, 1, old.out);
+    assert.match(old.out, /✗ pre-prod's release record holds [0-9a-f]{40} as v\d\.0\.\d, not v1\.1\.0/);
+    assert.equal((await attempt(world, repo, "production", b, "v1.1.0")).code, 1);
+    assert.deepEqual(originTags(repo), {});
+    const done = await tag(world, repo, b, number);
+    assert.equal(done.code, 0, done.out);
+    await record(world, repo, "production", b, number, ["--note", "From B."]);
+    assert.deepEqual(originTags(repo), { [number]: b });
+    assert.deepEqual(await page(world, LIVE_STORE), [[`${number} · 20 January 2027`, ["From B."]]]);
+  });
+}
+
+test("release-tag refuses when either release record cannot be read, and names it", async () => {
   const repo = repository();
   const world = appOn(repo.third);
-  await record(world, repo, "production", repo.third, "v1.0.0", ["--note", "Added a release notes page."]);
-  const done = await tag(world, repo, repo.third, "v1.0.0");
-  assert.equal(done.code, 0, done.out);
-  assert.match(done.out, /✓ recorded as v1\.0\.0 in live$/m);
-  assert.deepEqual(originTags(repo), { "v1.0.0": repo.third });
+  await record(world, repo, "preprod", repo.third, "v1.0.0");
+  for (const [storeId, where] of [[LIVE_STORE, "live"], [PREPROD_STORE, "pre-prod"]]) {
+    const values = world.site.kv.values[storeId];
+    const kept = { ...values };
+    values.releases = JSON.stringify({ changed: "by hand" });
+    const r = await tag(world, repo, repo.third, "v1.0.0");
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, new RegExp(`✗ ${where}'s release record could not be read`));
+    assert.match(r.out, /no tag was created — refusing/);
+    world.site.kv.values[storeId] = kept;
+  }
+  assert.deepEqual(originTags(repo), {});
 });
 
 test("release-tag run again for the same commit leaves the tag as it is and passes", async () => {
@@ -194,12 +252,12 @@ test("release-tag run again for the same commit leaves the tag as it is and pass
   assert.equal(git(repo.origin, "rev-parse", "v1.0.0"), object, "the same tag object: it was not made again");
 });
 
-test("release-tag refuses a version that is not the recorded one, and one no record holds", async () => {
+test("release-tag refuses a version that is not the recorded one, and one pre-prod does not hold", async () => {
   const repo = repository();
   const world = appOn(repo.third);
   const none = await tag(world, repo, repo.third, "v1.0.0");
   assert.equal(none.code, 1, none.out);
-  assert.match(none.out, new RegExp(`✗ no release record holds ${repo.third} as v1\\.0\\.0\\. Record the version first, on pre-prod, .*flags release --env preprod --sha ${repo.third} --version v1\\.0\\.0`));
+  assert.match(none.out, new RegExp(`✗ pre-prod's release record does not hold ${repo.third} as v1\\.0\\.0\\. Record it on pre-prod first, .*flags release --env preprod --sha ${repo.third} --version v1\\.0\\.0`));
   assert.match(none.out, /no tag was created — refusing/);
 
   await record(world, repo, "preprod", repo.third, "v1.0.0");
@@ -224,12 +282,16 @@ test("release-tag refuses a version live's record could not take, though pre-pro
   const world = appOn(repo.second);
   // Pre-prod previews v1.5.0 on the next commit; live then records v2.0.0 on the one it runs.
   runs(world, "preprod", repo.third);
+  runs(world, "preprod", repo.second);
+  await record(world, repo, "preprod", repo.second, "v2.0.0");
+  runs(world, "preprod", repo.third);
   await record(world, repo, "preprod", repo.third, "v1.5.0");
+  runs(world, "production", repo.second);
   await record(world, repo, "production", repo.second, "v2.0.0");
   runs(world, "production", repo.third);
   const r = await tag(world, repo, repo.third, "v1.5.0");
   assert.equal(r.code, 1, r.out);
-  assert.match(r.out, /✗ v1\.5\.0 is not higher than v2\.0\.0, the last version recorded in live: .*, so live could not record this release under it/);
+  assert.match(r.out, /✗ v1\.5\.0 is not higher than v2\.0\.0, the last version recorded in live/);
   assert.deepEqual(originTags(repo), {});
 });
 

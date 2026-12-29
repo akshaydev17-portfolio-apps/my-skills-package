@@ -5,13 +5,13 @@
 # It is the last step of the app's release job, after the deploy is verified: it creates one tag
 # and pushes it without force. It never moves or deletes a tag.
 name: portfolio-app release-tag
-description: "Create the tag vX.Y.Z on the app's repository at the released commit, after the release succeeded. Refuses unless live runs the commit, the commit is on main and a release record of the app holds the commit under that version. A tag of that name on another commit is refused, never moved."
+description: "Create the tag vX.Y.Z on the app's repository at the released commit, after the release succeeded. Refuses unless live runs the commit, the commit is on main, live's release record holds the commit under that version or can take it, and pre-prod's holds it under that version now. A tag of that name on another commit is refused, never moved."
 inputs:
   sha:
     description: "The full commit sha that was released. Live must be running it."
     required: true
   version:
-    description: "The release's version, as vX.Y.Z: the one recorded for this commit with flags release --version."
+    description: "The release's version, as vX.Y.Z: the one pre-prod's release record holds this commit under (flags release --env preprod --version)."
     required: true
   repo:
     description: "owner/name of the app's repo, which names its switch stores."
