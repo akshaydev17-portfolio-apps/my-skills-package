@@ -12,9 +12,10 @@
 //      `wrangler d1 migrations apply`
 //   4. pre-prod only: replace the declared contact columns the seed did not find, redact the
 //      declared free-text columns, scan every column but the contact columns for an address,
-//      as the seed does, and prove the contact columns; also when a migration
+//      as the seed does (a column declared as not an address is held to its shape instead),
+//      and prove the contact columns; also when a migration
 //      failed, since one before it may have been applied (unless the seed did not find a
-//      declared column: then a failed migration empties the database at once)
+//      declared contact column: then a failed migration empties the database at once)
 //   5. `PRAGMA foreign_key_check` must come back empty; it runs when nothing was pending too,
 //      so re-running a step that failed on it fails again
 //   6. print which tables' row counts the migration changed: their names, never a count
@@ -34,7 +35,7 @@
 // may delete rows.
 // The contact columns come first of all, so the copy holds other people's addresses for as
 // short a time as a separate step allows. A seed copies prod's schema, and the declaration is
-// the repo's: a declared column the copy does not have fails a seed on its own. Only migrate
+// the repo's: a declared contact column the copy does not have fails a seed on its own. Only migrate
 // goes on, since it applies the pending migrations and then replaces and proves that column in
 // the same run; if anything fails before that, it empties the twin. For those two steps seed
 // prints one yes/no line per column and nothing else: no count, no value. For the check it
@@ -45,6 +46,9 @@
 // included, and the message names the table and the column and nothing else. An app's triggers
 // fire on the redaction, and may write into any table, so the contact columns, which the scan
 // leaves out, are proved after it.
+// A column declared as holding an `@` and no address (`notAddress`) is kept as copied, and the
+// same scan holds each of its values to the declared shape (contacts.mjs, "the shape"); the seed
+// prints one yes line for it, or that no table of the copy stores such a column.
 // The dump carries prod's migrations table, so afterwards the twin is at exactly prod's
 // schema level (wrangler 4.152.0, local databases; test/fixtures/wrangler-d1-lab.json).
 //
@@ -72,7 +76,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { d1Bookmark, getD1 } from "./cloudflare.mjs";
 import { databasesOf } from "./configs.mjs";
-import { CONTACTS_FILE, OWNER_EMAIL_HOW, SCAN_READ_SQL, SCAN_TABLE, columnKey, columnLabel, entriesFor, foldName, freeTextFor, placeholderFormSql, proofSql, provesPlaceholders, rewriteSql, scanFileSql, scanParts } from "./contacts.mjs";
+import { CONTACTS_FILE, OWNER_EMAIL_HOW, SCAN_READ_SQL, SCAN_TABLE, columnKey, columnLabel, entriesFor, foldName, freeTextFor, notAddressFor, placeholderFormSql, proofSql, provesPlaceholders, rewriteSql, scanFileSql, scanParts } from "./contacts.mjs";
 import { dependenciesFirst, fold, orderDump, referencedTables } from "./dump.mjs";
 import { PREPROD, PRODUCTION, twinName } from "./env.mjs";
 import { D1_PLACEHOLDERS } from "./wrangler-config.mjs";
@@ -333,7 +337,7 @@ function readColumns(ctx, configPath, database, entries) {
   };
 }
 
-/** Throws when an entry declared for `source`, of either kind, names a generated column of the pre-prod database: no UPDATE can clean it. */
+/** Throws when an entry declared for `source`, a contact column or free text, names a generated column of the pre-prod database: no UPDATE can clean it. */
 function refuseGenerated(ctx, configPath, database, source) {
   const entries = [...entriesFor(ctx.contacts.listed, source), ...freeTextFor(ctx.contacts.listed, source)];
   const { generated } = readColumns(ctx, configPath, database, entries);
@@ -402,6 +406,11 @@ const isVirtual = (object) => /^\s*CREATE\s+VIRTUAL\s+TABLE\b/i.test(object.sql 
  * declared free text or not: the message names table and column, never a value, a row or how
  * many.
  *
+ * A column declared as holding an `@` and no address is in the same scan, under its own rule
+ * (contacts.mjs, "the shape"). A column that holds a value which breaks it fails the run in the
+ * same way, by table and column. One that no table stores has no value to hold to a shape: the
+ * lines say so.
+ *
  * Which columns. Every column of every table the app owns, whatever type it declares: in
  * SQLite a declared type is an affinity, so a column declared INTEGER stores `ada@example.com`
  * as text all the same. The two kinds that cannot hold text, a rowid alias (`INTEGER PRIMARY
@@ -425,6 +434,8 @@ function redactAndScan(ctx, configPath, database, source) {
   const { listed, owner } = ctx.contacts;
   const replaced = new Set(entriesFor(listed, source).map(columnKey));
   const freeText = freeTextFor(listed, source);
+  const shapes = notAddressFor(listed, source);
+  const shapeOf = new Map(shapes.map((entry) => [columnKey(entry), entry]));
   const tables = listObjects(ctx, configPath, PREPROD, database, { quiet: true })
     .filter((object) => object.type === "table" && !isVirtual(object) && foldName(object.name) !== SCAN_TABLE).map((object) => object.name);
   const schema = tables.length === 0 ? [] : querySets(ctx, configPath, PREPROD, database, tables.map((table) => `PRAGMA table_xinfo(${ident(table)})`).join("; "), { quiet: true });
@@ -444,7 +455,7 @@ function redactAndScan(ctx, configPath, database, source) {
     const scratch = mkdtempSync(join(tmpdir(), "portfolio-app-scan-"));
     try {
       const file = join(scratch, "scan.sql");
-      writeFileSync(file, scanFileSql(parts, owner, toRedact), { mode: 0o600 });
+      writeFileSync(file, scanFileSql(parts, owner, toRedact, (table, column) => shapeOf.get(columnKey({ table, column }))), { mode: 0o600 });
       const res = wrangler(ctx, configPath, PREPROD, ["d1", "execute", database, "--yes", "--file", file]);
       if (res.code !== 0) throw wranglerFailed(ctx, `${toRedact.length > 0 ? "redacting the free-text columns and " : ""}scanning the columns of "${database}" for email addresses failed`, res);
     } finally {
@@ -460,20 +471,26 @@ function redactAndScan(ctx, configPath, database, source) {
   }
 
   const whose = owner ? "neither the owner's nor a placeholder" : `not a placeholder (the owner's address did not reach this run, so the owner's own counts as anyone's: ${OWNER_EMAIL_HOW})`;
-  const stray = found.filter((column) => !declaredText.has(columnKey(column)));
+  const broken = found.filter((column) => shapeOf.has(columnKey(column)));
+  const stray = found.filter((column) => !declaredText.has(columnKey(column)) && !shapeOf.has(columnKey(column)));
   const strayComputed = stray.filter((column) => computed.has(columnKey(column)));
   const strayPlain = stray.filter((column) => !computed.has(columnKey(column)));
   const problems = [];
   if (strayPlain.length > 0) {
-    problems.push(`${CONTACTS_FILE} does not name ${labels(strayPlain)}, and in "${database}" a value there is shaped like an email address that is ${whose}: declare each in ${CONTACTS_FILE}, as a contact column ({ "table", "column", "id" }) so that the whole value is replaced, or, when it is free text in which people may have written an address, as { "table", "column", "freeText": "<the reason>" } so that the addresses inside it are`);
+    problems.push(`${CONTACTS_FILE} does not name ${labels(strayPlain)}, and in "${database}" a value there is shaped like an email address that is ${whose}: declare each in ${CONTACTS_FILE}, as a contact column ({ "table", "column", "id" }) so that the whole value is replaced, or, when it is free text in which people may have written an address, as { "table", "column", "freeText": "<the reason>" } so that the addresses inside it are, or, when its values hold an at sign and are not addresses (a model's name joined to a URL), as { "table", "column", "notAddress": "<the reason>", "pattern": "<their shape>" } so that the copy keeps them and each is held to that shape`);
   }
   if (strayComputed.length > 0) problems.push(`in "${database}" a value of ${labels(strayComputed)} is shaped like an email address that is ${whose}, and ${CLEAN_SOURCES}`);
+  if (broken.length > 0) {
+    problems.push(`contact columns: ${labels(broken)}: declared shape verified: no: ${CONTACTS_FILE} declares ${broken.length > 1 ? "each" : "it"} as "notAddress", and in "${database}" a value there breaks the declared shape: text that matches the pattern in full, with exactly as many at signs as the pattern spells, the pattern's scheme directly after the last one, and before that one no at sign with a dot anywhere after it. If the column holds addresses, declare it as a contact column or as free text instead; if its values have another shape, correct the pattern`);
+  }
   if (problems.length > 0) throw new Error(problems.join("; "));
   if (found.length > 0) throw new Error(`${labels(found)}: declared free text and redacted, and in "${database}" a value there is still shaped like an email address that is ${whose}: a trigger of the app may have written it back`);
+  const copied = new Set(columnsOf.flatMap(({ table, columns }) => columns.map((column) => columnKey({ table, column }))));
   const stored = new Set(toRedact.flatMap(({ table, columns }) => columns.map((column) => columnKey({ table, column }))));
   return [
     "contact columns: every other column scanned: no email address found but the owner's and placeholders",
     ...freeText.filter((entry) => !stored.has(columnKey(entry))).map((entry) => `contact columns: ${columnLabel(entry)}: declared free text, and no table of the copy stores such a column: nothing to redact`),
+    ...shapes.map((entry) => `contact columns: ${columnLabel(entry)}: ${copied.has(columnKey(entry)) ? "declared shape verified: yes" : "declared as not an address, and no table of the copy stores such a column: nothing to verify"}`),
   ];
 }
 
@@ -538,7 +555,8 @@ async function seedDatabase(ctx, configPath, { source, target }, cloneDir, { mig
  * still exist: every value is a placeholder or the owner's address, so a migration that wrote
  * another address into one fails. Before those proofs the free-text columns are redacted and
  * every other column is scanned, as at the end of a seed, so a migration that wrote an address
- * into a column the declaration does not name fails too.
+ * into a column the declaration does not name fails too, and so does one that wrote a value of
+ * another shape into a column declared as not an address.
  * If this throws, the caller empties the database.
  */
 function contactsAfterMigration(ctx, configPath, { source, target }, missingAtSeed) {

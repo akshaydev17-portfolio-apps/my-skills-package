@@ -126,7 +126,9 @@ pre-prod (preprod.<domain>, every app behind one sign-in app; the README has the
       attached outside its config. --allow-cron names a cron that runs in pre-prod too.
       It also refuses a repo with a database and no preprod/contact-columns.json entry for
       it: the columns that store a person's email address, whole or in free text, or an
-      empty list.
+      empty list. The file may also list a column whose values hold an at sign and are not
+      addresses, as "notAddress" with a reason and a pattern; the form of that entry is
+      checked here (the rules: "Contact columns" in the README).
       With --repo it also asks GitHub (through gh) whether the environments "preprod" and
       "production" take jobs from the main branch only, and refuses when either does not;
       --files-only skips that. The check-env action names the job's own repo by default.
@@ -148,7 +150,9 @@ pre-prod (preprod.<domain>, every app behind one sign-in app; the README has the
       row counts changed. In
       preprod a pending migration first refreshes the database from prod, as seed does. After
       it the declared contact columns are proved again, the free-text columns are redacted
-      again and every column but the contact columns is scanned again.
+      again and every column but the contact columns is scanned again. As in seed, a value
+      that breaks the declared shape of a "notAddress" column fails the run and empties the
+      database, and such a column that the copy does not store is not an error.
   portfolio-app seed --env preprod [--clone <dir>] [--wrangler <path>…]
       Replaces each pre-prod database with a copy of prod and clears it of other people's
       email addresses (the owner's is kept: PREPROD_OWNER_EMAIL). preprod/contact-columns.json
@@ -156,8 +160,10 @@ pre-prod (preprod.<domain>, every app behind one sign-in app; the README has the
       proved; an address inside a free-text column becomes redacted@preprod.invalid in place.
       It runs preprod/after-seed.sql, then scans every column but the contact columns: an
       email address in a column the file does not name fails the seed, and the database is
-      emptied. A declared contact column prod does not have fails it: migrate is the command
-      for a column a pending migration brings.
+      emptied. So does a value in a "notAddress" column that breaks its declared shape (the
+      rules: "Contact columns" in the README); such a column that the copy does not store is
+      not an error. A declared contact column prod does not have fails it: migrate is the
+      command for a column a pending migration brings.
       Of the comparison of the copy with the export it prints one line, "counts match: yes"
       or "counts match: no", and fails on no. Neither seed nor migrate prints a row count or
       any other figure about the data, nor how many migrations: a deploy log may be public.
