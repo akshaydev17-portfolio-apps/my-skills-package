@@ -11,12 +11,19 @@
 //             `env.preprod.d1_databases` (when the block is not written yet, it prints the id
 //             for the pull request that adds it)
 //   R2        finds or creates `<bucket>-preprod`
+//   Workers   creates each `<worker>-preprod` that Cloudflare does not report, as an inert
+//             placeholder, and waits until Cloudflare reports it, so that the app's first
+//             pre-prod deploy does not create it (workers.mjs has the why and the rules; a
+//             Worker that exists is never uploaded to, and one that still serves the
+//             placeholder is waited for again)
 //   GitHub    the `preprod` environment, the two deploy credentials, and the service token's
 //             two values when the keychain holds them; with --access-vars, ACCESS_AUD (the
 //             whole-host app's) and ACCESS_TEAM_DOMAIN, in `preprod` only; for an app that
 //             declares a column, contact or free text, PREPROD_OWNER_EMAIL, the one address a
 //             seed leaves as it is (contacts.mjs), taken from the config and never printed
-//   secrets   the Worker secrets the app lists in `preprod/secrets.json`
+//   secrets   the Worker secrets the app lists in `preprod/secrets.json`, set in the same
+//             run that creates the Worker: they are set after it, on a Worker that by then
+//             exists, with the call the tool always used for an existing Worker
 //
 // Every name is derived from the live one (see env.mjs) and the plan prints only the
 // pre-prod names. Planning reads; nothing is written without --apply.
@@ -59,6 +66,7 @@ import {
   keychainHas,
   keychainRead,
 } from "./local.mjs";
+import { applyWorker, planWorkers, waitsSummary } from "./workers.mjs";
 import { D1_PLACEHOLDERS, parseJsonc, replacePlaceholder } from "./wrangler-config.mjs";
 
 export const SECRETS_FILE = "preprod/secrets.json";
@@ -216,7 +224,7 @@ export function readSecretsList(cloneDir) {
 }
 
 /** The Worker secrets the app lists, each against what the pre-prod Worker already has. Names only: a value is never read. */
-async function planSecrets({ deployCf }, { cloneDir }, configs) {
+async function planSecrets({ deployCf }, { cloneDir }, configs, workers = []) {
   const line = (state, summary, extra = {}) => ({ step: "secrets", kind: "worker-secret", state, summary, ...extra });
   const listed = readSecretsList(cloneDir);
   if (listed.problem) return [line("conflict", listed.problem)];
@@ -231,11 +239,14 @@ async function planSecrets({ deployCf }, { cloneDir }, configs) {
     }
     const worker = twinName(found.config.name);
     const present = await listWorkerSecretNames(cfDeploy, worker);
+    // A Worker this run creates exists by the time the secrets are set: they come after it. It has no secret yet.
+    // One that exists but is not reported everywhere is another matter: its secrets cannot be listed, so none is set.
+    const made = workers.some((w) => w.name === worker && w.state === "create");
     for (const [name, mark] of Object.entries(secrets)) {
       if (present?.includes(name)) actions.push(line("ok", `Worker "${worker}" has secret ${name}`));
       else if (mark === "owner") actions.push(line("warn", `Worker "${worker}" needs secret ${name}, a value only the owner has: set it with wrangler secret put ${name} --env ${PREPROD} (the tool does not set it)`));
-      else if (present === null) actions.push(line("info", `Worker "${worker}" is not deployed yet, and a secret needs a Worker to hold it — re-run after its first deploy to set ${name}`, { later: true }));
-      else actions.push(line("create", `set secret ${name} on Worker "${worker}" ${mark === "generate" ? "to 32 new random bytes (base64)" : "to the config's allowedEmails"}`, { worker, name, mark }));
+      else if (present === null && !made) actions.push(line("info", `the secrets of Worker "${worker}" cannot be listed yet (Cloudflare does not report the Worker there), and one that may be set is never set again — re-run once the Workers step above shows it as existing to set ${name}`, { later: true }));
+      else actions.push(line("create", `set secret ${name} on Worker "${worker}" ${mark === "generate" ? "to 32 new random bytes (base64)" : "to the config's allowedEmails"}${present === null ? " (once the Workers step above has created it)" : ""}`, { worker, name, mark, onNewWorker: present === null }));
     }
   }
   return actions;
@@ -244,7 +255,8 @@ async function planSecrets({ deployCf }, { cloneDir }, configs) {
 /**
  * Read-only. `deps = { cf, deployCf, run }`: `cf` carries the setup token; `deployCf()`
  * gives the same with the narrow deploy token, the one that may read and set a Worker's
- * secrets. It is called only for an app that lists secrets, so no other plan reads that token.
+ * secrets and that every deploy reads and uploads its Workers with. It is called once the
+ * clone's Worker configs are read, to ask Cloudflare whether each pre-prod Worker exists.
  * `opts = { repo, cloneDir, wranglers, accessVars, config }`.
  */
 export async function planPreprodBootstrap(deps, opts) {
@@ -255,6 +267,7 @@ export async function planPreprodBootstrap(deps, opts) {
   const d1 = [];
   const r2 = [];
   let secrets = [];
+  let workers = [];
   // The Worker configs of the clone, once it is known to be a clone of this repo and they load.
   let readable = null;
   if (cloned?.toLowerCase() !== repo.toLowerCase()) {
@@ -279,13 +292,15 @@ export async function planPreprodBootstrap(deps, opts) {
     if (d1.length === 0) d1.push({ step: "d1", kind: "d1", state: "info", summary: "no d1_databases binding — nothing to do" });
     if (r2.length === 0) r2.push({ step: "r2", kind: "r2-bucket", state: "info", summary: "no r2_buckets binding — nothing to do" });
     readable = configs.filter((c) => c.config);
-    secrets = await planSecrets(deps, opts, readable);
+    workers = await planWorkers(deps, readable.filter((c) => typeof c.config.name === "string" && c.config.name !== "").map((c) => twinName(c.config.name)));
+    // A deploy token that is missing or refused cannot list a Worker's secrets either; the Workers step has said so.
+    secrets = workers.some((w) => w.unread) ? [] : await planSecrets(deps, opts, readable, workers);
   }
-  return [...access, ...d1, ...r2, ...planGithub(deps, opts, access, readable), ...secrets];
+  return [...access, ...d1, ...r2, ...workers, ...planGithub(deps, opts, access, readable), ...secrets];
 }
 
 const MARK = { ok: "✓", create: "+", warn: "!", conflict: "✗", info: "·" };
-const HEADING = { access: "Cloudflare Access", d1: "D1", r2: "R2", github: "GitHub", secrets: "Worker secrets" };
+const HEADING = { access: "Cloudflare Access", d1: "D1", r2: "R2", workers: "Workers", github: "GitHub", secrets: "Worker secrets" };
 
 export function formatPreprodPlan(actions, { repo, apply }) {
   const lines = [`portfolio-app bootstrap ${repo} --env ${PREPROD} — ${apply ? "applying" : "plan only; nothing changes without --apply"}`];
@@ -297,23 +312,31 @@ export function formatPreprodPlan(actions, { repo, apply }) {
   }
   const creates = actions.filter((a) => a.state === "create").length;
   const conflicts = actions.filter((a) => a.state === "conflict").length;
+  const waits = actions.filter((a) => a.wait).length;
   const later = actions.some((a) => a.later);
   lines.push(conflicts > 0 ? `${conflicts} conflict(s) — resolve them before --apply`
     : creates > 0 ? `${creates} change(s) planned`
-    : later ? "nothing to create until the Worker's first deploy — then re-run"
+    : waits > 0 ? waitsSummary(waits)
+    : later ? "nothing to create until the Worker exists — then re-run"
     : "nothing to create — already bootstrapped");
   return lines.join("\n");
 }
 
 /** Carries out the "create" actions in plan order. Refuses while any conflict stands. */
-export async function applyPreprodBootstrap({ cf, deployCf, run, randomBytes, log }, actions, { repo, config }) {
+export async function applyPreprodBootstrap({ cf, deployCf, run, randomBytes, sleep, now, log }, actions, { repo, config }) {
   const conflicts = actions.filter((a) => a.state === "conflict");
   if (conflicts.length > 0) throw new Error(`refusing to apply: ${conflicts.length} conflict(s) in the plan`);
   const ids = new Map(actions.filter((a) => a.kind === "d1-database" && a.databaseId).map((a) => [a.name, a.databaseId]));
+  // The Workers this run uploaded the placeholder for: the only ones known to hold no secret.
+  const createdWorkers = new Set();
 
   for (const action of actions) {
     if (action.kind === "d1-config" && action.announce && action.state === "info" && ids.has(action.name)) {
       log(`  · database_id of "${action.name}" for env.${PREPROD}: ${ids.get(action.name)}`);
+    }
+    if (action.kind === "worker" && (action.state === "create" || action.wait)) {
+      if ((await applyWorker({ cf: deployCf(), sleep, now, log }, action)).created) createdWorkers.add(action.name);
+      continue;
     }
     if (action.state !== "create") continue;
     if (action.kind === "d1-database") {
@@ -337,6 +360,14 @@ export async function applyPreprodBootstrap({ cf, deployCf, run, randomBytes, lo
       ghSetVariable(run, repo, action.name, action.value, PREPROD);
       log(`  + set variable ${action.name} on ${repo}/${PREPROD} to ${action.value}`);
     } else if (action.kind === "worker-secret") {
+      if (action.onNewWorker && !createdWorkers.has(action.worker)) {
+        // Planned for a Worker that did not exist, and this run did not create it: someone else did, and it may hold this secret.
+        const present = await listWorkerSecretNames(deployCf(), action.worker);
+        if (present === null || present.includes(action.name)) {
+          log(`  · secret ${action.name} on Worker "${action.worker}" is left alone: the Worker was not created by this run${present === null ? ", and its secrets cannot be listed yet — re-run to set it" : " and already has it"}`);
+          continue;
+        }
+      }
       const value = action.mark === "generate" ? randomBytes(32).toString("base64") : config.allowedEmails.join(",");
       await putWorkerSecret(deployCf(), action.worker, action.name, value);
       log(`  + set secret ${action.name} on Worker "${action.worker}"`);

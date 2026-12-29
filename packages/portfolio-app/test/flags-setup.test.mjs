@@ -240,11 +240,17 @@ test("bootstrap --env preprod restricts both environments to main, and leaves on
 
 test("the live bootstrap restricts production to main, asks nothing about preprod, and leaves one it cannot safely change to be set by hand", async () => {
   const clone = cloneWith({ "backend/wrangler.jsonc": WRANGLER_WITH_PLACEHOLDER.replaceAll("graph-notes", "demo") });
-  const live = (world, ...flags) => cli(main, world, ["bootstrap", "--repo", REPO, "--path", "/demo", "--clone", clone, "--config", writeConfig(), ...flags]);
+  // Each command reads its own clone, and finds the Worker configs among that clone's tracked files.
+  const live = (world, ...flags) => {
+    world.local.tracked = ["backend/wrangler.jsonc"];
+    return cli(main, world, ["bootstrap", "--repo", REPO, "--path", "/demo", "--clone", clone, "--config", writeConfig(), ...flags]);
+  };
+  const checkEnv = (world) => {
+    world.local.tracked = ["wrangler.jsonc"];
+    return cli(main, world, ["check-env", "--domain", "example.com", "--clone", cloneWith({ "wrangler.jsonc": wranglerText() }), "--repo", REPO]);
+  };
   const restrictionWrites = (r) => r.proc.calls.filter((c) => c.cmd === "gh" && c.args.includes("--input"));
-  // check-env finds the Worker configs among the tracked files; the live bootstrap is told its one file.
-  const tracked = (world) => { world.local.tracked = ["wrangler.jsonc"]; return world; };
-  const world = tracked(preprodWorld());
+  const world = preprodWorld();
 
   // No environment yet: the same run creates it, then restricts it.
   const plan = await live(world);
@@ -255,7 +261,8 @@ test("the live bootstrap restricts production to main, asks nothing about prepro
 
   const applied = await live(world, "--apply");
   assert.equal(applied.code, 0, applied.out);
-  assert.match(applied.out, /\+ environment "production" now accepts jobs from main only\ndone$/);
+  // The restriction is the last of the bootstrap's own writes; only the app's Worker, made and waited for, comes after it.
+  assert.match(applied.out, /\+ environment "production" now accepts jobs from main only\n {2}\+ created Worker "demo-backend" as an inert placeholder; waiting until Cloudflare reports it\n.*\n.*\ndone$/);
   assert.deepEqual(world.local.github.environments.production.branchPolicy, { protected_branches: false, custom_branch_policies: true });
   assert.deepEqual(world.local.github.environments.production.branches.map((b) => `${b.type} ${b.name}`), ["branch main"]);
   assert.deepEqual(Object.keys(world.local.github.environments), ["production"], "no other environment is made or touched");
@@ -268,13 +275,13 @@ test("the live bootstrap restricts production to main, asks nothing about prepro
   assert.deepEqual(restrictionWrites(again), []);
 
   // check-env still refuses the repo while preprod is not restricted: this command set production alone.
-  const checked = await cli(main, world, ["check-env", "--domain", "example.com", "--clone", cloneWith({ "wrangler.jsonc": wranglerText() }), "--repo", REPO]);
+  const checked = await checkEnv(world);
   assert.equal(checked.code, 1, checked.out);
   assert.match(checked.out, /✓ GitHub environment "production" accepts jobs from main only/);
   assert.match(checked.out, /✗ GitHub environment "preprod" does not exist/);
 
   // An environment that exists and takes any branch (every app bootstrapped before this rule) is restricted.
-  const older = tracked(preprodWorld());
+  const older = preprodWorld();
   older.local.github.environments = { production: open({ secrets: ["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID"] }) };
   assert.match((await live(older)).out, /\+ restrict environment "production" to jobs from main \(it accepts any branch now\)/);
   assert.equal((await live(older, "--apply")).code, 0);
@@ -285,7 +292,7 @@ test("the live bootstrap restricts production to main, asks nothing about prepro
     [open({ rules: ["required_reviewers"], secrets: ["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID"] }), /! environment "production" accepts jobs from any branch, and it has other protection rules \(required_reviewers\) this tool will not risk resetting: restrict it to main in the repo's Settings → Environments/],
     [{ ...restricted(), secrets: ["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID"], branches: [{ id: 1, name: "main", type: "branch" }, { id: 2, name: "hotfix", type: "branch" }] }, /! GitHub environment "production" accepts jobs from branch main, branch hotfix, not from branch main alone; this tool removes no entry/],
   ]) {
-    const held = tracked(preprodWorld());
+    const held = preprodWorld();
     held.local.github.environments = { production, preprod: restricted() };
     const before = JSON.stringify(held.local.github.environments);
     const r = await live(held, "--apply");
@@ -293,7 +300,7 @@ test("the live bootstrap restricts production to main, asks nothing about prepro
     assert.match(r.out, pattern);
     assert.deepEqual(restrictionWrites(r), []);
     assert.equal(JSON.stringify(held.local.github.environments), before);
-    assert.equal((await cli(main, held, ["check-env", "--domain", "example.com", "--clone", cloneWith({ "wrangler.jsonc": wranglerText() }), "--repo", REPO])).code, 1, "check-env keeps failing while the restriction is missing");
+    assert.equal((await checkEnv(held)).code, 1, "check-env keeps failing while the restriction is missing");
   }
   noSecrets(plan.out + applied.out);
 });

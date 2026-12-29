@@ -11,6 +11,7 @@ import { parseJsonc } from "../skills/portfolio-app/scripts/lib/wrangler-config.
 import { main } from "../skills/portfolio-app/scripts/portfolio-app.mjs";
 import { ACCOUNT, DEPLOY_TOKEN, SETUP_TOKEN, config } from "./helpers.mjs";
 import { cloneWith, fixtureText, isWrite, noContactColumns, preprodFetch, preprodRun, preprodWorld, worker, workerVersion } from "./preprod-helpers.mjs";
+import { isWorkerCall, workerUploads } from "./workers-fake.mjs";
 
 const REPO = "owner/election-atlas";
 const ATLAS = fixtureText("election-atlas.wrangler.jsonc");
@@ -35,7 +36,7 @@ async function cli(world, argv) {
   const http = preprodFetch(world.site);
   const proc = preprodRun(world.local);
   const out = [];
-  const code = await main(argv, { fetch: http.fetch, run: proc.run, log: (l) => out.push(l), error: (l) => out.push(l), env: {}, randomBytes: (n) => Buffer.alloc(n, 7) });
+  const code = await main(argv, { fetch: http.fetch, run: proc.run, log: (l) => out.push(l), error: (l) => out.push(l), env: {}, randomBytes: (n) => Buffer.alloc(n, 7), sleep: async () => {} });
   return { code, out: out.join("\n"), http, proc };
 }
 const bootstrap = (world, cloneDir, ...flags) => cli(world, ["bootstrap", "--env", "preprod", "--repo", REPO, "--clone", cloneDir, "--config", writeConfig(), ...flags]);
@@ -69,7 +70,11 @@ test("the plan for election-atlas names only -preprod resources and writes nothi
   assert.equal(readFileSync(join(cloneDir, "backend/wrangler.jsonc"), "utf8"), ATLAS, "the clone is untouched");
   assert.deepEqual(world.site.d1.map((d) => d.name), ["election-atlas"]);
   assert.deepEqual(world.local.github.environments, {});
-  assert.ok(!r.proc.calls.some((c) => c.cmd === "security" && c.args.includes("-w") && c.args.includes("cloudflare-deploy-token")), "an app with no listed secrets never has the deploy token read in plan mode");
+  // A plan reads the deploy token for one thing: to ask Cloudflare whether each pre-prod Worker exists.
+  const withDeployToken = r.http.calls.filter((c) => c.token === "deploy");
+  assert.ok(withDeployToken.length > 0 && withDeployToken.every((c) => c.method === "GET" && isWorkerCall(c)), "the deploy token is used for reads of the Worker alone");
+  assert.match(r.out, /Workers\n {2}\+ create Worker "election-atlas-preprod" as an inert placeholder \(no route, workers\.dev and previews off\) and wait until Cloudflare reports it/);
+  assert.deepEqual(workerUploads(world.site), [], "a plan uploads nothing");
 });
 
 test("apply creates the twins and the preprod environment, and touches nothing named production", async () => {
@@ -85,7 +90,10 @@ test("apply creates the twins and the preprod environment, and touches nothing n
   for (const call of r.proc.calls.filter(isWrite.process)) assert.ok(!call.args.some((a) => /production/.test(a)), `nothing named production is written: ${call.args.join(" ")}`);
   assert.deepEqual(world.local.github.environments.preprod.branchPolicy, { protected_branches: false, custom_branch_policies: true });
   assert.deepEqual(world.local.github.environments.preprod.branches.map((b) => `${b.type} ${b.name}`), ["branch main"], "the new environment takes jobs from main only");
-  assert.deepEqual(r.http.calls.filter((c) => c.method === "POST").map((c) => c.body.name), ["election-atlas-preprod", "election-atlas-docs-preprod"]);
+  assert.deepEqual(r.http.calls.filter((c) => c.method === "POST" && !isWorkerCall(c)).map((c) => c.body.name), ["election-atlas-preprod", "election-atlas-docs-preprod"]);
+  // The pre-prod Worker is created too, so that the first deploy does not create it; workers.test.mjs has the rules.
+  assert.deepEqual(workerUploads(world.site).map((u) => u.name), ["election-atlas-preprod"], "one Worker is uploaded, and it is the pre-prod one");
+  assert.deepEqual(r.http.calls.filter((c) => isWorkerCall(c) && c.method !== "GET").map((c) => [c.token, c.method]), [["deploy", "PUT"], ["deploy", "POST"]], "with the deploy token: the upload, then workers.dev and previews off");
   assert.ok(!r.http.calls.some((c) => /\/access\//.test(c.url) && c.method !== "GET"), "no Access app or policy is created or changed");
 
   // The config has no env.preprod yet, so the id is printed for the pull request that adds it.
@@ -96,7 +104,7 @@ test("apply creates the twins and the preprod environment, and touches nothing n
 
   const again = await bootstrap(world, cloneDir);
   assert.equal(again.code, 0);
-  assert.match(again.out, /nothing to create — already bootstrapped/);
+  assert.match(again.out, /nothing to create; --apply waits until Cloudflare reports 1 Worker\(s\)/, "the Worker still serves the placeholder");
 });
 
 test("the twin's id is written over the placeholder in env.preprod, and the live id is left alone", async () => {
@@ -155,11 +163,21 @@ test("Worker secrets: generated ones are set with the deploy token once the Work
   const secrets = JSON.stringify({ "backend/wrangler.jsonc": { KEY_ENCRYPTION_KEY: "generate", ADMIN_EMAILS: "allowed-emails", THIRD_PARTY_KEY: "owner" } });
   const files = { "backend/wrangler.jsonc": ATLAS, "preprod/secrets.json": secrets };
 
+  // No Worker yet: the same run creates it and then sets its secrets, so nothing waits for a first deploy.
   const before = atlasWorld();
   const early = await bootstrap(before, cloneWith(files));
   assert.equal(early.code, 0, early.out);
-  assert.match(early.out, /Worker "election-atlas-preprod" is not deployed yet.*re-run after its first deploy to set KEY_ENCRYPTION_KEY/);
+  assert.match(early.out, /\+ set secret KEY_ENCRYPTION_KEY on Worker "election-atlas-preprod" to 32 new random bytes \(base64\) \(once the Workers step above has created it\)/);
   assert.match(early.out, /! Worker "election-atlas-preprod" needs secret THIRD_PARTY_KEY, a value only the owner has/);
+  assert.doesNotMatch(early.out, /re-run/);
+  const fresh = await bootstrap(before, cloneWith(files), "--apply");
+  assert.equal(fresh.code, 0, fresh.out);
+  const writes = fresh.http.calls.filter((c) => c.token === "deploy" && c.method !== "GET").map((c) => `${c.method} ${new URL(c.url).pathname.split("/workers/")[1]}`);
+  assert.deepEqual(writes, ["PUT scripts/election-atlas-preprod", "POST scripts/election-atlas-preprod/subdomain", "PUT scripts/election-atlas-preprod/secrets", "PUT scripts/election-atlas-preprod/secrets"],
+    "the Worker is created and reported first; its secrets are set after, with the call an existing Worker always got");
+  assert.deepEqual(before.site.workers["election-atlas-preprod"].secrets, ["KEY_ENCRYPTION_KEY", "ADMIN_EMAILS"]);
+  assert.ok(fresh.out.indexOf("✓ Cloudflare reports Worker") < fresh.out.lastIndexOf("+ set secret KEY_ENCRYPTION_KEY on Worker"), "in that order in the output too");
+  assert.deepEqual(workerUploads(before.site).length, 1);
 
   const world = atlasWorld();
   world.site.workers["election-atlas-preprod"] = worker([workerVersion("v1")], { secrets: [] });

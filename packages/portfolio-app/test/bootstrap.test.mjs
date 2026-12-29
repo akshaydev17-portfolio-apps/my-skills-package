@@ -195,7 +195,7 @@ function cli(world, argv) {
   const proc = fakeRun(world.local);
   const out = [];
   const err = [];
-  return main(argv, { fetch: http.fetch, run: proc.run, log: (l) => out.push(l), error: (l) => err.push(l) })
+  return main(argv, { fetch: http.fetch, run: proc.run, log: (l) => out.push(l), error: (l) => err.push(l), sleep: async () => {} })
     .then((code) => ({ code, out: out.join("\n"), err: err.join("\n"), http, proc }));
 }
 
@@ -214,7 +214,12 @@ test("cli bootstrap without --apply prints the plan, exits 0 and writes nothing"
   assert.match(r.out, /plan only; nothing changes without --apply/);
   assert.match(r.out, /\+ create self-hosted Access app "graph-notes \(\/graph\)"/);
   assert.deepEqual(r.http.calls.filter((c) => c.method !== "GET"), []);
-  assert.deepEqual(r.proc.calls.filter(isWriteRun), []);
+  // The one use a plan makes of the deploy token: it is read once, to ask Cloudflare whether the app's Worker exists.
+  const tokenReads = r.proc.calls.filter(isWriteRun);
+  assert.deepEqual(tokenReads.map((c) => c.cmd), ["security"], "nothing is written; the deploy token is read once");
+  const withDeployToken = r.http.calls.filter((c) => c.headers?.Authorization === `Bearer ${DEPLOY_TOKEN}`);
+  assert.ok(withDeployToken.length > 0 && withDeployToken.every((c) => c.method === "GET" && /\/workers\//.test(c.url)), "and used for reads of the Worker alone");
+  assert.match(r.out, /Workers \(production\)\n {2}\+ create Worker "graph-notes-backend" as an inert placeholder/);
   assert.ok(!r.out.includes(SETUP_TOKEN) && !r.out.includes(DEPLOY_TOKEN));
 });
 

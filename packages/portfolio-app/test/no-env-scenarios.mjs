@@ -59,13 +59,16 @@ export async function transcripts(main, helpers) {
     const out = [];
     const err = [];
     const code = await main(argv.map((a) => (a === "<clone>" ? cloneDir : a === "<config>" ? configPath : a)),
-      { fetch: http.fetch, run: proc.run, log: (l) => out.push(l), error: (l) => err.push(l) });
+      { fetch: http.fetch, run: proc.run, log: (l) => out.push(l), error: (l) => err.push(l), sleep: async () => {} });
     result[name] = {
       code,
       out: out.map(plain),
       // The usage text lists the commands, so it grew; that it is printed is what is pinned.
       err: err.map((l) => (String(l).startsWith("usage:") ? "<usage>" : plain(l))),
-      http: http.calls.map((c) => ({ method: c.method, url: c.url, ...(c.body === undefined ? {} : { body: c.body }) })),
+      // A call that carried the deploy token is marked: the recorded code made none, and the
+      // Workers step of the current code makes no other kind (no-env-pinned.test.mjs takes them out).
+      http: http.calls.map((c) => ({ method: c.method, url: c.url, ...(c.body === undefined ? {} : { body: c.body }),
+        ...(c.headers?.Authorization === `Bearer ${helpers.DEPLOY_TOKEN}` ? { deployToken: true } : {}) })),
       // A secret travels on stdin; the transcript records that one was sent, not its value.
       processes: proc.calls.map((c) => ({ cmd: c.cmd, args: c.args.map(plain), ...(c.input === undefined ? {} : { input: true }) })),
       wrangler: readFileSync(join(cloneDir, wranglerFile), "utf8"),

@@ -67,6 +67,8 @@ test("each action hands its inputs to the command of its name: a bad value is re
   const cases = [
     ["check-access", { env: "staging", domain: "example.com", ...CREDENTIALS }, /--env must be production or preprod, not "staging"/],
     ["check-access", { env: "production", domain: "example.com", path: "quiz", ...CREDENTIALS }, /check-access --env production needs --path/],
+    ["check-workers", { env: "staging", ...CREDENTIALS }, /--env must be production or preprod, not "staging"/],
+    ["check-workers", { env: "preprod", repo: "not a repo", ...CREDENTIALS }, /check-workers needs --repo <owner\/name>/],
     ["migrate", { env: "staging", ...CREDENTIALS }, /--env must be production or preprod, not "staging"/],
     ["seed", { wrangler: "missing/wrangler.jsonc", ...CREDENTIALS }, /missing\/wrangler\.jsonc does not exist/],
     ["verify-deploy", { env: "preprod", sha: "abc1234", ...CREDENTIALS }, /--sha: "abc1234" is not a full 40-character commit sha/],

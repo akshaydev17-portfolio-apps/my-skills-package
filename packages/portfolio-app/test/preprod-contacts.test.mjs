@@ -1051,7 +1051,7 @@ async function bootstrap(files, { configOver = {}, apply = false, secrets = null
   const proc = preprodRun(world.local);
   const out = [];
   const code = await main(["bootstrap", "--env", "preprod", "--repo", "owner/demo", "--clone", cloneWith({ "wrangler.jsonc": T2, ...files }), "--config", configPath, ...(apply ? ["--apply"] : [])],
-    { fetch: http.fetch, run: proc.run, log: (l) => out.push(l), error: (l) => out.push(l), env: {}, randomBytes: (n) => Buffer.alloc(n, 7) });
+    { fetch: http.fetch, run: proc.run, log: (l) => out.push(l), error: (l) => out.push(l), env: {}, randomBytes: (n) => Buffer.alloc(n, 7), sleep: async () => {} });
   return { code, out: out.join("\n"), world, http, proc };
 }
 

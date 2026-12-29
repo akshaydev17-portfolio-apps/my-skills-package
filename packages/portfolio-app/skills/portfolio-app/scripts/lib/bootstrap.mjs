@@ -43,6 +43,7 @@ import {
   workerRoute,
 } from "./prefix.mjs";
 import { verifyPath, waitForAccess, waitForRoutes } from "./verify.mjs";
+import { waitsSummary } from "./workers.mjs";
 import {
   appPolicies,
   appUris,
@@ -585,14 +586,14 @@ export async function planBootstrap(deps, opts) {
 }
 
 const MARK = { ok: "✓", create: "+", delete: "-", warn: "!", conflict: "✗", info: "·" };
-const HEADING = { access: "Cloudflare Access", d1: "D1", r2: "R2", route: "Worker routes", github: "GitHub" };
-const OPTIONAL_STEPS = ["r2", "route"];
+const HEADING = { access: "Cloudflare Access", d1: "D1", r2: "R2", route: "Worker routes", github: "GitHub", workers: "Workers (production)" };
+const OPTIONAL_STEPS = ["r2", "route", "workers"];
 
 export function formatPlan(actions, { repo, prefix, apply, public: isPublic, publicPaths = [] }) {
   const mode = isPublic ? " (public: no Access sign-in)"
     : publicPaths.length > 0 ? ` (mixed: sign-in except ${publicPaths.join(", ")})` : "";
   const lines = [`portfolio-app bootstrap ${repo} ${prefix}${mode} — ${apply ? "applying" : "plan only; nothing changes without --apply"}`];
-  for (const step of ["access", "d1", "r2", "route", "github"]) {
+  for (const step of ["access", "d1", "r2", "route", "github", "workers"]) {
     const stepActions = actions.filter((x) => x.step === step);
     if (stepActions.length === 0 && OPTIONAL_STEPS.includes(step)) continue;
     lines.push(step === "github" ? `${HEADING[step]} ${repo}` : HEADING[step]);
@@ -600,9 +601,11 @@ export function formatPlan(actions, { repo, prefix, apply, public: isPublic, pub
   }
   const creates = actions.filter((a) => a.state === "create" || a.state === "delete").length;
   const conflicts = actions.filter((a) => a.state === "conflict").length;
+  const waits = actions.filter((a) => a.wait).length;
   const later = actions.some((a) => a.later);
   lines.push(conflicts > 0 ? `${conflicts} conflict(s) — resolve them before --apply`
     : creates > 0 ? `${creates} change(s) planned`
+    : waits > 0 ? waitsSummary(waits)
     : later ? "nothing to create until the Worker's first deploy — then re-run"
     : "nothing to create — already bootstrapped");
   return lines.join("\n");

@@ -350,7 +350,7 @@ function cli(world, argv) {
   const proc = fakeRun(world.local);
   const out = [];
   const err = [];
-  return main(argv, { fetch: http.fetch, run: proc.run, log: (l) => out.push(l), error: (l) => err.push(l) })
+  return main(argv, { fetch: http.fetch, run: proc.run, log: (l) => out.push(l), error: (l) => err.push(l), sleep: async () => {} })
     .then((code) => ({ code, out: out.join("\n"), err: err.join("\n"), http, proc }));
 }
 
