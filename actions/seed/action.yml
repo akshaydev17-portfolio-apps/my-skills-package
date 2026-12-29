@@ -2,7 +2,7 @@
 # Inputs reach the tool as environment variables, never as text in the shell line.
 # The job needs Node 20 or newer on its PATH.
 name: portfolio-app seed
-description: "Replace each pre-prod D1 database with a copy of prod, check the copy, then run the app's preprod/after-seed.sql. Prints counts only. When the export, the import or after-seed.sql fails, also wrangler's error reason with its SQLite or D1 code, never statement text; otherwise only that the output is withheld."
+description: "Replace each pre-prod D1 database with a copy of prod, replace other people's email addresses in the columns of preprod/contact-columns.json with placeholders and prove it, check the copy, then run the app's preprod/after-seed.sql. Prints counts and one yes/no line per contact column only. When the export, the import, the replacing or after-seed.sql fails, also wrangler's error reason with its SQLite or D1 code, never statement text; otherwise only that the output is withheld."
 inputs:
   clone:
     description: "The checkout of the app's repo."
@@ -17,6 +17,9 @@ inputs:
   cloudflare-account-id:
     description: "The Cloudflare account id (the environment's CLOUDFLARE_ACCOUNT_ID secret)."
     required: true
+  preprod-owner-email:
+    description: "The owner's own email address (the preprod environment's PREPROD_OWNER_EMAIL secret): the one address the copy keeps. Needed when preprod/contact-columns.json declares a column."
+    required: false
 runs:
   using: composite
   steps:
@@ -28,4 +31,5 @@ runs:
         INPUT_WRANGLER: ${{ inputs.wrangler }}
         CLOUDFLARE_API_TOKEN: ${{ inputs.cloudflare-api-token }}
         CLOUDFLARE_ACCOUNT_ID: ${{ inputs.cloudflare-account-id }}
+        PREPROD_OWNER_EMAIL: ${{ inputs.preprod-owner-email }}
       run: node "$GITHUB_ACTION_PATH/../../packages/portfolio-app/skills/portfolio-app/scripts/portfolio-app.mjs" action seed

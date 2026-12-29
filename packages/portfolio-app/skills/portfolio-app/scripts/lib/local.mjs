@@ -44,12 +44,18 @@ export function parseConfig(text, path) {
       !raw.allowedEmails.every((e) => typeof e === "string" && /^[^@\s]+@[^@\s]+$/.test(e))) {
     problems.push(`"allowedEmails" must be a non-empty list of email addresses`);
   }
+  // Optional: which of the addresses is the owner's own, for the pre-prod copy of an app's data.
+  const allowed = Array.isArray(raw.allowedEmails) ? raw.allowedEmails.filter((e) => typeof e === "string").map((e) => e.trim().toLowerCase()) : [];
+  if (raw.ownerEmail !== undefined && (typeof raw.ownerEmail !== "string" || !allowed.includes(raw.ownerEmail.trim().toLowerCase()))) {
+    problems.push(`"ownerEmail" must be one of the "allowedEmails": the address the owner signs in with`);
+  }
   if (problems.length > 0) throw new Error(`${path}:\n  - ${problems.join("\n  - ")}`);
   return {
     domain: raw.domain,
     accountId: raw.accountId,
     team: raw.team,
     allowedEmails: raw.allowedEmails,
+    ownerEmail: raw.ownerEmail ?? null,
   };
 }
 

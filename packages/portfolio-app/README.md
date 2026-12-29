@@ -589,7 +589,17 @@ each, plans:
 - **GitHub**: the `preprod` environment; `CLOUDFLARE_API_TOKEN` (the narrow deploy token) and
   `CLOUDFLARE_ACCOUNT_ID`; `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET` when the keychain
   holds the service token. With `--access-vars`, `ACCESS_AUD` (the whole-host app's) and
-  `ACCESS_TEAM_DOMAIN`, in `preprod` only.
+  `ACCESS_TEAM_DOMAIN`, in `preprod` only. For an app whose `preprod/contact-columns.json`
+  declares a column, `PREPROD_OWNER_EMAIL`: the one address a seed leaves as it is
+  ([Contact columns](#contact-columns-no-address-but-the-owners-in-the-copy)). Its value comes
+  from the config file: `ownerEmail` when the file has it, else `allowedEmails` when that list
+  holds exactly one address. With several addresses and no `ownerEmail` the plan is a conflict
+  that names the key; the tool does not pick one. The plan line says which of the two it comes
+  from and never the address, and `--apply` sends it to `gh` on stdin. A secret that is already
+  set is left alone: to change it, set it by hand
+  (`gh secret set PREPROD_OWNER_EMAIL --env preprod --repo <owner/name>`). A repo with a
+  database and no declaration for it gets a `!` line saying that `check-env`, `seed` and
+  `migrate --env preprod` refuse it.
 - **Worker secrets**: those the app lists in `preprod/secrets.json`.
 - **Branch restriction**: the GitHub environments `preprod` and `production` are set to take
   jobs from the `main` branch only (a custom branch policy with the one entry `main`). Both hold
@@ -660,6 +670,26 @@ Two more refusals keep the rules honest. An environment may not set its own `nam
 the environment: queues, Durable Objects, a key-value store other than `FLAGS` and the rest get
 a rule when an app first uses them, not a silent pass. `test/check-env.test.mjs` holds the check's key lists against the
 config schema of two wrangler releases.
+
+**Every database says which of its columns hold a person's email address.** A seed copies live
+rows into pre-prod, so `check-env` also refuses a repo whose configs bind a D1 database unless
+`preprod/contact-columns.json` has an entry for it: the list of its contact columns, or an empty
+list for a database that stores no address
+([Contact columns](#contact-columns-no-address-but-the-owners-in-the-copy)). The tool cannot
+know whether an app stores addresses, so a missing file or a missing entry is never read as
+"none": only the explicit empty list passes. This reads files only and runs with `--files-only`
+too. A repo that binds no database needs no file.
+
+With `--repo`, for an app that declares a column, `check-env` also looks for the owner's
+address, which a seed needs. It passes when the run was given it (`PREPROD_OWNER_EMAIL` in the
+environment; the action's `preprod-owner-email` input) and it is one address, or when `gh` lists
+a secret of that name in the `preprod` environment. It refuses when the value is not one
+address, or when `gh` lists the environment's secrets and that name is not among them. When it
+was given no value and `gh` may not list the secrets, it prints a `·` line saying that it was
+not read, and does not refuse: that is the case of a pull request's job, which is given no
+environment secret, and whose own token has no permission that covers secrets (GitHub's
+workflow syntax page lists none, read 2026-12-29). `seed` and `migrate --env preprod` refuse
+without the address in every case, so nothing is copied on the strength of that line.
 
 For a Worker whose live routes are attached outside its config (a `--public` app), pass each
 live prefix as `--path`; the pre-prod routes are then checked against `<prefix>*`. A TOML config
@@ -736,11 +766,20 @@ wrong id pasted into `env.preprod` stops there, not at a dropped table.
 per-table counts are what a pre-prod run gives as a forecast of the same migration on prod.
 
 `seed` replaces each pre-prod database with a copy of prod: export prod, reorder the dump, drop
-every table and view of the twin, import the dump, check the copy, run `preprod/after-seed.sql`
-from the app's repo if there is one, delete the dump. The dump carries prod's migrations table,
-so afterwards the twin is at exactly prod's schema level. If the import, the check or
-`after-seed.sql` fails, the twin is emptied again, so pre-prod never keeps a copy whose stored
-keys and addresses were not cleared; the next `migrate` or `seed` fills it.
+every table and view of the twin, import the dump, replace other people's email addresses in the
+app's contact columns and prove it
+([below](#contact-columns-no-address-but-the-owners-in-the-copy)), check the copy, run
+`preprod/after-seed.sql` from the app's repo if there is one, delete the dump. The dump carries
+prod's migrations table, so afterwards the twin is at exactly prod's schema level. If the
+import, the contact columns, the check or `after-seed.sql` fails, the twin is emptied again, so
+pre-prod never keeps a copy whose stored keys and addresses were not cleared; the next `migrate`
+or `seed` fills it.
+
+Before either command copies anything in pre-prod it reads `preprod/contact-columns.json` and
+refuses a repo with a database and no entry for it, and, when a column is declared, a run the
+owner's address did not reach. `migrate --env preprod` refuses then whether or not a migration
+is pending, so the refusal does not wait for the day one is. `migrate --env production` reads
+neither.
 
 The export writes each table's `CREATE TABLE` followed by its rows, in the order the tables
 were created, and D1 refuses a row whose foreign key names a table that does not exist yet
@@ -773,8 +812,9 @@ deploy that has a migration pending. An app whose prod database is still empty h
 
 `seed` refuses any target that is not the derived twin of its source
 with a database id of its own. The dump holds real rows and a deploy log may be public, so
-`seed` prints table names and counts only and keeps the dump outside the checkout. When
-the export, the import or `after-seed.sql` fails, `seed` prints one thing of wrangler's output:
+`seed` prints table names and counts only, one yes/no line for each contact column, and keeps
+the dump outside the checkout. When
+the export, the import, the replacing of addresses or `after-seed.sql` fails, `seed` prints one thing of wrangler's output:
 the error reason with its SQLite or D1 code, such as
 `[ERROR] no such table: main.country: SQLITE_ERROR`. It never prints statement text: everything
 from the first `VALUES (` to the end of the output is dropped before the reason is looked for,
@@ -799,6 +839,113 @@ npx wrangler@4.152.0 d1 execute <live database> --local --file <checkout>/prepro
 `--local` keeps the last two away from Cloudflare, so they show an error in the SQL, not one that
 only the remote service gives. `migrate` prints the end of a failed migration's output with the
 token and the account id masked and nothing dropped: that SQL is the app's own.
+
+#### Contact columns: no address but the owner's in the copy
+
+Some of the apps store other people's email addresses (time-track's users, quiz-app's takers),
+and a seed copies them. The owner's rule for every app is: in a pre-prod copy, every stored
+address of a person other than the owner is replaced by `user-<id>@preprod.invalid`, and the
+owner's own stays, so the owner signed in on pre-prod sees their own data. `.invalid` is a reserved name (RFC 2606): no
+mail can be delivered to it. Names, times and every other column stay as copied, and every
+table keeps live's row count, so a migration is still rehearsed on the same rows.
+
+**The declaration** is `preprod/contact-columns.json` in the app's repo. It sits beside
+`preprod/after-seed.sql` and `preprod/secrets.json` because that is where the tool already reads
+what an app says about its pre-prod copy, and because a file in the checkout is the one thing
+`check-env` in a pull request (no token), the seed on a runner and `bootstrap` on the owner's
+machine can all read. It maps each live database name to its list:
+
+```json
+{ "time-track": [{ "table": "users", "column": "email", "id": "id" }] }
+```
+
+| key | meaning |
+|---|---|
+| `table`, `column` | the column that stores an address |
+| `id` | the column of the same table the placeholder is built from: the row's primary key. It must be unique wherever `column` is, and must not itself be a contact column |
+
+An app that stores no address writes the empty list, `{ "election-atlas": [] }`. A database with
+no entry is refused by `check-env`, `seed` and `migrate --env preprod`; an entry with a key
+other than these three, a column named twice, or a file that is not this shape is refused too.
+The file is JSON with comments.
+
+**The rewrite** runs straight after the import, before the copy is checked and before
+`after-seed.sql`, inside the same failure envelope: if it fails, the twin is emptied. For each
+declared column:
+
+- a value that equals the owner's address stays exactly as stored;
+- every other value becomes `user-<id>@preprod.invalid`, from that row's `id` column;
+- NULL and the empty string hold no address and stay as they are.
+
+The owner's address is trimmed and lower-cased; a stored value counts as the owner's when
+`lower(trim(value))` equals it, which is how the apps store addresses. SQLite's `lower` folds
+ASCII letters only and its `trim` removes spaces only, so any other spelling of the owner's
+address is replaced like anyone else's. Placeholders are distinct where the `id` is, so a
+`UNIQUE` constraint on the column keeps holding; an `id` that is not unique fails the rewrite on
+such a column, and the seed with it. A trigger on a declared table would fire on the rewrite and
+change rows the copy must keep, so the triggers of those tables are dropped for the rewrite and
+created again, word for word, by the same file.
+
+**The proof** follows at once. For each declared column the seed asks the twin for the values
+that are not their own row's placeholder and compares them with the owner's address: the count
+of values that are neither must be 0, or the seed fails and the twin is emptied. The log gets
+one line for each column and nothing else about it, no count, no value, no statement:
+
+```
+seeded "demo-preprod" from a copy of prod: 5 table(s), 15 row(s); every table had the export's row count, 0 foreign-key violations
+  contact columns: users.email: placeholders verified: yes
+  contact columns: invites.sent_to: placeholders verified: yes
+```
+
+A failed proof reads `contact columns: users.email: placeholders verified: no; "demo-preprod"
+was emptied again, …`. An app with the empty list gets
+`contact columns: none declared for "<db>" in preprod/contact-columns.json`, so a log shows that
+the copy was left as copied because the app said so.
+
+**The owner's address** reaches a run as `PREPROD_OWNER_EMAIL`. In a job it is a secret of the
+repo's GitHub `preprod` environment, which `bootstrap --env preprod --apply` sets
+([above](#bootstrap---env-preprod-an-apps-twins)), handed to the step by the `seed` and
+`migrate` actions' `preprod-owner-email` input. On the owner's machine, when the variable is
+not set, the commands read it from the config file by the same rule `bootstrap` uses. The tool
+never prints it and masks it in anything of wrangler's it shows. It is never an argument of a
+child process: the rewrite's statements are written to a file in a directory of its own outside
+the checkout, readable by the user alone, and deleted as soon as wrangler has run it, as the
+dump is; the proof's query does not name it at all, and the values that query returns are
+compared in memory. Nothing with the address in it is left on the runner, and nothing is
+written where a later step could upload or cache it. The secret exists in `preprod` only, so a
+`seed` step runs in the pre-prod deploy job or from the owner's machine: a job that declares
+`environment: production` is not given it and is refused.
+
+**A column prod does not have yet.** A seed copies prod's schema, and the declaration is the
+repo's. So a pull request that adds a column for an address declares it in the same change, and
+the first pre-prod deploy then finds the column missing from the copy with a migration pending:
+the seed prints `…: prod does not have it yet; migrate replaces and proves it once the pending
+migration has added it`, and after the migrations `migrate` replaces and proves **every**
+declared column again (`after the migration, contact columns: …: placeholders verified: yes`).
+It does all of them because a migration can move addresses: rename a column, or fill a declared
+column from one the declaration no longer names. If the migration fails while a declared
+column was still to come, the twin is emptied too: it may hold addresses under the old name.
+A declared name the database does not have is
+refused, and the twin emptied, at the seed when no migration is pending, and after the
+migrations when one was: a misspelt declaration does not pass as a column that is still to come.
+
+**What this does not do.**
+
+- It replaces what is in the declared columns and nothing else. An address inside free text, a
+  JSON value or a column nobody declared is copied as it is; the declaration is the app's to
+  keep right, and the proof proves the declared columns only.
+- The rule takes hold at a seed. A twin that was seeded before the app declared its columns
+  keeps its old copy until the next seed: run one after the upgrade (`seed` from the owner's
+  machine, or the app's pre-prod deploy with its refresh input if its workflow has one).
+- Between the import and the rewrite, a few seconds, the twin holds the copied addresses, and a
+  deployed pre-prod Worker could read them, as during any seed. When a migration renames a
+  contact column, the old column holds them until that migration and the step after it have run,
+  in the same job.
+- A person who signs in on pre-prod, or types an address into it, stores a real address there.
+  The proof runs only as part of a seed, so it does not fail for that.
+- With the owner's address wrong, the copy has no row of the owner's: every address is replaced,
+  the proof passes, and the owner signed in on pre-prod sees an empty account. The seed cannot
+  tell that from an owner who has no data.
 
 ### `verify-deploy`, `status`, `release-gate`, `rollback`: which commit is running
 
@@ -833,7 +980,9 @@ GitHub makes such a record for any job that declares an environment, whatever th
 - no job but the deploy workflow's declares `environment: preprod`. A `seed`, `status` or
   `rollback` job there would add a newer `success` that hides a failed deploy or smoke check.
   Run those from the owner's machine, or in a job that declares `environment: production`, which
-  holds the same narrow deploy token.
+  holds the same narrow deploy token. It does not hold `PREPROD_OWNER_EMAIL`: a `seed` of an app
+  that declares a contact column runs from the owner's machine, or as a step of the pre-prod
+  deploy job itself.
 
 **A release needs the owner's word; the gate is not enough.** Since 2026-12-29 a release to
 live runs only on the owner's explicit word for that release. `release-gate` passing means the
@@ -985,6 +1134,10 @@ deploy job runs, so an app's workflow needs no npm install:
 which reads its flags from `INPUT_*` environment variables: an input is never pasted into a
 shell line. An input is named after the flag it sets; a repeatable flag takes one value per
 line. The job needs Node 20 or newer; `migrate` and `seed` also download wrangler with `npx`.
+`migrate`, `seed` and `check-env` take one input that is not a flag, `preprod-owner-email`
+(`${{ secrets.PREPROD_OWNER_EMAIL }}`, in a job that declares `environment: preprod`): it
+reaches the tool as the environment variable `PREPROD_OWNER_EMAIL`, like the two credentials,
+and an app that declares no contact column leaves it out.
 `release-gate` needs `contents: read` and `deployments: read` on the job's token. `check-env`
 reads the repo's two environments with the job's token unless `files-only` is `"true"`.
 `flags-check` needs a checkout and no token. `rollback` takes `broken`, `seen` and `by` for a
@@ -1052,6 +1205,39 @@ is a major version, `v3.0.0`, because a command refuses what it did not refuse b
   commit pre-prod runs.
 - `bootstrap` without `--env` now restricts `production`. That is run from the owner's machine,
   not from a workflow, and both existing apps are restricted already.
+
+#### Moving an app from version 3 to version 4
+
+Contact columns come with the first version cut after `v3.0.0`. By RELEASING.md's rule that is a
+major version, `v4.0.0`, because three commands refuse and need what they did not before:
+`check-env` refuses a repo with a database and no `preprod/contact-columns.json` entry for it,
+`seed` and `migrate --env preprod` refuse the same, and both need the owner's address when a
+column is declared. An app with no D1 database changes nothing. Every other app, in the pull
+request that names `@v4.0.0`:
+
+1. **Adds `preprod/contact-columns.json`**: each live database name with its contact columns,
+   or with `[]` if it stores no email address
+   ([Contact columns](#contact-columns-no-address-but-the-owners-in-the-copy)). time-track:
+   `{ "time-track": [{ "table": "users", "column": "email", "id": "id" }] }`.
+2. **If it declares a column, passes the secret** to the `migrate` step of the pre-prod deploy
+   job, and to a `seed` step if it has one:
+   `preprod-owner-email: ${{ secrets.PREPROD_OWNER_EMAIL }}`. The same input on the `check-env`
+   step of that job lets `check-env` confirm it before `migrate` needs it. The release job needs
+   nothing: `migrate --env production` does not read it.
+
+And once, from the owner's machine, for an app that declares a column: **re-run
+`bootstrap --env preprod --repo <owner/name> --clone <dir>`**, read the plan, and `--apply`. It
+sets `PREPROD_OWNER_EMAIL` in the `preprod` environment. If the config's `allowedEmails` holds
+more than one address, add `"ownerEmail"` to the config first; the plan says so. Without the
+secret the pre-prod deploy fails at `migrate`, before anything is copied.
+
+**An existing twin must be seeded again for the rule to take hold.** The rewrite is part of a
+seed. A pre-prod deploy seeds only when a migration is pending, so a twin that already holds a
+copy made by an earlier version keeps the copied addresses until the next seed: after the
+upgrade, run a seed once (`seed` from the owner's machine, or the app's pre-prod deploy with its
+refresh input if its workflow has one). An app whose twin has never been seeded, or is empty, needs no extra step:
+its first copy is made under the rule, provided the app is on `v4.0.0` with its declaration and
+the secret before that first seed.
 
 ## Feature switches
 
@@ -1690,7 +1876,8 @@ does not. Placeholder values:
   "domain": "example.com",
   "accountId": "0123456789abcdef0123456789abcdef",
   "team": "your-team",
-  "allowedEmails": ["you@example.com"]
+  "allowedEmails": ["you@example.com"],
+  "ownerEmail": "you@example.com"
 }
 ```
 
@@ -1700,6 +1887,7 @@ does not. Placeholder values:
 | `accountId` | the Cloudflare account id (32 hex characters) |
 | `team` | the Zero Trust team name: the `<team>` in `<team>.cloudflareaccess.com` |
 | `allowedEmails` | who may sign in; becomes the reusable policy's `include` rules |
+| `ownerEmail` | optional: which of `allowedEmails` is the owner's own address, the one a pre-prod copy of an app's data keeps ([Contact columns](#contact-columns-no-address-but-the-owners-in-the-copy)). Needed only when `allowedEmails` holds more than one; with exactly one, that one is the owner's. It must be one of `allowedEmails` |
 
 ### Keychain entries
 
@@ -1987,6 +2175,24 @@ database as it was. The atlas's real rows were not used. `test/preprod-seed-copy
 the same dumps in SQLite with foreign keys enforced, in one transaction and statement by
 statement; it shows what SQLite does with the SQL, not what a remote D1 import does.
 
+On 2026-12-29, for contact columns, a fourth local database was built the same way: a `UNIQUE`
+address column with the owner's row and three other people's, one stored in mixed case; a
+nullable address column that is not unique, keyed by a text id; a trigger on the first table
+that stamps the row and writes the old address into another table. Its export is
+`test/fixtures/wrangler-d1-contacts.json`. With the same local switch as before (every
+`--remote` replaced by `--local`; not part of the tool), `seed` ran on it with the real
+wrangler: the owner's rows kept their address as stored, every other row held its own
+placeholder, NULL and the empty string stayed, no other column changed, the trigger had not
+fired and was there again word for word, an `after-seed.sql` that read the addresses saw only
+the owner's and placeholders, and neither scratch directory was left. `migrate --env preprod`
+then rehearsed a migration that renames the address column, with the declaration naming the new
+column: the seed left it to the migration, and the step after the migration replaced and proved
+it. The local "live" database was read back unchanged. So locally wrangler answers several
+statements in one `--command` with one result set each, in order, an empty one for
+`PRAGMA table_info` of a missing column's table included, and runs a file holding
+`DROP TRIGGER`, `UPDATE` and `CREATE TRIGGER … BEGIN … END`. `test/preprod-contacts.test.mjs`
+runs the same statements in SQLite.
+
 **Run for real, with every write refused by a harness.** `bootstrap --env preprod` against
 election-atlas's main branch printed only `election-atlas-preprod` and
 `election-atlas-docs-preprod` and attempted no write; `bootstrap-site`, `check-env`,
@@ -2074,6 +2280,24 @@ services accept them.
     `seed` reads (on the `[ERROR]` line, or under it for a refused API call) is withheld;
   - `ANALYZE sqlite_schema` and rows for `sqlite_stat1`, which the export writes for a database
     that was ever analyzed (`PRAGMA optimize` does it): a local import takes them.
+- Contact columns against a remote database, at all. What only a real pre-prod seed can show:
+  - that a remote D1 runs the rewrite's file as the local one does, triggers dropped and created
+    again in it, and that wrangler exits with an error when a statement of it fails. If it did
+    not, the proof still decides: it is a query, and the values it returns are compared by the
+    tool;
+  - that `wrangler d1 execute --remote --json` answers several statements with one result set
+    each, in the order asked, with an empty one for `PRAGMA table_info` of a table that does not
+    exist. The tool refuses when the number of answers is not the number of questions; an answer
+    in another order would show as a declared column reported missing;
+  - that GitHub gives the step the `preprod` environment's `PREPROD_OWNER_EMAIL` through the
+    action's input, and that `bootstrap --env preprod --apply` sets it: `gh secret set` for this
+    name was never run;
+  - whether a job's own token may list an environment's secret names. GitHub's page for those
+    endpoints names collaborator access and a classic token's `repo` scope and says nothing of a
+    job's token, and the workflow `permissions` it lists have none for secrets (both read
+    2026-12-29). `check-env` treats a refused list as "not read", not as "missing";
+  - that an app's declaration names every column that holds an address. The tool was run on no
+    app's database; time-track's `users.email` is from its builder's notes.
 - That a copied value equals the source's. The check counts tables and rows and runs the
   foreign-key check; it compares no value. D1's documentation says an exported number passes
   through JavaScript's 52-bit precision, so an integer beyond it would arrive changed.

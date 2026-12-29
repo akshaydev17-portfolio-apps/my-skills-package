@@ -234,8 +234,10 @@ test("C5: a pre-prod database id that is live in another config of the run is re
 
 // --- CLI ---------------------------------------------------------------------------
 
-function clone(files) {
+/** A checkout of the files given and, unless one of them is the declaration itself, the declaration of an app that stores no address. */
+function clone(given) {
   const dir = mkdtempSync(join(tmpdir(), "portfolio-app-check-env-"));
+  const files = { "preprod/contact-columns.json": '{ "demo": [] }', ...given };
   for (const [file, text] of Object.entries(files)) {
     mkdirSync(join(dir, file, ".."), { recursive: true });
     writeFileSync(join(dir, file), text);

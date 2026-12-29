@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { parseJsonc } from "../skills/portfolio-app/scripts/lib/wrangler-config.mjs";
 import { main } from "../skills/portfolio-app/scripts/portfolio-app.mjs";
 import { ACCOUNT, DEPLOY_TOKEN, SETUP_TOKEN, config } from "./helpers.mjs";
-import { cloneWith, fixtureText, isWrite, preprodFetch, preprodRun, preprodWorld, worker, workerVersion } from "./preprod-helpers.mjs";
+import { cloneWith, fixtureText, isWrite, noContactColumns, preprodFetch, preprodRun, preprodWorld, worker, workerVersion } from "./preprod-helpers.mjs";
 
 const REPO = "owner/election-atlas";
 const ATLAS = fixtureText("election-atlas.wrangler.jsonc");
@@ -44,7 +44,7 @@ const quotedNames = (text) => [...text.matchAll(/"([^"]+)"/g)].map((m) => m[1]);
 
 test("the plan for election-atlas names only -preprod resources and writes nothing", async () => {
   const world = atlasWorld();
-  const cloneDir = cloneWith({ "backend/wrangler.jsonc": ATLAS });
+  const cloneDir = cloneWith({ "backend/wrangler.jsonc": ATLAS, ...noContactColumns("election-atlas") });
   const r = await bootstrap(world, cloneDir);
   assert.equal(r.code, 0, r.out);
   assert.match(r.out, /plan only; nothing changes without --apply/);

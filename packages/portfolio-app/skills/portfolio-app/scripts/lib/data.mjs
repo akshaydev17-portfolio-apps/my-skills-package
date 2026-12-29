@@ -17,11 +17,17 @@
 //
 // seed (pre-prod only) replaces the pre-prod database with a copy of prod:
 //   export prod → put the dump in an order D1 can import (dump.mjs) → drop everything in the
-//   twin → import the dump → check the copy → run the app's `preprod/after-seed.sql` if it
+//   twin → import the dump → replace other people's addresses in the app's contact columns and
+//   prove it (contacts.mjs) → check the copy → run the app's `preprod/after-seed.sql` if it
 //   has one → delete the dump.
 // The check: the twin has as many tables as the dump creates, each with as many rows as the
 // dump inserts, and `PRAGMA foreign_key_check` is empty. It runs before after-seed.sql, which
 // may delete rows.
+// The contact columns come first of all, so the copy holds other people's addresses for as
+// short a time as a separate step allows. A seed copies prod's schema, and the declaration is
+// the repo's: a declared column that prod does not have yet is left to the migration that adds
+// it, after which migrate replaces and proves every declared column once more. For those two
+// steps seed prints one yes/no line per column and nothing else: no count, no value.
 // The dump carries prod's migrations table, so afterwards the twin is at exactly prod's
 // schema level (wrangler 4.152.0, local databases; test/fixtures/wrangler-d1-lab.json).
 // The dump holds real rows and may pass through a public CI log, so seed prints table and
@@ -30,8 +36,8 @@
 // failure nobody can read cannot be fixed; without such a reason, and when a query that drops,
 // counts or checks the copy fails, only that the output is withheld. A failed migration's output
 // is the app's own SQL, so it is printed, with the token and account id masked.
-// If the import, the check or after-seed.sql fails, the twin is emptied again: it never keeps
-// prod's rows uncleared, and the next migrate finds every migration pending and seeds afresh.
+// If the import, the contact columns, the check or after-seed.sql fails, the twin is emptied
+// again: it never keeps prod's rows uncleared, and the next migrate finds every migration pending and seeds afresh.
 //
 // Neither touches a pre-prod database that is not the derived twin of a live one: the config
 // must say so, and so must Cloudflare, asked for the name of the database the id belongs to.
@@ -41,6 +47,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { d1Bookmark, getD1 } from "./cloudflare.mjs";
 import { databasesOf } from "./configs.mjs";
+import { CONTACTS_FILE, columnLabel, entriesFor, foldName, proofSql, provesPlaceholders, rewriteSql } from "./contacts.mjs";
 import { dependenciesFirst, fold, orderDump, referencedTables } from "./dump.mjs";
 import { PREPROD, PRODUCTION, twinName } from "./env.mjs";
 import { D1_PLACEHOLDERS } from "./wrangler-config.mjs";
@@ -68,10 +75,12 @@ export function parseWranglerJson(stdout) {
   return JSON.parse(stdout.slice(start));
 }
 
-/** Text wrangler printed, without its colour codes, the deploy token or the account id. */
-export function masked({ env = {} }, text) {
+/** Text wrangler printed, without its colour codes, the deploy token, the account id or the owner's address. */
+export function masked({ env = {}, contacts = null }, text) {
   let words = String(text).replace(/\u001b\[[0-9;]*m/g, "");
   for (const secret of [env.CLOUDFLARE_API_TOKEN, env.CLOUDFLARE_ACCOUNT_ID]) if (secret) words = words.split(secret).join("***");
+  // The address is compared without regard to case, so it is masked without regard to case.
+  if (contacts?.owner) words = words.replace(new RegExp(contacts.owner.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi"), "***");
   return words.replace(/\/accounts\/[0-9a-f]{32}/gi, "/accounts/***");
 }
 
@@ -102,10 +111,10 @@ function wranglerFailed(ctx, what, res) {
 const withSaid = (message, err) => (err.said ? `${message}\n  ${err.said}` : message);
 
 /**
- * Runs SQL and returns the rows of all its statements, in order. `quiet` withholds wrangler's own
- * words from the error, for the steps that handle real rows.
+ * Runs SQL and returns the rows of each of its statements, in order: one list per statement.
+ * `quiet` withholds wrangler's own words from the error, for the steps that handle real rows.
  */
-function query(ctx, configPath, environment, database, sql, { quiet = false } = {}) {
+function querySets(ctx, configPath, environment, database, sql, { quiet = false } = {}) {
   const res = wrangler(ctx, configPath, environment, ["d1", "execute", database, "--json", "--command", sql]);
   let parsed = null;
   try {
@@ -118,8 +127,11 @@ function query(ctx, configPath, environment, database, sql, { quiet = false } = 
     const said = [error?.text, ...(error?.notes ?? []).map((note) => note.text)].filter(Boolean).join(" ") || res.stderr.trim() || `exit ${res.code}`;
     throw new Error(`wrangler d1 execute on "${database}" failed${quiet ? ` (${WITHHELD})` : `: ${masked(ctx, said)}`}`);
   }
-  return parsed.flatMap((set) => set.results ?? []);
+  return parsed.map((set) => set.results ?? []);
 }
+
+/** `querySets`, as one list: the rows of all the statements, in order. */
+const query = (...args) => querySets(...args).flat();
 
 /**
  * Tables and views the app owns: not SQLite's own (`sqlite_…`), not Cloudflare's (`_cf_…`),
@@ -212,12 +224,89 @@ function checkCopy(ctx, configPath, database, expected) {
   return copied;
 }
 
-/** Replaces one verified pre-prod database with a copy of its live one. */
+/**
+ * Runs `work` on a pre-prod database that holds a copy of prod; if it throws, the database is
+ * emptied again before the error goes on, so it never keeps rows that were not cleared.
+ */
+function orEmptied(ctx, configPath, database, work) {
+  try {
+    return work();
+  } catch (err) {
+    try {
+      emptyDatabase(ctx, configPath, database);
+    } catch (left) {
+      throw new Error(withSaid(`${err.message}; emptying it again failed too (${left.message}), so it may hold prod's rows uncleared: run seed again before anything else`, err));
+    }
+    throw new Error(withSaid(`${err.message}; "${database}" was emptied again, so it holds no uncleared copy of prod`, err));
+  }
+}
+
+const labels = (entries) => entries.map(columnLabel).join(", ");
+
+/**
+ * Replaces other people's addresses in the declared columns of a pre-prod database, then proves
+ * it: per column, no value is left that is neither the owner's address nor its row's
+ * placeholder. Returns `{ lines, lagging }`: a yes line per column proved, and the entries
+ * whose table or column the database does not have (prod's schema may be behind the repo's).
+ * Throws when a column cannot be rewritten or its proof says no.
+ *
+ * The owner's address is in one place only: the SQL file of the rewrite, which is written into
+ * a directory of its own outside the checkout and deleted as soon as wrangler has run it. It is
+ * in no argument of a child process, and the proof's query does not name it: the values it
+ * returns are compared here, in memory, and never printed. A trigger on a declared table would
+ * fire on the rewrite and change rows the copy must keep as they are, so those triggers are
+ * dropped for the rewrite and made again, word for word, in the same file.
+ */
+function replaceContacts(ctx, configPath, database, entries) {
+  if (entries.length === 0) return { lines: [], lagging: [] };
+  const tables = [...new Map(entries.map((e) => [foldName(e.table), e.table])).values()];
+  const schema = querySets(ctx, configPath, PREPROD, database, [
+    ...tables.map((table) => `PRAGMA table_info(${ident(table)})`),
+    `SELECT name, tbl_name, sql FROM sqlite_master WHERE type = 'trigger' AND lower(tbl_name) IN (${tables.map((table) => `lower(${literal(table)})`).join(", ")})`,
+  ].join("; "), { quiet: true });
+  if (schema.length !== tables.length + 1) throw new Error(`reading the tables of the contact columns of "${database}" gave ${schema.length} answer(s) to ${tables.length + 1} question(s)`);
+  const columnsOf = new Map(tables.map((table, i) => [foldName(table), new Set(schema[i].map((column) => foldName(column.name)))]));
+  const has = (entry, column) => columnsOf.get(foldName(entry.table)).has(foldName(column));
+  const lagging = entries.filter((entry) => !has(entry, entry.column));
+  const present = entries.filter((entry) => has(entry, entry.column));
+  const noId = present.filter((entry) => !has(entry, entry.id));
+  if (noId.length > 0) throw new Error(`${CONTACTS_FILE} builds the placeholder of ${labels(noId)} from an "id" column the table does not have (${noId.map((e) => `"${e.id}"`).join(", ")})`);
+  if (present.length === 0) return { lines: [], lagging };
+
+  const rewritten = new Set(present.map((entry) => foldName(entry.table)));
+  const triggers = schema.at(-1).filter((trigger) => rewritten.has(foldName(trigger.tbl_name)));
+  const scratch = mkdtempSync(join(tmpdir(), "portfolio-app-contacts-"));
+  try {
+    const file = join(scratch, "contacts.sql");
+    writeFileSync(file, `${[
+      ...triggers.map((trigger) => `DROP TRIGGER ${ident(trigger.name)};`),
+      ...present.map((entry) => `${rewriteSql(entry, ctx.contacts.owner)};`),
+      ...triggers.map((trigger) => `${trigger.sql};`),
+    ].join("\n")}\n`, { mode: 0o600 });
+    const res = wrangler(ctx, configPath, PREPROD, ["d1", "execute", database, "--yes", "--file", file]);
+    if (res.code !== 0) throw wranglerFailed(ctx, `replacing other people's addresses in the contact columns of "${database}" failed`, res);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+
+  const proofs = querySets(ctx, configPath, PREPROD, database, present.map(proofSql).join("; "), { quiet: true });
+  if (proofs.length !== present.length) throw new Error(`the check of the contact columns of "${database}" gave ${proofs.length} answer(s) to ${present.length} question(s)`);
+  const unproved = present.filter((entry, i) => !provesPlaceholders(proofs[i], ctx.contacts.owner));
+  if (unproved.length > 0) throw new Error(`contact columns: ${labels(unproved)}: placeholders verified: no`);
+  return { lines: present.map((entry) => `contact columns: ${columnLabel(entry)}: placeholders verified: yes`), lagging };
+}
+
+/**
+ * Replaces one verified pre-prod database with a copy of its live one. Returns `{ lagging }`:
+ * the declared contact columns the copy does not have, which are left to a pending migration.
+ */
 function seedDatabase(ctx, configPath, { source, target }, cloneDir) {
   const scratch = mkdtempSync(join(tmpdir(), "portfolio-app-seed-"));
   const dump = join(scratch, "dump.sql");
   const afterSeed = join(cloneDir, AFTER_SEED_FILE);
+  const entries = entriesFor(ctx.contacts.listed, source.name);
   let counts;
+  let contact;
   try {
     const exported = wrangler(ctx, configPath, PRODUCTION, ["d1", "export", source.name, "--output", dump]);
     if (exported.code !== 0 || !existsSync(dump)) {
@@ -229,9 +318,15 @@ function seedDatabase(ctx, configPath, { source, target }, cloneDir) {
     writeFileSync(dump, expected.sql);
 
     emptyDatabase(ctx, configPath, target.name);
-    try {
+    orEmptied(ctx, configPath, target.name, () => {
       const imported = wrangler(ctx, configPath, PREPROD, ["d1", "execute", target.name, "--yes", "--file", dump]);
       if (imported.code !== 0) throw wranglerFailed(ctx, `importing the copy into "${target.name}" failed`, imported);
+      // First of all, so that the copy holds other people's addresses no longer than it must.
+      contact = replaceContacts(ctx, configPath, target.name, entries);
+      // A column the copy lacks is either one a pending migration adds, or a name that is wrong.
+      if (contact.lagging.length > 0 && pendingMigrations(ctx, { path: configPath }, PREPROD, target).pending.length === 0) {
+        throw new Error(`${CONTACTS_FILE} names ${labels(contact.lagging)}, which "${target.name}" does not have, and no migration is pending that could add it: correct the declaration`);
+      }
       counts = checkCopy(ctx, configPath, target.name, expected);
       checkForeignKeys(ctx, configPath, PREPROD, target.name, (tables) => `in the copy (in ${tables})`, { quiet: true });
       if (existsSync(afterSeed)) {
@@ -239,20 +334,34 @@ function seedDatabase(ctx, configPath, { source, target }, cloneDir) {
         if (cleared.code !== 0) throw wranglerFailed(ctx, `${AFTER_SEED_FILE} failed on "${target.name}"`, cleared);
         counts = tableCounts(ctx, configPath, PREPROD, target.name, { quiet: true });
       }
-    } catch (err) {
-      try {
-        emptyDatabase(ctx, configPath, target.name);
-      } catch (left) {
-        throw new Error(withSaid(`${err.message}; emptying it again failed too (${left.message}), so it may hold prod's rows uncleared: run seed again before anything else`, err));
-      }
-      throw new Error(withSaid(`${err.message}; "${target.name}" was emptied again, so it holds no uncleared copy of prod`, err));
-    }
+    });
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
   const total = Object.values(counts).reduce((a, b) => a + b, 0);
   ctx.log(`seeded "${target.name}" from a copy of prod: ${Object.keys(counts).length} table(s), ${total} row(s); every table had the export's row count, 0 foreign-key violations${existsSync(afterSeed) ? `; ${AFTER_SEED_FILE} applied` : ""}`);
+  if (entries.length === 0) ctx.log(`  contact columns: none declared for "${source.name}" in ${CONTACTS_FILE}`);
+  for (const line of contact.lines) ctx.log(`  ${line}`);
+  for (const entry of contact.lagging) ctx.log(`  contact columns: ${columnLabel(entry)}: prod does not have it yet; migrate replaces and proves it once the pending migration has added it`);
   for (const [table, n] of Object.entries(counts)) ctx.log(`  ${table}: ${n}`);
+  return { lagging: contact.lagging };
+}
+
+/**
+ * After the migrations of a pre-prod database that was seeded in this run: every declared
+ * contact column must exist by now, and each is replaced and proved once more. A migration can
+ * rename a column, or fill a declared one from a column the declaration no longer names, and
+ * what it moved was not replaced by the seed. If this fails the database is emptied.
+ */
+function contactsAfterMigration(ctx, configPath, { source, target }) {
+  const entries = entriesFor(ctx.contacts.listed, source.name);
+  if (entries.length === 0) return;
+  const { lines } = orEmptied(ctx, configPath, target.name, () => {
+    const contact = replaceContacts(ctx, configPath, target.name, entries);
+    if (contact.lagging.length > 0) throw new Error(`${CONTACTS_FILE} names ${labels(contact.lagging)}, which "${target.name}" does not have with every migration applied: correct the declaration`);
+    return contact;
+  });
+  for (const line of lines) ctx.log(`  after the migration, ${line}`);
 }
 
 /** Fails on any row of `PRAGMA foreign_key_check`; `state` says what is true of the migrations by then. */
@@ -265,7 +374,7 @@ function checkForeignKeys(ctx, configPath, environment, database, state, opts) {
 
 /**
  * Replaces each pre-prod database of `loaded` with a copy of its live one.
- * `ctx = { run, env, log, cf }`; `cloneDir` is where `preprod/after-seed.sql` is looked for;
+ * `ctx = { run, env, log, cf, contacts }` (`contacts` from `loadContacts`); `cloneDir` is where `preprod/after-seed.sql` is looked for;
  * `done` collects the names seeded, across the configs of one run.
  */
 export async function seedConfig(ctx, loaded, { cloneDir, done }) {
@@ -279,7 +388,7 @@ export async function seedConfig(ctx, loaded, { cloneDir, done }) {
 
 /**
  * Applies the pending migrations of every database `loaded` binds in `environment`.
- * `ctx = { run, env, log, cf }`; `done` collects the names migrated, across the configs of one run.
+ * `ctx = { run, env, log, cf, contacts }` (`contacts` from `loadContacts`, for pre-prod); `done` collects the names migrated, across the configs of one run.
  * Returns the number of migrations applied.
  */
 export async function migrateConfig(ctx, loaded, { environment, cloneDir, done }) {
@@ -302,9 +411,14 @@ export async function migrateConfig(ctx, loaded, { environment, cloneDir, done }
       log(`"${database.name}": all ${state.files.length} migration(s) are applied, 0 foreign-key violations — nothing to do`);
       continue;
     }
+    const pair = pairs.find((p) => p.target.name === database.name);
+    // A copy with a declared contact column still to come may hold addresses under another
+    // name (a column the migration renames), so it is not kept if the migration fails.
+    let keptOnFailure = (work) => work();
     if (environment === PREPROD) {
       log(`"${database.name}": ${state.pending.length} migration(s) pending — refreshing it from prod first, so they run on today's data`);
-      seedDatabase(ctx, loaded.path, pairs.find((p) => p.target.name === database.name), cloneDir);
+      const { lagging } = seedDatabase(ctx, loaded.path, pair, cloneDir);
+      if (lagging.length > 0) keptOnFailure = (work) => orEmptied(ctx, loaded.path, database.name, work);
       state = pendingMigrations(ctx, loaded, environment, database);
       if (state.pending.length === 0) {
         checkForeignKeys(ctx, loaded.path, environment, database.name, noneLeft);
@@ -317,10 +431,13 @@ export async function migrateConfig(ctx, loaded, { environment, cloneDir, done }
       log(`  Time Travel bookmark before the migration (restore point): ${await d1Bookmark(ctx.cf, database.id)}`);
     }
     const before = tableCounts(ctx, loaded.path, environment, database.name);
-    const res = wrangler(ctx, loaded.path, environment, ["d1", "migrations", "apply", database.name]);
-    if (res.code !== 0) throw new Error(`wrangler d1 migrations apply on "${database.name}" failed (exit ${res.code}):\n${masked(ctx, (res.stderr.trim() || res.stdout.trim()).split("\n").slice(-12).join("\n"))}`);
-    checkForeignKeys(ctx, loaded.path, environment, database.name,
-      (tables) => `after the migration (in ${tables}); it was applied and is NOT rolled back — restore to the bookmark above, or fix forward`);
+    keptOnFailure(() => {
+      const res = wrangler(ctx, loaded.path, environment, ["d1", "migrations", "apply", database.name]);
+      if (res.code !== 0) throw new Error(`wrangler d1 migrations apply on "${database.name}" failed (exit ${res.code}):\n${masked(ctx, (res.stderr.trim() || res.stdout.trim()).split("\n").slice(-12).join("\n"))}`);
+      checkForeignKeys(ctx, loaded.path, environment, database.name,
+        (tables) => `after the migration (in ${tables}); it was applied and is NOT rolled back — restore to the bookmark above, or fix forward`);
+    });
+    if (environment === PREPROD) contactsAfterMigration(ctx, loaded.path, pair);
     const after = tableCounts(ctx, loaded.path, environment, database.name);
     log(`  applied ${state.pending.length} migration(s); 0 foreign-key violations; rows per table, before → after:`);
     for (const table of [...new Set([...Object.keys(before), ...Object.keys(after)])].sort()) {
