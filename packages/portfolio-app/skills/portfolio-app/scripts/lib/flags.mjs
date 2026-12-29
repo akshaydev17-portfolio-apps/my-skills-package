@@ -361,17 +361,20 @@ export function formatAfterReport(entry, { repo }) {
 
 /**
  * The report the owner is owed after a broken live release was rolled back, from its entry
- * alone. The entry of an app with no switch store was never written: `unsaved` says why.
+ * alone. An entry the store did not take, or that has no store, is not in any log: `unsaved`
+ * says why. `switches_unread` is why the store could not be read, and `finish_with` the command
+ * that then switches off what is left; `already_back` marks a run that found the Workers back.
  */
 function formatRollbackReport(entry, { repo }) {
   const off = entry.changes.filter((c) => c.to === "off" && !c.by_release).map((c) => c.name);
   const sha = entry.released;
   const lines = [
     `AFTER-REPORT: ${repo}, live. The owner is owed this now.`,
-    `1. Rolled back at ${utc(entry.at)}: live went from ${entry.rolled_back_from ?? "the release that broke"} back to ${sha}.${(entry.withdrawn ?? []).length > 0 ? ` Release notes no longer served: ${entry.withdrawn.join(" | ")}` : ""}`,
+    `1. ${entry.already_back ? `Finished at ${utc(entry.at)}: an earlier run had already rolled live back to ${sha}.` : `Rolled back at ${utc(entry.at)}: live went from ${entry.rolled_back_from ?? "the release that broke"} back to ${sha}.`}${(entry.withdrawn ?? []).length > 0 ? ` Release notes no longer served: ${entry.withdrawn.join(" | ")}` : ""}`,
     `2. What was seen: "${entry.broken}" (${entry.seen})`,
-    `3. Switched off with it, because it was not on when ${sha.slice(0, 7)} was last live: ${off.length > 0 ? off.join(", ") : "nothing"}${entry.switches_note ? ` (${entry.switches_note})` : ""}`,
-    `4. Live now: commit ${entry.commit ?? `unknown (${entry.commit_problem})`}; ${entry.unsaved ? "the app has no switch store, so no switch is on" : describeOn(entry)}`,
+    entry.switches_unread ? `3. Switched off with it: nothing yet. Which switches are on is unknown, because the switch store could not be read: ${entry.switches_unread}. Once it can be read, run: ${entry.finish_with}`
+      : `3. Switched off with it, because it was not on when ${sha.slice(0, 7)} was last live: ${off.length > 0 ? off.join(", ") : "nothing"}${entry.switches_note ? ` (${entry.switches_note})` : ""}`,
+    `4. Live now: commit ${entry.commit ?? `unknown (${entry.commit_problem})`}; ${entry.no_store ? "the app has no switch store, so no switch is on" : entry.switches_unread ? "which switches are on is unknown" : describeOn(entry)}`,
     `5. Not touched: the app's data (a database change the release made stays), every other switch, pre-prod.`,
     `6. To put it back, which needs the owner's word: a new release (release.yml) of a commit that fixes it${off.length > 0 ? `; then each switch by name: portfolio-app flags on --env ${PRODUCTION} ${off.map((n) => `--flag ${n}`).join(" ")} --by <name> --word "<the owner's words>"` : ""}`,
     `7. Next: the fix goes to main, then to pre-prod, then back to the owner.`,
@@ -540,49 +543,52 @@ export const parseMerged = (stdout) => stdout.split("\x1e").slice(1).map((record
 }).filter((c) => c.subject !== "");
 
 /**
- * What a commit message says the change is behind: `{ stated, names, none, unread }`. A line
- * `Flag: <name>[, <name>…]` names switches; `Flag: none (<why>)` says it is behind none. A squash
- * commit that lists several commits' messages may hold several such lines, each on a line of
- * its own; `unread` holds the ones that are neither.
+ * What one commit message says the change is behind: `{ stated, names, none, unread }`. A line
+ * `Flag: <name>` names one switch; `Flag: none (<why>)` says it is behind none. `unread` holds
+ * what any other line starting with `Flag:` says.
  */
 export function flagLines(message) {
   const found = { stated: false, names: [], none: false, unread: [] };
-  for (const [, value] of String(message ?? "").matchAll(/^[ \t]*(?:[-*][ \t]+)?Flag:[ \t]*(.*?)[ \t]*$/gim)) {
+  for (const [, value] of message.matchAll(/^Flag:(.*)$/gm)) {
     found.stated = true;
-    if (/^none\b/i.test(value)) {
-      found.none = true;
-      continue;
-    }
-    const names = value.split(/[\s,]+/).filter(Boolean);
-    if (names.length === 0 || names.some((n) => !FLAG_NAME.test(n))) found.unread.push(value);
-    else for (const name of names) if (!found.names.includes(name)) found.names.push(name);
+    const name = value.slice(1);
+    if (/^ none \(.+\)$/.test(value)) found.none = true;
+    else if (value.startsWith(" ") && name !== "none" && FLAG_NAME.test(name)) {
+      if (!found.names.includes(name)) found.names.push(name);
+    } else found.unread.push(value.trim());
   }
   return found;
 }
 
+/** The messages in a commit body: each `* ` entry of the list GitHub writes for a squash of several commits, else the body itself. */
+const messagesOf = (body) => (/^\s*\* /.test(body) ? body.trimStart().split(/^(?=\* )/m) : [body]);
+
 /**
  * The merged changes of a release, split: `{ behind: [line], notBehind: [line], unstated }`.
- * A change is behind a switch only when its message says so, every line of it names a switch,
- * and the commit to be released declares each one. Anything else is counted as not behind a
- * switch, which is the side that goes live with the release: a missing or wrong line can
- * overstate what a release shows, never understate it.
+ * A change is behind a switch only when every commit message in it says so, every line of
+ * them names a switch, and the commit to be released declares each one. Anything else is
+ * counted as not behind a switch, which is the side that goes live with the release: a missing
+ * or wrong line can overstate what a release shows, never understate it.
  */
 export function splitMerged(merged, { declared, onAfter }) {
   const behind = [];
   const notBehind = [];
   let unstated = 0;
   for (const { subject, body } of merged) {
-    const said = flagLines(body);
-    const undeclared = said.names.filter((n) => !(n in declared));
-    if (!said.stated) {
+    const said = messagesOf(body).map(flagLines);
+    const names = [...new Set(said.flatMap((m) => m.names))];
+    const unread = said.flatMap((m) => m.unread);
+    const undeclared = names.filter((n) => !(n in declared));
+    if (said.every((m) => !m.stated)) {
       unstated += 1;
       notBehind.push(`${subject}   (no "Flag:" line)`);
-    } else if (said.unread.length > 0) notBehind.push(`${subject}   (its "Flag:" line could not be read: ${said.unread.join("; ")})`);
+    } else if (unread.length > 0) notBehind.push(`${subject}   (its "Flag:" line could not be read: ${unread.join("; ")})`);
     else if (undeclared.length > 0) notBehind.push(`${subject}   (says "Flag: ${undeclared.join(", ")}", which the commit to be released does not declare)`);
-    else if (said.none) notBehind.push(`${subject}${said.names.length > 0 ? `   (one part is behind ${said.names.join(", ")}, another says "Flag: none")` : ""}`);
+    else if (said.some((m) => m.none)) notBehind.push(`${subject}${names.length > 0 ? `   (one part is behind ${names.join(", ")}, another says "Flag: none")` : ""}`);
+    else if (said.some((m) => !m.stated)) notBehind.push(`${subject}   (one part is behind ${names.join(", ")}, another has no "Flag:" line)`);
     else {
-      const showing = said.names.filter((n) => onAfter(n));
-      behind.push(`${subject}   [${said.names.join(", ")}]${showing.length > 0 ? `   ${showing.join(", ")} ${showing.length > 1 ? "are" : "is"} ON in live after this release, so this shows with it` : ""}`);
+      const showing = names.filter((n) => onAfter(n));
+      behind.push(`${subject}   [${names.join(", ")}]${showing.length > 0 ? `   ${showing.join(", ")} ${showing.length > 1 ? "are" : "is"} ON in live after this release, so this shows with it` : ""}`);
     }
   }
   return { behind, notBehind, unstated };

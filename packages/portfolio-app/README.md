@@ -877,7 +877,8 @@ the one change to live that runs before the owner is asked. It does three things
 order:
 
 1. **The Workers**, exactly as `rollback` does, and under the same rule: if any Worker has no
-   version for the commit, or the app's switch store cannot be read, nothing is changed.
+   version for the commit, nothing is changed. They go first and never wait for the switch
+   store, which is read only after they are back.
 2. **One write to the app's live switch store**, holding all of:
    - *the switch-offs.* Every switch that is stored as on now and was not stored as on when
      that version was last live goes off. "Was on then" is read from the store's own log: the
@@ -906,11 +907,11 @@ order:
 ```
 portfolio-app rollback --env production --to aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa — a BROKEN live release — applying
   + roll Worker "demo" back to version v-a (aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa); it is running bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+  + Worker "demo" now serves version v-a (aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa)
 Switches (store "demo-flags")
   · live's log last saw aaaaaaa live at entry 2027-01-20T12:00:00Z-03030303: what was stored as on then stays, everything turned on since goes off
   - bill-search: on → off (it was not on when that version was last live)
   = mp-attendance: stays as it is (stored as on when aaaaaaa was last live)
-  + Worker "demo" now serves version v-a (aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa)
   recorded as 2027-01-20T12:00:00Z-05050505 by first-mate; live was running aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
   no longer served: Faster first load.
   live now: switches on: mp-attendance. A Worker serves the change within about a minute (it caches what it read).
@@ -927,12 +928,17 @@ done
 ```
 
 Without `--apply` it prints the Workers and the switches it would change, reads only, and
-prints no report. What it does when something is in the way:
+prints no report. A store that cannot be read is said in the plan and does not hold up the
+`--apply`. What it does when something is in the way (exit 1 always means that something is left
+to do, and the output says what):
 
 | case | what happens |
 |---|---|
 | the app has no switch store | the Workers are rolled back and the report is printed with "the app has no switch store"; it is kept nowhere, so send it at once |
-| the store cannot be read before anything has changed | exit 1, nothing is rolled back: which switches to switch off is not known. A plain `rollback` still works |
+| the store cannot be listed or read (the token lacks the permission, an outage, a garbled value, `FLAGS` bound to another store) | exit 1. The Workers are rolled back all the same. No switch is switched off and nothing is recorded; the report says that the switches are unknown, with the error, and is marked as not kept in the log. Once the store can be read, and before any other `flags` command, run the same command again: it finds the Workers back, switches off, records and prints the report |
+| a Worker refuses while others are already back | exit 1. It names the Workers that are back and those that are not. No switch is touched and no report is printed yet: run the same command again, which does the rest. A plain `rollback` names them the same way |
+| which commit live runs cannot be read after the Workers went back | exit 1. The switches go off and the report is printed, with the commit as unknown; the release record is left as it is. Run the same command again to record it |
+| the store cannot be read back after the write | exit 1, with the report. Check `flags status --env production` |
 | the store refuses the write after the Workers went back | exit 1. The Workers stay rolled back. It prints which switches are NOT switched off with the `flags off … --broken` line for them, the `flags rolled-back` line that records the rollback, and the report, marked as not kept in the log |
 | run again after it worked | live already runs the commit and nothing is left to switch off: it says so, writes nothing and prints no second report |
 | the clone does not have the commit returned to (a shallow checkout) | everything is done all the same; the report then lists the switches *stored* as on and says that which of them live serves could not be read |
@@ -1443,11 +1449,16 @@ Honest limits:
   The design's hosted checks ask pre-prod for "as live will be" with a per-request override;
   that override is not built ([below](#what-is-not-built-yet)), so a check of a combination
   happens only when pre-prod's own stored states are that combination.
-- A feature that goes on with a release without a flip (`WOULD GO ON`: its switch was already
-  stored as on in live, or the new commit removed its switch and kept it) is not held by a
-  record, because no command turns it on. `flags report` says before the release when no check
-  is recorded for it, and `flags release` still refuses until the owner's words name it.
-  Holding the release itself on a record is the release gate's fourth rule, which is not built.
+- A feature that goes on with a release without a flip (`WOULD GO ON`) is on as soon as the
+  release runs; no record holds the release itself. That is the release gate's fourth rule, which
+  is not built. What is held is recording it. When its switch was already stored as on in live,
+  `flags release` needs the switch named with `--flag` on the owner's words *and* its record for
+  that commit. Without the record, leaving out `--flag` does not help, because the feature is on
+  and not named: switch it off in live (`flags off --env production`), then record the release.
+  `flags rolled-back` holds a switch that comes back on with older code in the same way. A
+  feature whose switch the new commit removed and kept needs the owner's words and no record:
+  there is no switch left to check or to switch off. `flags report` says before the release when
+  no check is recorded for a switch that would go on.
 
 ### `flags report`: what the owner reads before a release
 
@@ -1508,14 +1519,18 @@ the two commits, from the clone. Each is put in one list by its own commit messa
 
 | the commit message has | it counts as |
 |---|---|
-| a line `Flag: <name>` (or `Flag: <name>, <name>`), each a switch the commit to be released declares | behind a switch, shown with the names |
+| a line `Flag: <name>`, or several such lines, each naming one switch the commit to be released declares | behind a switch, shown with the names |
 | a line `Flag: none (<why>)` | not behind a switch |
 | no `Flag:` line | not behind a switch, marked `(no "Flag:" line)` |
 | a `Flag:` line naming something the commit to be released does not declare, or that cannot be read | not behind a switch, with what it says |
 | both, in one commit (a squash of several) | not behind a switch: part of it is not |
+| a squash's list of several commits, one of them with no `Flag:` line | not behind a switch, marked `(one part is behind <name>, another has no "Flag:" line)` |
 
-A line counts when it stands on a line of its own, at the start or after a bullet, in any case
-(`flag:`). Everything the tool cannot be sure of is counted as **not** behind a switch, which is
+The line is exactly `Flag: <name>` or `Flag: none (<why>)`, at the start of a line, one switch a
+line. A squash of several commits is GitHub's list of their messages, each starting with `* `;
+every entry of that list needs its own line. A message that starts with `* ` is read as such a
+list, and so is every further line in it that starts with `* `: write a list inside a commit
+message with `-`. Everything the tool cannot be sure of is counted as **not** behind a switch, which is
 the list that reaches every visitor with the release. A change behind a switch that is on in
 live after the release is marked as showing with it. The list says where a change's *message*
 puts it; the tool does not read the diff, so a commit that says `Flag: mp-attendance` and also
@@ -1525,8 +1540,8 @@ changes a page outside the switch is listed as behind it.
 existing apps a squash merge takes its message from the branch's commit messages
 (`squash_merge_commit_message: COMMIT_MESSAGES`, read from `election-atlas` and `site-themes` on
 2026-12-29; which kind of merge each pull request used was not read), so a `Flag:` line written
-only in a pull request's *description* does not reach the squash commit: write it in a commit
-message of the branch, or have the repo's setting changed to the pull request's title and
+only in a pull request's *description* does not reach the squash commit: write it in the message
+of every commit of the branch, or have the repo's setting changed to the pull request's title and
 description (the owner's, in the repo's settings). Both repos also allow a merge commit. Its
 own message is GitHub's "Merge pull request …" with no `Flag:` line, and it is the one commit
 the first-parent reading sees, so a change merged that way counts as not behind a switch.

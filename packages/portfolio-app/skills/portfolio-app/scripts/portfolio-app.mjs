@@ -40,7 +40,7 @@ import { migrateConfig, seedConfig } from "./lib/data.mjs";
 import { applyRollback, formatStatus, fullSha, planRollback, releaseGate, runningVersion, verifyDeploy } from "./lib/deploys.mjs";
 import { PREPROD, PRODUCTION, SERVICE_TOKEN_NAME, parseEnvironment, preprodHost } from "./lib/env.mjs";
 import {
-  MERGED_FORMAT, declarationAt, describeChange, describeOn, draftEntry, envName, findStore, flipRequestProblems, formatAfterReport, formatEntry, formatReport,
+  MERGED_FORMAT, declarationAt, describeChange, describeOn, draftEntry, emptyState, envName, findStore, flipRequestProblems, formatAfterReport, formatEntry, formatReport,
   formatStatus as formatFlagStatus, lastLiveState, lookupStore, nextState, parseMerged, planFlip, readLog, readState, rollbackSwitchOffs, runningCommit, servedNotes, servedOn,
   shownBy, sinceLastRelease, storedOn, writeEntry,
 } from "./lib/flags.mjs";
@@ -142,6 +142,7 @@ pre-prod (preprod.<domain>, every app behind one sign-in app; the README has the
       off, the rollback is recorded, and the release notes recorded since are withdrawn. Then
       it prints the report the owner is owed. It turns nothing on. It needs no word from the
       owner beforehand; the report is owed at once.
+      The Workers never wait for the store. Exits 1 when something is left to do, and says what.
   portfolio-app verify --env preprod [--path /<prefix>] [--domain <host>] [--team <team>]
       Exits 0 only when the pre-prod hostname redirects to Cloudflare Access.
   The commands a deploy job runs take the deploy token from CLOUDFLARE_API_TOKEN and the
@@ -454,6 +455,9 @@ async function releaseGateCommand(values, deps) {
   return ok ? 0 : 1;
 }
 
+/** An API error names the path it failed on, and the path of an account call holds the account id. */
+const withoutAccount = (message) => String(message).replace(/\/accounts\/[0-9a-f]{32}/g, "/accounts/<account>");
+
 async function rollbackCommand(values, deps) {
   if (values.env === undefined) throw new UsageError(`rollback needs --env ${PREPROD} or --env ${PRODUCTION}`);
   const environment = environmentArg(values);
@@ -475,12 +479,47 @@ async function rollbackCommand(values, deps) {
 }
 
 /**
+ * What a rollback of a broken release to `sha` finds in the app's live switch store:
+ * `{ store, state, then, record, notes, changes, kept }`, `{ store: null }` when the app has
+ * none, or `{ unread }`, why it could not be read. `before` is what live ran before the rollback.
+ */
+async function readRollbackSwitches(ctx, { sha, before }) {
+  const { cf, repo, environment, configs } = ctx;
+  try {
+    const store = await lookupStore(cf, { repo, environment, configs });
+    if (!store) return { store: null };
+    const state = await readState(cf, store.id);
+    const then = await lastLiveState(cf, store.id, sha);
+    const shown = before.sound ? shownBy(before.sound, state) : new Set();
+    return { store, state, then, record: await readRecord(cf, store.id), notes: await readKey(cf, store.id, NOTES_KEY), ...rollbackSwitchOffs(state, then, shown) };
+  } catch (err) {
+    return { unread: withoutAccount(err.message) };
+  }
+}
+
+function logRollbackSwitches(deps, found, { repo, sha }) {
+  const short = sha.slice(0, 7);
+  if (found.unread) deps.log(`Switches: unknown, the switch store could not be read: ${found.unread}`);
+  else if (!found.store) deps.log(`Switches: ${repo} has no switch store, so there is none to switch off`);
+  else {
+    deps.log(`Switches (store "${found.store.title}")`);
+    deps.log(found.then.entry ? `  · live's log last saw ${short} live at entry ${found.then.entry}: what was stored as on then stays, everything turned on since goes off`
+      : `  · live's log has no entry written while ${short} was live (its ${found.then.read} newest read), so nothing is known to have been on then: every switch stored as on goes off`);
+    for (const change of found.changes) deps.log(`  - ${describeChange(change)}`);
+    for (const name of found.kept) deps.log(`  = ${name}: stays as it is (stored as on when ${short} was last live)`);
+    if (found.changes.length === 0 && found.kept.length === 0) deps.log(`  · no switch is stored as on`);
+  }
+}
+
+/**
  * `rollback --env production --broken … --seen …`: a broken live release. It rolls each Worker
  * back as `rollback` does, then, in one write to the app's live switch store, switches off every
  * switch that was not on when the version returned to was last live, records the rollback, and
  * prints the report the owner is owed. It turns nothing on.
  *
- * The Workers go first and the store second: a release that is broken is rolled back at once.
+ * The Workers go first and never wait for the store: a release that is broken is rolled back at
+ * once. Whatever cannot be read or written after that is said, with the command that finishes
+ * it, the report is printed all the same, and the exit code is 1.
  * A Worker keeps the switch states it read for up to about a minute, so for that long the older
  * code can still serve a switch that this command has switched off.
  */
@@ -490,91 +529,87 @@ async function brokenRollbackCommand(values, deps, { environment, sha }) {
   const { cloneDir, configs } = workerConfigs(values, deps.run);
   const repo = flagsRepo(values, deps.run, cloneDir, "rollback --broken");
   const cf = deployCf(values, deps);
-  const workers = workersOf(configs, environment).map((w) => w.worker);
-  const actions = await planRollback(cf, workers, sha);
-  const from = await runningCommit(cf, workers);
-  const short = sha.slice(0, 7);
-
-  // Read-only: what the store holds, and what its log says was on when this version was last live.
-  const store = await lookupStore(cf, { repo, environment, configs });
-  const ctx = { environment, cloneDir, configs, repo, cf, store };
-  let found = null;
-  if (store) {
-    const state = await readState(cf, store.id);
-    const then = await lastLiveState(cf, store.id, sha);
-    let shown = new Set();
-    try {
-      if (from.sha) shown = shownBy(declarationAt(deps.run, cloneDir, from.sha).declaration, state);
-    } catch {
-      // Without the commit that broke, a switch is listed as "stored on".
-    }
-    found = { state, then, record: await readRecord(cf, store.id), ...rollbackSwitchOffs(state, then, shown) };
-  }
-
+  const ctx = { environment, cloneDir, configs, repo, cf };
+  const actions = await planRollback(cf, workersOf(configs, environment).map((w) => w.worker), sha);
+  const before = await runningOrUnknown(ctx, deps.run);
   const conflict = actions.some((a) => a.state === "conflict");
   const mark = { ok: "✓", create: "+", conflict: "✗" };
   deps.log(`portfolio-app rollback --env ${environment} --to ${sha} — a BROKEN live release — ${values.apply && !conflict ? "applying" : "plan only; nothing changes without --apply"}`);
   for (const a of actions) deps.log(`  ${mark[a.state]} ${a.summary}`);
-  if (!store) deps.log(`Switches: ${repo} has no switch store, so there is none to switch off`);
-  else {
-    deps.log(`Switches (store "${store.title}")`);
-    deps.log(found.then.entry ? `  · live's log last saw ${short} live at entry ${found.then.entry}: what was stored as on then stays, everything turned on since goes off`
-      : `  · live's log has no entry written while ${short} was live (its ${found.then.read} newest read), so nothing is known to have been on then: every switch stored as on goes off`);
-    for (const change of found.changes) deps.log(`  - ${describeChange(change)}`);
-    for (const name of found.kept) deps.log(`  = ${name}: stays as it is (stored as on when ${short} was last live)`);
-    if (found.changes.length === 0 && found.kept.length === 0) deps.log(`  · no switch is stored as on`);
-  }
   if (conflict) return 2;
-  if (!values.apply) return 0;
+  if (!values.apply) {
+    const planned = await readRollbackSwitches(ctx, { sha, before });
+    logRollbackSwitches(deps, planned, { repo, sha });
+    if (planned.unread) deps.log(`  The Workers do not wait for it: with --apply they are rolled back all the same.`);
+    return 0;
+  }
 
   const rolled = actions.some((a) => a.state === "create");
-  await applyRollback({ cf, log: deps.log }, actions, sha);
-  const unsaved = (why) => ({ unsaved: why });
-  const logged = { released: sha, notes: [], rolled_back_from: from.sha && from.sha !== sha ? from.sha : null };
-  if (!store) {
-    // No store, so no log to keep the report in: it is printed, and that is the whole record.
-    const commit = await runningCommit(cf, workers);
-    if (!rolled) {
-      deps.log(`${envName(environment)} is already running ${sha}; nothing was changed`);
-      return 0;
-    }
-    const entry = draftEntry(writer(ctx, deps), { environment, kind: "rollback", state: { flags: {} }, declaration: null, request, commit, logged: { ...logged, ...unsaved("This report is not kept anywhere: the app has no switch store. Send it now.") }, owed: true });
-    for (const line of ["", ...formatAfterReport(entry, { repo })]) deps.log(line);
-    deps.log("done");
-    return 0;
+  try {
+    await applyRollback({ cf, log: deps.log }, actions, sha);
+  } catch (err) {
+    deps.log(`✗ ${withoutAccount(err.message)}`);
+    deps.log(`  No switch was switched off and no report is printed yet: the same command does both once every Worker is back.`);
+    return 1;
   }
 
-  const running = await runningDeclaration(ctx, deps.run);
+  const running = await runningOrUnknown(ctx, deps.run);
+  const found = await readRollbackSwitches(ctx, { sha, before });
+  logRollbackSwitches(deps, found, { repo, sha });
   const where = envName(environment);
-  const placed = running.commit.sha === sha && found.record.live !== sha ? recordProblem(found.record, { sha, rollback: true, where }) : null;
-  const moves = running.commit.sha === sha && found.record.live !== sha && !placed;
+  const again = `portfolio-app rollback --env ${PRODUCTION} --to ${sha} --broken "<what broke>" --seen <what showed it> --by ${request.by} --apply`;
+  const confirmed = running.commit.sha === sha;
+  if (!confirmed) deps.log(`! ${where} could not be confirmed to run ${sha} after the rollback (${running.commit.sha ? `it is running ${running.commit.sha}` : running.commit.problem}), so the release record is left as it is. Run the same command again: ${again}`);
+  const logged = { released: sha, notes: [], rolled_back_from: before.commit.sha && before.commit.sha !== sha ? before.commit.sha : null, ...(rolled ? {} : { already_back: true }) };
+  const printReport = (entry) => {
+    for (const line of ["", ...formatAfterReport(entry, { repo })]) deps.log(line);
+  };
+  /** The report when no log entry holds it: `why` says so in it. */
+  const printUnsaved = (state, extra, why) => printReport(draftEntry(writer(ctx, deps), { environment, kind: "rollback", state, declaration: running.sound, request, commit: running.commit, logged: { ...logged, ...extra, unsaved: why }, owed: true }));
+
+  if (found.unread) {
+    deps.log(`✗ the Workers are rolled back, but the switch store could NOT be read, so no switch was switched off and the rollback is not recorded`);
+    deps.log(`  Once the store can be read, and before any other flags command, run the same command again: ${again}`);
+    printUnsaved(emptyState(), { switches_unread: found.unread, finish_with: again }, "This report is not kept in the log: the store could not be read. Send it now.");
+    return 1;
+  }
+  if (!found.store) {
+    // No store, so no log to keep the report in: it is printed, and that is the whole record.
+    if (!rolled) {
+      deps.log(`${where} is already running ${sha}; nothing was changed`);
+      return confirmed ? 0 : 1;
+    }
+    printUnsaved(emptyState(), { no_store: true }, "This report is not kept anywhere: the app has no switch store. Send it now.");
+    deps.log(confirmed ? "done" : "rolled back, but not confirmed");
+    return confirmed ? 0 : 1;
+  }
+
+  const placed = confirmed && found.record.live !== sha ? recordProblem(found.record, { sha, rollback: true, where }) : null;
+  const moves = confirmed && found.record.live !== sha && !placed;
+  if (placed) deps.log(`! ${placed}. The notes of the release that went away are still served until then.`);
   if (!rolled && found.changes.length === 0 && !moves) {
     deps.log(`${where} is already running ${sha} and no switch is left to switch off; nothing was written`);
-    return 0;
+    return confirmed ? 0 : 1;
   }
-  if (running.commit.sha !== sha) deps.log(`! ${where} is not running ${sha} after the rollback (${running.commit.sha ?? running.commit.problem}); the switches are switched off all the same, and the release record is left as it is`);
-  if (placed) deps.log(`! ${placed}. The notes of the release that went away are still served until then.`);
   const why = `${where} was rolled back to ${sha}: ${request.broken}`;
-  const entryOf = { store, environment, kind: "rollback", state: found.state, declaration: running.sound, changes: found.changes, request, commit: running.commit, owed: true,
-    logged: { ...logged, ...(found.then.entry ? { on_then: found.then.on, on_then_entry: found.then.entry } : { switches_note: `live's log has no entry from when ${short} was live, so every switch that was stored as on went off` }) } };
   let written;
   try {
-    written = await writeEntry(writer(ctx, deps), { ...entryOf, record: found.record, notes: await readKey(cf, store.id, NOTES_KEY),
-      nextRecord: moves ? (stamp) => goLive(found.record, { sha, notes: [], why, ...stamp }) : null });
+    written = await writeEntry(writer(ctx, deps), { store: found.store, environment, kind: "rollback", state: found.state, declaration: running.sound, changes: found.changes, request, commit: running.commit, owed: true,
+      logged: { ...logged, ...(found.then.entry ? { on_then: found.then.on, on_then_entry: found.then.entry } : { switches_note: `live's log has no entry from when ${sha.slice(0, 7)} was live, so every switch that was stored as on went off` }) },
+      record: found.record, notes: found.notes, nextRecord: moves ? (stamp) => goLive(found.record, { sha, notes: [], why, ...stamp }) : null });
   } catch (err) {
     // The Workers are back; the store is not written. Say exactly what is left, and still give the report.
     const names = found.changes.map((c) => c.name);
-    deps.log(`✗ the Workers are rolled back, but the switch store was NOT written: ${err.message}`);
+    deps.log(`✗ the Workers are rolled back, but the switch store was NOT written: ${withoutAccount(err.message)}`);
     if (names.length > 0) deps.log(`  NOT switched off: ${names.join(", ")}. Do it now: portfolio-app flags off --env ${PRODUCTION} ${names.map((n) => `--flag ${n}`).join(" ")} --by ${request.by} --broken "<what broke>" --seen <what showed it>`);
     deps.log(`  Then record the rollback: portfolio-app flags rolled-back --env ${PRODUCTION} --to ${sha} --by ${request.by} --broken "<what broke>" --seen <what showed it>`);
-    const entry = draftEntry(writer(ctx, deps), { ...entryOf, changes: [], logged: { ...logged, switches_note: names.length > 0 ? `NOT switched off, the store could not be written: ${names.join(", ")}` : "the store could not be written", ...unsaved("This report is not kept in the log: the store could not be written. Send it now.") } });
-    for (const line of ["", ...formatAfterReport(entry, { repo })]) deps.log(line);
+    printUnsaved(found.state, { switches_note: names.length > 0 ? `NOT switched off, the store could not be written: ${names.join(", ")}` : "the store could not be written" }, "This report is not kept in the log: the store could not be written. Send it now.");
     return 1;
   }
-  const code = await reportWrite(ctx, deps, written);
-  for (const line of ["", ...formatAfterReport(written.entry, { repo })]) deps.log(line);
-  deps.log(code === 0 ? "done" : "written, but not confirmed");
-  return code;
+  const code = await reportWrite({ ...ctx, store: found.store }, deps, written);
+  printReport(written.entry);
+  deps.log(code !== 0 ? "written, but not confirmed" : confirmed ? "done" : "rolled back, but not confirmed");
+  return confirmed ? code : 1;
 }
 
 /** The flags.json in the clone as it is on disk, or the empty declaration when there is none. */
@@ -657,6 +692,15 @@ async function readRunningDeclaration({ cf, configs, environment, cloneDir }, ru
   return { commit, ...declarationOnDisk(cloneDir), from: "clone", unread: commit.problem };
 }
 
+/** As runningDeclaration, with a failed read of Cloudflare as an unknown commit: for a rollback, which no read may stop half-way. */
+async function runningOrUnknown(ctx, run) {
+  try {
+    return await runningDeclaration(ctx, run);
+  } catch (err) {
+    return { commit: { sha: null, problem: withoutAccount(err.message), deployedAt: null }, sound: null };
+  }
+}
+
 async function flagsStatusCommand(values, deps) {
   const ctx = await flagsContext(values, deps, "status");
   const running = await runningDeclaration(ctx, deps.run);
@@ -685,7 +729,13 @@ async function reportWrite(ctx, deps, written) {
   for (const note of entry.withdrawn ?? []) deps.log(`  no longer served: ${note}`);
   for (const note of entry.restored ?? []) deps.log(`  served again: ${note}`);
   if (!entry.changes.some((c) => !c.by_release)) return 0;
-  const back = await readState(ctx.cf, ctx.store.id);
+  let back;
+  try {
+    back = await readState(ctx.cf, ctx.store.id);
+  } catch (err) {
+    deps.log(`✗ it was written, but the store could not be read back: ${withoutAccount(err.message)}. Run "flags status" before relying on it`);
+    return 1;
+  }
   if (JSON.stringify(storedOn(back)) !== JSON.stringify(entry.stored_on_after)) {
     deps.log(`✗ the store answered with other switches on (${storedOn(back).join(", ") || "none"}) than were written (${entry.stored_on_after.join(", ") || "none"}): run "flags status" before relying on it`);
     return 1;
@@ -1250,8 +1300,7 @@ export async function main(argv, deps) {
     if (command in COMMANDS) return await COMMANDS[command](values, deps);
     throw new UsageError(`unknown command "${command}"`);
   } catch (err) {
-    // An API error names the path it failed on, and the path of an account call holds the account id.
-    deps.error(`portfolio-app: ${String(err.message).replace(/\/accounts\/[0-9a-f]{32}/g, "/accounts/<account>")}`);
+    deps.error(`portfolio-app: ${withoutAccount(err.message)}`);
     if (err instanceof UsageError || err.code?.startsWith("ERR_PARSE_ARGS")) {
       deps.error(USAGE);
       return 2;

@@ -12,19 +12,18 @@ import { DECLARED, REPO, cli, cloneOf, flagsWorld, isWrite, writeConfig } from "
 const report = (world) => cli(main, world, ["flags", "report", "--repo", REPO, "--clone", cloneOf(), "--config", writeConfig()]);
 const changes = (out) => out.slice(out.indexOf("A release would move"), out.indexOf("\n\nFeatures behind a switch"));
 
-test("a commit message says what the change is behind: Flag: <name>, several names, or none with a reason", () => {
+test("a commit message says what the change is behind: Flag: <name>, one switch a line, or none with a reason", () => {
   assert.deepEqual(flagLines("Adds the figures.\n\nFlag: mp-attendance\n"), { stated: true, names: ["mp-attendance"], none: false, unread: [] });
-  assert.deepEqual(flagLines("flag:  mp-attendance, mp-attendance-chart  \n").names, ["mp-attendance", "mp-attendance-chart"]);
+  assert.deepEqual(flagLines("Flag: mp-attendance\r\nFlag: mp-attendance-chart\r\n").names, ["mp-attendance", "mp-attendance-chart"]);
   assert.deepEqual(flagLines("Flag: none (a fix to a page that is already live)"), { stated: true, names: [], none: true, unread: [] });
-  // A squash commit that lists its commits' messages: each line counts, indented or after a bullet.
-  assert.deepEqual(flagLines("* add the figures\n\n  Flag: mp-attendance\n\n* fix the footer\n\n* Flag: none (footer)\n"), { stated: true, names: ["mp-attendance"], none: true, unread: [] });
-  // Not a line of its own, or no line at all: nothing is stated.
+  // Only that form, at the start of a line: nothing is stated by any other.
+  for (const other of ["flag: mp-attendance", "  Flag: mp-attendance", "- Flag: mp-attendance", "* Flag: mp-attendance"]) assert.equal(flagLines(other).stated, false, other);
   assert.equal(flagLines("This is behind a Flag: mp-attendance, see below").stated, false);
   assert.equal(flagLines("").stated, false);
-  assert.equal(flagLines(undefined).stated, false);
   // A value that is no switch name is kept as unread, never taken for one.
   assert.deepEqual(flagLines("Flag: MP Attendance!").unread, ["MP Attendance!"]);
   assert.deepEqual(flagLines("Flag:").unread, [""]);
+  assert.deepEqual(flagLines("Flag: mp-attendance, bill-search\nFlag: none\nFlag:bill-search"), { stated: true, names: [], none: false, unread: ["mp-attendance, bill-search", "none", "bill-search"] });
   assert.deepEqual(parseMerged(`\x1eone\x1fbody a\nFlag: x\n\n\x1etwo\x1f\n`), [{ subject: "one", body: "body a\nFlag: x\n\n" }, { subject: "two", body: "\n" }]);
   assert.deepEqual(parseMerged("\n"), []);
 });
@@ -33,11 +32,11 @@ test("a change is behind a switch only when every line of it names a switch the 
   const split = (commits, on = []) => splitMerged(commits, { declared: DECLARED, onAfter: (name) => on.includes(name) });
   assert.deepEqual(split([
     { subject: "figures", body: "Flag: mp-attendance" },
-    { subject: "chart and figures", body: "Flag: mp-attendance-chart, mp-attendance" },
+    { subject: "chart and figures", body: "Flag: mp-attendance-chart\nFlag: mp-attendance" },
     { subject: "typo", body: "Flag: none (a typo)" },
     { subject: "no line", body: "just words" },
     { subject: "wrong name", body: "Flag: mp-atendance" },
-    { subject: "two wrong names", body: "Flag: yes please" },
+    { subject: "two wrong names", body: "Flag: yes\nFlag: please" },
     { subject: "half", body: "Flag: bill-search\nFlag: none (the footer)" },
   ]), {
     behind: ["figures   [mp-attendance]", "chart and figures   [mp-attendance-chart, mp-attendance]"],
@@ -51,9 +50,22 @@ test("a change is behind a switch only when every line of it names a switch the 
     unstated: 1,
   });
   assert.deepEqual(split([{ subject: "bad", body: "Flag: Not A Name" }]).notBehind, ['bad   (its "Flag:" line could not be read: Not A Name)']);
+  assert.deepEqual(split([{ subject: "two on one line", body: "Flag: mp-attendance, bill-search" }]).notBehind, ['two on one line   (its "Flag:" line could not be read: mp-attendance, bill-search)']);
   // Behind a switch that is on in live after the release: it is said, because it shows at once.
   assert.deepEqual(split([{ subject: "tune the figures", body: "Flag: mp-attendance" }], ["mp-attendance"]).behind,
     ["tune the figures   [mp-attendance]   mp-attendance is ON in live after this release, so this shows with it"]);
+});
+
+test("a squash of several commits is behind a switch only when each commit's own message says so", () => {
+  const split = (body) => splitMerged([{ subject: "squash", body }], { declared: DECLARED, onAfter: () => false });
+  const oneUnsaid = { behind: [], notBehind: ['squash   (one part is behind mp-attendance, another has no "Flag:" line)'], unstated: 0 };
+  assert.deepEqual(split("* add figures\n\nFlag: mp-attendance\n\n* change the live home page header\n"), oneUnsaid);
+  assert.deepEqual(split("* change the live home page header\r\n\r\n* add figures\r\n\r\nFlag: mp-attendance\r\n"), oneUnsaid);
+  assert.deepEqual(split("* add figures\n\nFlag: mp-attendance\n\n* add search\n\nFlag: bill-search\n"), { behind: ["squash   [mp-attendance, bill-search]"], notBehind: [], unstated: 0 });
+  assert.deepEqual(split("* add figures\n\nFlag: mp-attendance\n\n* fix the footer\n\nFlag: none (the footer)\n").notBehind, ['squash   (one part is behind mp-attendance, another says "Flag: none")']);
+  assert.deepEqual(split("* one\n\n* two\n"), { behind: [], notBehind: ['squash   (no "Flag:" line)'], unstated: 1 });
+  // One commit's message that has a list in it is one message.
+  assert.deepEqual(split("Adds:\n* figures\n* a legend\n\nFlag: mp-attendance\n").behind, ["squash   [mp-attendance]"]);
 });
 
 test("flags report splits the merged changes, and asks git for each commit's subject and message", async () => {

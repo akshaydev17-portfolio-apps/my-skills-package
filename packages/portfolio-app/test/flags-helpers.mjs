@@ -64,6 +64,7 @@ export function flagsFetch(state) {
       const pairs = JSON.parse(init.body);
       const failed = pairs.filter((p) => (state.kvUnsuccessful ?? []).includes(p.key)).map((p) => p.key);
       for (const p of pairs) if (!failed.includes(p.key) && !state.kvDropsWrites) values[p.key] = p.value;
+      if (state.kvBlindAfterWrite) state.kvReadFails = true;
       return json(200, okBody({ successful_key_count: pairs.length - failed.length, unsuccessful_keys: failed }));
     }
     if (one[2] === "keys" && method === "GET") {

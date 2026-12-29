@@ -110,10 +110,14 @@ export function preprodFetch(state) {
       const [, name, area, id] = script;
       const found = state.workers[decodeURIComponent(name)];
       if (!found) return json(recorded.missingWorker.status, clone(recorded.missingWorker.body));
+      const down = () => json(500, { success: false, errors: [{ code: 10001, message: "service temporarily unavailable" }] });
+      if (area === "deployments" && method === "GET" && state.deploymentsUnreadable) return down();
+      if (area === "deployments" && method === "POST" && (state.refusesDeploy ?? []).includes(name)) return down();
       if (area === "deployments" && method === "GET") return json(200, { ...clone(recorded.deployments), result: { deployments: found.deployments } });
       if (area === "deployments" && method === "POST") {
         const made = { ...clone(recorded.deployments.result.deployments[0]), id: `dep-${found.deployments.length + 1}`, versions: body.versions, annotations: body.annotations };
         found.deployments.unshift(made);
+        if (state.blindAfterDeploy) state.deploymentsUnreadable = true;
         return json(200, okBody(made));
       }
       if (area === "versions" && !id && method === "GET") return json(200, { ...clone(recorded.versions), result: { items: found.versions } });

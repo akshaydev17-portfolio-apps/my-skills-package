@@ -10,7 +10,7 @@ import { main } from "../skills/portfolio-app/scripts/portfolio-app.mjs";
 import { lastLiveState, rollbackSwitchOffs } from "../skills/portfolio-app/scripts/lib/flags.mjs";
 import { ACCOUNT, DEPLOY_TOKEN, SETUP_TOKEN, config } from "./helpers.mjs";
 import { SHA_A, SHA_B, worker, workerVersion } from "./preprod-helpers.mjs";
-import { DECLARED, LIVE_STORE, PREPROD_STORE, REPO, cli, cloneOf, flagsFetch, flagsJson, flagsWorld, isWrite, logEntries, seedCheck, stored, writeConfig } from "./flags-helpers.mjs";
+import { DECLARED, LIVE_STORE, PREPROD_STORE, REPO, cli, cloneOf, flagsFetch, flagsJson, flagsWorld, isWrite, logEntries, seedCheck, stored, wranglerText, writeConfig } from "./flags-helpers.mjs";
 
 const SHA_C = "c".repeat(40);
 const BROKEN = ["--broken", "MP pages are blank", "--seen", "https://example.com/demo/mp/"];
@@ -19,6 +19,7 @@ const live = (world, argv) => run(world, ["flags", ...argv, "--env", "production
 const rollback = (world, sha, extra = [...BROKEN, "--by", "first-mate"]) => run(world, ["rollback", "--env", "production", "--to", sha, ...extra]);
 const ok = async (running) => { const r = await running; assert.equal(r.code, 0, r.out); return r; };
 const onNames = (world) => Object.entries(stored(world, LIVE_STORE, "state")?.flags ?? {}).filter(([, f]) => f.on).map(([n]) => n).sort();
+const APPLY = [...BROKEN, "--by", "first-mate", "--apply"];
 const kvCalls = (r) => r.http.calls.filter((c) => /\/storage\/kv\//.test(c.url));
 const kvWrites = (r) => kvCalls(r).filter(isWrite);
 const deployments = (r) => r.http.calls.filter((c) => isWrite(c) && /\/workers\/scripts\/[^/]+\/deployments$/.test(c.url));
@@ -196,21 +197,144 @@ test("rollback --broken needs what broke, what showed it and who, is for live on
   assert.deepEqual(onNames(world), ["bill-search", "mp-attendance"]);
 });
 
-test("rollback --broken changes nothing when a Worker has no version for the commit, or the store cannot be read", async () => {
+test("rollback --broken changes nothing when a Worker has no version for the commit", async () => {
   const world = await brokenWorld();
   const state = JSON.stringify(world.site.kv.values);
-  const missing = await rollback(world, SHA_C, [...BROKEN, "--by", "first-mate", "--apply"]);
+  const missing = await rollback(world, SHA_C, APPLY);
   assert.equal(missing.code, 2);
   assert.match(missing.out, /✗ Worker "demo" has no version tagged c{40}/);
   assert.deepEqual(missing.http.calls.filter(isWrite), []);
   assert.equal(JSON.stringify(world.site.kv.values), state);
+});
 
-  // The store cannot be read, so what to switch off is not known: nothing is rolled back by this command.
-  world.site.kvReadFails = true;
-  const blind = await rollback(world, SHA_A, [...BROKEN, "--by", "first-mate", "--apply"]);
-  assert.equal(blind.code, 1);
-  assert.match(blind.out, /key-value store\) failed/);
-  assert.deepEqual(blind.http.calls.filter(isWrite), [], "no Worker was rolled back");
+/** The Workers went back, the switches are unknown, and the report and the command that finishes it are printed. */
+function assertStoreUnread(r, error) {
+  assert.equal(r.code, 1, r.out);
+  assert.equal(deployments(r).length, 1, "the release is rolled back all the same");
+  assert.deepEqual(kvWrites(r), []);
+  assert.match(r.out, /✗ the Workers are rolled back, but the switch store could NOT be read/);
+  const report = r.out.slice(r.out.indexOf("AFTER-REPORT"));
+  assert.match(report, /1\. Rolled back at .* live went from b{40} back to a{40}\./);
+  const third = report.split("\n").find((l) => l.startsWith("3. "));
+  assert.match(third, /nothing yet\. Which switches are on is unknown, because the switch store could not be read: /);
+  assert.match(third, error);
+  assert.match(third, /run: portfolio-app rollback --env production --to a{40} --broken "<what broke>" --seen <what showed it> --by first-mate --apply$/);
+  assert.match(report, /4\. Live now: commit a{40}; which switches are on is unknown/);
+  assert.match(report, /Send it now\.\)$/);
+  assert.ok(!r.out.includes(ACCOUNT), "no account id is printed");
+}
+
+test("rollback --broken never waits on the store: an app with no switches whose token may not read stores is rolled back", async () => {
+  const world = flagsWorld({ stores: false });
+  world.site.workers.demo = worker([workerVersion("v-b", SHA_B), workerVersion("v-a", SHA_A)]);
+  world.site.kvDeny = { deploy: "all" };
+  const plan = await ok(rollback(world, SHA_A));
+  assert.match(plan.out, /Switches: unknown, the switch store could not be read: the deploy token .* add "Workers KV Storage: Edit"/);
+  assert.match(plan.out, /with --apply they are rolled back all the same/);
+  assert.deepEqual(plan.http.calls.filter(isWrite), []);
+  assertStoreUnread(await rollback(world, SHA_A, APPLY), /the deploy token .* may not read the account's key-value stores — add "Workers KV Storage: Edit" to it/);
+
+  world.site.kvDeny = {};
+  const again = await ok(rollback(world, SHA_A, APPLY));
+  assert.match(again.out, /live is already running a{40}; nothing was changed/);
+});
+
+test("rollback --broken with a garbled store rolls back, and the same command finishes it once the store is repaired", async () => {
+  for (const [key, garbled, error] of [
+    ["state", "{oops", /the store's "state" is not JSON/],
+    ["state", "[]", /the store's "state" is not a state document/],
+    ["releases", "{}", /the store's "releases" is not a release record/],
+    ["release-notes", "{oops", /the store's "release-notes" is not JSON/],
+  ]) {
+    const world = await brokenWorld();
+    const values = world.site.kv.values[LIVE_STORE];
+    const sound = values[key];
+    values[key] = garbled;
+    assertStoreUnread(await rollback(world, SHA_A, APPLY), error);
+
+    values[key] = sound;
+    const again = await ok(rollback(world, SHA_A, APPLY));
+    assert.deepEqual(deployments(again), []);
+    assert.deepEqual(onNames(world), ["mp-attendance"]);
+    assert.equal(stored(world, LIVE_STORE, "releases").live, SHA_A);
+    assert.match(again.out, /1\. Finished at .* an earlier run had already rolled live back to a{40}\. Release notes no longer served: Faster first load\.\n/);
+    assert.match(again.out, /3\. Switched off with it, .*: bill-search\n/);
+    assert.match(again.out, /done$/);
+  }
+});
+
+test("rollback --broken with FLAGS bound to another store, or a store that is down, rolls back", async () => {
+  const world = await brokenWorld();
+  const clone = cloneOf(DECLARED, { "wrangler.jsonc": wranglerText({ live: "d".repeat(32) }) });
+  assertStoreUnread(await cli(main, world, ["rollback", "--env", "production", "--to", SHA_A, ...APPLY, "--repo", REPO, "--clone", clone, "--config", writeConfig()]), /binds FLAGS in production to a store that is not "demo-flags"/);
+  const down = await brokenWorld();
+  down.site.kvReadFails = true;
+  assertStoreUnread(await rollback(down, SHA_A, APPLY), /service temporarily unavailable/);
+});
+
+test("rollback --broken: when what live runs cannot be read after the Workers went back, the switches still go off and the report is printed", async () => {
+  const world = await brokenWorld();
+  world.site.blindAfterDeploy = true;
+  const r = await rollback(world, SHA_A, APPLY);
+  assert.equal(r.code, 1, r.out);
+  assert.deepEqual(onNames(world), ["mp-attendance"]);
+  assert.match(r.out, /! live could not be confirmed to run a{40} after the rollback \(.*service temporarily unavailable\), so the release record is left as it is\. Run the same command again: portfolio-app rollback/);
+  assert.match(r.out, /3\. Switched off with it, .*: bill-search\n4\. Live now: commit unknown \(/);
+  assert.doesNotMatch(r.out, /done$/);
+  assert.ok(!r.out.includes(ACCOUNT), "no account id is printed");
+  assert.ok(!JSON.stringify(logEntries(world, LIVE_STORE)).includes(ACCOUNT), "nor kept");
+
+  world.site.blindAfterDeploy = world.site.deploymentsUnreadable = false;
+  await ok(rollback(world, SHA_A, APPLY));
+  assert.equal(stored(world, LIVE_STORE, "releases").live, SHA_A, "the same command records the rollback");
+
+  // With no store the report is kept nowhere, so it must be printed on this run.
+  const none = flagsWorld({ stores: false });
+  none.site.workers.demo = worker([workerVersion("v-b", SHA_B), workerVersion("v-a", SHA_A)]);
+  none.site.blindAfterDeploy = true;
+  const blind = await rollback(none, SHA_A, APPLY);
+  assert.equal(blind.code, 1, blind.out);
+  assert.match(blind.out, /4\. Live now: commit unknown \(.*; the app has no switch store, so no switch is on/);
+});
+
+test("rollback --broken: a Worker that refuses leaves the others back, named, and the same command finishes", async () => {
+  const world = await brokenWorld();
+  const second = wranglerText().replace('"name": "demo"', '"name": "demo-api"');
+  world.site.workers["demo-api"] = worker([workerVersion("w-b", SHA_B, 2), workerVersion("w-a", SHA_A, 1)]);
+  const clone = cloneOf(DECLARED, { "wrangler-api.jsonc": second });
+  const both = (extra) => cli(main, world, ["rollback", "--env", "production", "--to", SHA_A, ...extra, "--repo", REPO, "--clone", clone, "--wrangler", "wrangler.jsonc", "--wrangler", "wrangler-api.jsonc", "--config", writeConfig()]);
+  world.site.refusesDeploy = ["demo-api"];
+  const stopped = await both(APPLY);
+  assert.equal(stopped.code, 1, stopped.out);
+  assert.match(stopped.out, /✗ the rollback stopped at Worker "demo-api": .*service temporarily unavailable\. Rolled back so far: "demo"\. NOT rolled back: "demo-api"\. Run the same command again/);
+  assert.match(stopped.out, /No switch was switched off and no report is printed yet/);
+  assert.deepEqual(kvWrites(stopped), []);
+  assert.ok(!stopped.out.includes(ACCOUNT), "no account id is printed");
+  const plain = await both(["--apply"]);
+  assert.equal(plain.code, 1, plain.out);
+  assert.match(plain.out, /Rolled back so far: none\. NOT rolled back: "demo-api"\. Run the same command again/);
+
+  world.site.refusesDeploy = [];
+  const done = await ok(both(APPLY));
+  assert.equal(deployments(done).length, 1);
+  assert.deepEqual(onNames(world), ["mp-attendance"]);
+  assert.match(done.out, /1\. Rolled back at /);
+});
+
+test("a store that cannot be read back after the write does not cost the after-report", async () => {
+  const world = await brokenWorld();
+  world.site.kvBlindAfterWrite = true;
+  const r = await rollback(world, SHA_A, APPLY);
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /✗ it was written, but the store could not be read back: .*service temporarily unavailable/);
+  assert.match(r.out, /3\. Switched off with it, .*: bill-search\n/);
+  assert.deepEqual(onNames(world), ["mp-attendance"]);
+
+  const flip = await brokenWorld();
+  flip.site.kvBlindAfterWrite = true;
+  const off = await live(flip, ["off", "--flag", "bill-search", ...BROKEN]);
+  assert.equal(off.code, 1, off.out);
+  assert.match(off.out, /AFTER-REPORT[\s\S]*1\. Switched off at .*: bill-search/);
 });
 
 test("rollback --broken: when the store refuses the write, the Workers are back, and the command says exactly what is left to do", async () => {
@@ -224,6 +348,7 @@ test("rollback --broken: when the store refuses the write, the Workers are back,
   assert.match(r.out, /Then record the rollback: portfolio-app flags rolled-back --env production --to a{40} --by first-mate --broken/);
   assert.match(r.out, /AFTER-REPORT: owner\/demo, live\./);
   assert.match(r.out, /3\. Switched off with it, because it was not on when aaaaaaa was last live: nothing \(NOT switched off, the store could not be written: bill-search\)/);
+  assert.match(r.out, /4\. Live now: commit a{40}; switches on: bill-search, mp-attendance\n/);
   assert.match(r.out, /\(This report is not kept in the log: the store could not be written\. Send it now\.\)/);
   assert.doesNotMatch(r.out, /done$/);
   assert.deepEqual(onNames(world), ["bill-search", "mp-attendance"]);
