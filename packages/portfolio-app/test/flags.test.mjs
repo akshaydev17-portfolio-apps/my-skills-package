@@ -547,6 +547,49 @@ test("flags release: a feature the release itself turns on must be named, with i
   }
 });
 
+test("flags rolled-back: a named switch the older code serves as off is turned on in the store, not called already on", async () => {
+  const world = flagsWorld();
+  const live = liveNotes(world);
+  await ok(live.release(SHA_A));
+  live.runs(SHA_C, without("bill-search"), [REMOVED("bill-search")]);
+  await ok(live.release(SHA_C, ["--flag", "bill-search"]));
+  assert.deepEqual(onNames(world, LIVE_STORE), [], "the feature is on by its code, not by the store");
+  live.runs(SHA_A);
+  const back = await ok(live.rolledBack(SHA_A, ["--word", "go back, and keep bill search on", "--flag", "bill-search"]));
+  assert.match(back.out, /\+ bill-search: off → on/);
+  assert.doesNotMatch(back.out, /already on|on → off/);
+  assert.deepEqual(onNames(world, LIVE_STORE), ["bill-search"]);
+  assert.deepEqual(logEntries(world, LIVE_STORE).at(-1).on_after, ["bill-search"]);
+  await assertServed(world, [SEARCH]);
+});
+
+test("flags release: a named switch that the release itself held off is turned on with what it now needs", async () => {
+  const world = flagsWorld({ on: { production: ["bill-search"] } });
+  const live = liveNotes(world);
+  await ok(live.release(SHA_A));
+  live.runs(SHA_B, HELD);
+  const done = await ok(live.release(SHA_B, ["--flag", "mp-attendance", "--flag", "bill-search"]));
+  assert.doesNotMatch(done.out, /already on/);
+  assert.deepEqual(logEntries(world, LIVE_STORE).at(-1).on_after, ["bill-search", "mp-attendance"]);
+  assert.deepEqual(await live.notes(), [SEARCH, ATTENDANCE].sort());
+});
+
+test("flags rolled-back to the release already recorded as live refuses a named switch and points to flags on", async () => {
+  const world = flagsWorld();
+  const live = liveNotes(world);
+  await ok(live.release(SHA_A, ["--note", "From A."]));
+  const before = JSON.stringify(world.site.kv.values[LIVE_STORE]);
+  const refused = await live.rolledBack(SHA_A, ["--word", WORD, "--flag", "bill-search"]);
+  assert.equal(refused.code, 1);
+  assert.match(refused.out, /no rollback to record: turn the switch on with flags on --env production --flag bill-search/);
+  assert.equal(JSON.stringify(world.site.kv.values[LIVE_STORE]), before);
+  await assertServed(world, ["From A."]);
+  assert.match((await ok(live.rolledBack(SHA_A))).out, /already the release recorded as live in live; nothing was written/);
+  await ok(on(world, "production", ["bill-search"], ["--word", WORD]));
+  assert.deepEqual(onNames(world, LIVE_STORE), ["bill-search"]);
+  await assertServed(world, ["From A.", SEARCH]);
+});
+
 test("flags report: a switch whose turn-on would bring another back is offered with that other one", async () => {
   const world = flagsWorld({ declared: HELD, liveDeclared: DECLARED, on: { production: ["bill-search"], preprod: ["bill-search", "mp-attendance"] } });
   const r = await ok(run(world, ["flags", "report"]));

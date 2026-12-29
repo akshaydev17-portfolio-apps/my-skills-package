@@ -625,6 +625,7 @@ async function flagsLiveCommand(values, deps, { rollback }) {
   else if (running.doubt) problems.push(running.doubt);
   const misplaced = recordProblem(record, { sha, rollback, where });
   if (misplaced) problems.push(misplaced);
+  if (rollback && record.live === sha && names.length > 0) problems.push(`${sha} is already the release recorded as live in ${where}, so there is no rollback to record: turn the switch on with flags on --env ${ctx.environment} ${names.map((n) => `--flag ${n}`).join(" ")}`);
   let before;
   if (problems.length === 0 && record.live && record.live !== sha) {
     try {

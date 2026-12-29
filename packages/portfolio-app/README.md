@@ -1274,7 +1274,9 @@ belong to is itself recorded as live again with `flags release`; a new release t
 same change gives its note again. "After" is the order in which releases were first recorded, not
 git's. A commit the record has never seen is refused, so record the release that is live when an
 app gets its store. A switch that goes on because the older code is back must be named, as in a
-release, or switched off first; `--flag` needs the owner's words.
+release, or switched off first; `--flag` needs the owner's words. When the older commit is still
+the one recorded as live, because the release that went away was never recorded, there is nothing
+to record, and `--flag` is refused: use `flags on`.
 
 **One wrong note** is withdrawn by itself, with a reason, and logged like a flip:
 

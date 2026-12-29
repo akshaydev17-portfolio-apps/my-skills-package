@@ -172,7 +172,7 @@ export function planFlip({ declaration, state, names, to, environment, emergency
         problems.push(`"${name}" needs ${quote(missing)}, which ${missing.length > 1 ? "are" : "is"} off in ${where}: name ${missing.length > 1 ? "them" : "it"} in the same command (--flag ${missing[0]} --flag ${name}), or turn ${missing.length > 1 ? "them" : "it"} on first`);
         continue;
       }
-      if (before.has(name)) already.push(name);
+      if (before.has(name) && served.includes(name)) already.push(name);
       else changes.push({ name, from: "off", to: "on" });
     }
     const after = shownBy(declaration, nextState(state, changes, {}));
