@@ -34,7 +34,7 @@ portfolio-app bootstrap --repo <owner/name> --path /<prefix> [--public | --publi
                         [--d1 <name>] [--clone <dir>] [--wrangler <path>] [--access-vars] [--apply]
 ```
 
-A prefix may have several segments (`/work/election-atlas`). Without `--public`, three steps,
+A prefix may have several segments (`/work/election-atlas`). Without `--public`, four steps,
 each one only filling in what is missing:
 
 1. **Cloudflare Access.** Find or create one reusable *allow* policy named
@@ -78,7 +78,8 @@ each one only filling in what is missing:
    ```
 
    The environment holds the deploy token, so without the restriction a workflow file on any
-   branch could name it and deploy. `--apply` sends it after every other step of the run (a
+   branch could name it and deploy. `--apply` sends it after the
+   run's Cloudflare and GitHub writes above, and before the Workers step below (a
    custom branch policy with the one entry `main`) and prints `+ environment "production" now
    accepts jobs from main only`. An environment that already takes jobs from `main` only shows
    `✓` and is sent nothing. One that has reviewers or a wait timer, or lists a further branch
@@ -140,6 +141,7 @@ says the two destinations will be reachable by anyone. The steps, in apply order
    `<domain>/<prefix>*` exists and the check passes. Both point at the same Worker, so the app
    answers throughout.
 5. **GitHub**, as above.
+6. **Workers**, as above.
 
 `verify` fails by design on a public path, so a public app's deploy job does not run it.
 
@@ -326,7 +328,7 @@ The Cloudflare Access step, in apply order:
    Every other mixed run that fails the wait stops with `Access is not answering for <prefix>: …`
    and leaves the apps it created in place for you to look at.
 
-D1 and GitHub follow as for a private app. Each step only fills in what is missing, so a mixed
+D1, GitHub and Workers follow as for a private app. Each step only fills in what is missing, so a mixed
 run on an app that already has its Allow app, D1 and secrets adds only the narrowing
 destinations it lacks, and the Bypass policy and app (or the public destinations its Bypass app
 lacks).
@@ -728,10 +730,10 @@ is not a fix.
   3 seconds: `workers/services/{name}` (wrangler's read before the upload; the Worker counts
   only when the answer has a script), `workers/workers/{name}` (its read right after the
   upload) and `workers/scripts/{name}/subdomain` (which wrangler writes after every upload,
-  and reads only as a fallback on a first deploy). The Worker counts as reported after **5 rounds in a row**
-  in which all three found it, because the answers can alternate for a while. A not-found
-  answer, or a request Cloudflare fails to answer, starts the count again, and so does a
-  Worker for which Cloudflare does not say which version it serves.
+  and reads only as a fallback on a first deploy). The Worker counts as reported after
+  **5 rounds in a row** in which all three found it, because the answers can alternate for a
+  while. A not-found answer, or a request Cloudflare fails to answer, starts the count again,
+  and so does a Worker for which Cloudflare does not say which version it serves.
 - It gives up after **5 minutes** (300 s, or 101 rounds, whichever comes first) with exit 1,
   saying what each endpoint last answered. Nothing after the Workers step has run by then: no
   GitHub secret and no Worker secret is set in a pre-prod run. Run the same command again: a
@@ -809,8 +811,9 @@ apart as the bootstrap's wait does, for each Worker the job deploys in that envi
 - exits 1 as well when Cloudflare refuses the token or fails to answer: it does not guess.
 
 It sends `GET`s only and never creates anything. One good round is not evidence, because the
-answers can alternate, so a passing check takes about 12 seconds for each Worker. It does not wait for a Worker that is missing: bootstrap has done that waiting, and a
-Worker reported in some places only is exactly the state a deploy must not start in.
+answers can alternate, so a passing check takes about 12 seconds for each Worker. It does not
+wait for a Worker that is missing: bootstrap has done that waiting, and a Worker reported in
+some places only is exactly the state a deploy must not start in.
 
 **The token.** Every call of the Workers step and of `check-workers` is made with the narrow
 deploy token, the one the deploy itself asks with, so the answer is the one the deploy will
