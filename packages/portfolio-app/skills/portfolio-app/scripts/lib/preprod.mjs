@@ -66,7 +66,7 @@ import {
   keychainHas,
   keychainRead,
 } from "./local.mjs";
-import { applyWorker, planWorkers } from "./workers.mjs";
+import { applyWorker, planWorkers, waitsSummary } from "./workers.mjs";
 import { D1_PLACEHOLDERS, parseJsonc, replacePlaceholder } from "./wrangler-config.mjs";
 
 export const SECRETS_FILE = "preprod/secrets.json";
@@ -316,7 +316,7 @@ export function formatPreprodPlan(actions, { repo, apply }) {
   const later = actions.some((a) => a.later);
   lines.push(conflicts > 0 ? `${conflicts} conflict(s) — resolve them before --apply`
     : creates > 0 ? `${creates} change(s) planned`
-    : waits > 0 ? `nothing to create; --apply waits until Cloudflare reports ${waits} Worker(s) that no deploy has reached yet, or that it does not report everywhere`
+    : waits > 0 ? waitsSummary(waits)
     : later ? "nothing to create until the Worker exists — then re-run"
     : "nothing to create — already bootstrapped");
   return lines.join("\n");

@@ -54,7 +54,7 @@ import { cloneRepo } from "./lib/local.mjs";
 import { RELEASE_BRANCH, applyBranchRestriction, checkBranchRestriction, planBranchRestriction } from "./lib/branch-policy.mjs";
 import { applyPreprodBootstrap, formatPreprodPlan, planPreprodBootstrap } from "./lib/preprod.mjs";
 import { applySite, formatSitePlan, planSite } from "./lib/site.mjs";
-import { applyWorkers, checkWorkers, formatWorkersPlan, liveWorkerNames, planWorkers } from "./lib/workers.mjs";
+import { applyWorkers, checkWorkers, liveWorkerNames, planWorkers } from "./lib/workers.mjs";
 
 const USAGE = `usage:
   portfolio-app bootstrap --repo <owner/name> --path /<prefix> [--public | --public-path <path>…]
@@ -1236,7 +1236,7 @@ async function verifyCommand(values, { fetch, run, log }) {
  * The Workers step of a live `bootstrap`: the clone's live Workers, each against what
  * Cloudflare reports. It is planned before the plan is printed, because it also decides one
  * line of the route step: a route is not attached to a Worker that is still the placeholder.
- * Returns `{ actions, deployCf, print() }`.
+ * Returns `{ actions, deployCf }`.
  */
 async function planLiveWorkersStep(values, deps, { cloneDir, config, actions: plan }) {
   let token = null;
@@ -1257,7 +1257,7 @@ async function planLiveWorkersStep(values, deps, { cloneDir, config, actions: pl
         summary: `Worker "${route.script}" ${found.serves === "placeholder" ? "is still the placeholder bootstrap created" : found.serves === "unlisted" ? "serves a version that cannot be told from the placeholder" : "has no deploy that Cloudflare reports"}, and a route can only name a deployed Worker — re-run with --public after its first deploy to add ${route.pattern}` });
     }
   }
-  return { actions, deployCf: lazyDeployCf, print: () => formatWorkersPlan(actions, { environment: PRODUCTION }).split("\n").forEach((line) => deps.log(line)) };
+  return { actions, deployCf: lazyDeployCf };
 }
 
 async function bootstrapCommand(values, deps) {
@@ -1289,19 +1289,20 @@ async function bootstrapCommand(values, deps) {
     workers = await planLiveWorkersStep(values, deps, { cloneDir, config, actions });
   } catch (err) {
     // The plan of everything else is still worth reading when Cloudflare fails to answer about a Worker.
-    log(formatPlan(actions, { ...opts, apply: false }));
+    const unread = { step: "workers", kind: "worker", state: "conflict", summary: `the Workers could not be looked at: ${withoutAccount(err.message)}` };
+    log(formatPlan([...actions, unread], { ...opts, apply: false }));
     throw err;
   }
   // "production" holds the deploy token, so it takes jobs from main only (the owner's rule of 2026-12-29).
   const creating = actions.some((a) => a.kind === "gh-environment" && a.state === "create") ? [PRODUCTION] : [];
   const branches = planBranchRestriction(run, values.repo, { creating, environments: [PRODUCTION] });
-  const hasConflict = actions.some((a) => a.state === "conflict") || workers.actions.some((a) => a.state === "conflict");
-  log(formatPlan(actions, { ...opts, apply: values.apply && !hasConflict }));
+  const whole = [...actions, ...workers.actions];
+  const hasConflict = whole.some((a) => a.state === "conflict");
+  log(formatPlan(whole, { ...opts, apply: values.apply && !hasConflict }));
   log(`Branch restriction (GitHub environment "${PRODUCTION}" of ${values.repo})`);
   for (const a of branches) log(`  ${{ ok: "✓", create: "+", warn: "!" }[a.state]} ${a.summary}`);
   // A repo that declares switches also gets its live switch store; any other repo gets what it always got.
   const store = await planFlagStoreStep(values, deps, { environment: PRODUCTION, repo: values.repo, cloneDir, setupCf: cf, only: false });
-  workers.print();
   if (hasConflict || store?.conflict) return 2;
   if (!values.apply) return 0;
 

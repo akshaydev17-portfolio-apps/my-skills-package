@@ -273,7 +273,7 @@ test("AUD: apply prints a created app's tag as Cloudflare returned it, and a re-
 
   const again = await run(world, dir, ["--wrangler", "shell/wrangler.jsonc", "--apply"]);
   assert.equal(again.code, 0, again.err);
-  assert.match(again.out, /nothing to create — already bootstrapped/);
+  assert.match(again.out, /nothing to create; --apply waits until Cloudflare reports 1 Worker\(s\)/);
   assert.match(again.out, new RegExp(`\\(AUD ${minted}\\)`), "the plan shows it");
   assert.match(again.out, new RegExp(`AUD tag of Access app "chief-of-staff \\(/chief-of-staff\\)" \\(found\\): ${minted}`), "apply shows it too");
   for (const r of [first, again]) assert.ok(!r.out.includes(SETUP_TOKEN) && !r.out.includes(DEPLOY_TOKEN));
@@ -349,7 +349,7 @@ test("--access-vars: apply sets ACCESS_AUD to the created sign-in app's tag and 
   assert.equal(again.code, 0, again.err);
   assert.match(again.out, new RegExp(`✓ variable ACCESS_AUD is already ${aud}`));
   assert.match(again.out, /✓ variable ACCESS_TEAM_DOMAIN is already test-team\.cloudflareaccess\.com/);
-  assert.match(again.out, /nothing to create — already bootstrapped/);
+  assert.match(again.out, /nothing to create; --apply waits until Cloudflare reports 1 Worker\(s\)/);
   assert.deepEqual(varCalls(again), [], "equal values are skipped, not re-set");
   assert.deepEqual(world.local.github.secrets, secretsBefore);
   for (const r of [first, again]) assert.ok(!r.out.includes(SETUP_TOKEN) && !r.out.includes(DEPLOY_TOKEN));

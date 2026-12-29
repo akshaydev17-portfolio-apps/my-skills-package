@@ -70,7 +70,7 @@ each one only filling in what is missing:
    AUD is a conflict. The owner never types either value.
 
    Then it restricts that environment to jobs from the `main` branch, as its own block after
-   the plan:
+   the plan's last line:
 
    ```
    Branch restriction (GitHub environment "production" of <owner/name>)
@@ -90,15 +90,17 @@ each one only filling in what is missing:
 4. **Workers.** The app's first deploy must not be what creates its Workers
    ([why, and the rules](#workers-exist-before-their-first-deploy)). So the run looks for the
    live Worker of the config it was given and of every other tracked `wrangler.jsonc` of the
-   clone, and prints its own block after the others:
+   clone, and prints them as the plan's last block:
 
    ```
    Workers (production)
      + create Worker "graph-notes-backend" as an inert placeholder (no route, workers.dev and previews off) and wait until Cloudflare reports it, so that its first deploy does not create it
    ```
 
-   `--apply` creates each missing one, last of all, and waits until Cloudflare reports it. A
-   deployed Worker shows `✓` and is sent nothing; one that still serves the placeholder is
+   The plan's last line counts these lines with all the others: a Worker to create is a
+   change, one that cannot be read is a conflict, and a plan whose only work is to wait for a
+   Worker says so. `--apply` creates each missing one, last of all, and waits until Cloudflare
+   reports it. A deployed Worker shows `✓` and is sent nothing; one that still serves the placeholder is
    waited for again. This step asks and writes with the
    **deploy token**, not the setup token, so the plan reads that token's value. While the
    plan above has a conflict the block says `not looked at` and asks nothing.
@@ -544,11 +546,13 @@ every app. `verify` without `--env` is not changed by any of it, and `bootstrap`
 `test/no-env-pinned.test.mjs` compares whole runs with ones recorded before pre-prod existed.
 A `bootstrap` run differs from its recording by exactly those two steps:
 
-- the branch restriction: two more printed lines after the plan (the block's heading and its
-  one line), one more read (`gh api repos/<repo>/environments/production`), and with `--apply`
+- the branch restriction: two more printed lines after the plan's last line (the block's
+  heading and its one line), one more read (`gh api repos/<repo>/environments/production`), and with `--apply`
   two writes after the run's own (a `PUT` of the environment with the policy, a `POST` of the
   branch `main`) and one more printed line;
-- the Workers step: the `Workers (production)` heading and one line for the Worker, a
+- the Workers step: the `Workers (production)` heading and one line for the Worker at the end
+  of the plan, whose last line counts a Worker to create as one change more (the one line of the
+  recording that was changed by hand, so that it holds the true count), a
   `git ls-files` of the clone's Worker configs, one read of the deploy token's value, and
   Cloudflare calls made with the deploy token: `GET`s for the plan, and with `--apply`, for a
   Worker that does not exist, one upload, the write that turns workers.dev and previews off,
@@ -746,13 +750,14 @@ is not a fix.
   |---|---|---|
   | 300 s on the clock since the wait began, looked at after every round | `WORKER_WAIT.timeoutMs` | answers that never settle: alternating, always not found, always an error |
   | 101 rounds, as many as fit in that time plus one | counted in `waitForWorker` | the same, should the clock stand still |
-  | 10 s for each request, then it is cancelled and counted as not answered | `WORKER_WAIT.requestTimeoutMs` | a request Cloudflare never answers |
-  | 30 s for the upload, then it is cancelled and the run fails | `WORKER_WAIT.uploadTimeoutMs` | an upload Cloudflare never answers; run again, which looks before it uploads |
+  | 10 s for each request, until its whole answer is read, then it is cancelled and counted as not answered | `WORKER_WAIT.requestTimeoutMs` | a request Cloudflare never answers, or whose answer stalls half way |
+  | 30 s for the upload, until its whole answer is read, then it is cancelled and the run fails | `WORKER_WAIT.uploadTimeoutMs` | an upload Cloudflare never answers, or answers only in part; run again, which looks before it uploads |
   | 5 rounds for each Worker | `check-workers` | the guard: it never waits for a Worker, it refuses at the first round that misses one |
 
   A round is at most nine requests, so in the worst case, every request unanswered, a wait
-  ends within the 300 s plus one round of 90 s. An error that is not worth asking again (a
-  refused token, a malformed answer) stops the run at once. The plan's reads have the same
+  ends within the 300 s plus one round of 90 s. A connection that drops while an answer is
+  read counts as not answered too, whatever status the answer began with. An error that is not
+  worth asking again (a refused token, a malformed answer) stops the run at once. The plan's reads have the same
   10 s for each request. The tests named `NO WAIT WITHOUT END` in `test/workers.test.mjs` run
   the wait against each of those answers, for ever, and against no answer.
 - It prints what it measured, which is the only record of how long the lag lasts:

@@ -40,9 +40,10 @@
 //   rounds    as many rounds as fit in that time plus one, so a clock that stands still, or
 //             answers that alternate for ever, cannot keep it going
 //   request   `requestTimeoutMs` for each request of this file (`uploadTimeoutMs` for the
-//             upload): a request Cloudflare never answers is given up and, in the wait, counted
-//             as not answered. A round is at most nine requests, so even if every one of them
-//             hangs the wait ends within `timeoutMs` plus one round
+//             upload), until its whole answer is read, body included: a request Cloudflare never
+//             answers, or whose answer stalls or breaks off half way, is given up and, in the
+//             wait, counted as not answered. A round is at most nine requests, so even if every
+//             one of them hangs the wait ends within `timeoutMs` plus one round
 // An answer that is an error is either worth asking again (429, 5xx, a dropped or unanswered
 // connection: counted, and the bounds above still hold) or stops the run at once.
 //
@@ -94,22 +95,36 @@ const transient = (err) => err.status === 429 || err.status >= 500 || err.unansw
   (err.status === undefined && err.name === "TypeError" && /fetch failed/i.test(err.message));
 
 /**
- * `cf` whose every request is given up after `ms`: the request is aborted and fails with an
- * error marked `unanswered`. Without it a request Cloudflare never answers would hold a wait
- * for as long as the connection stays open.
+ * `cf` whose every request is given up after `ms`, counted until the whole answer is read: the
+ * request is aborted and fails with an error marked `unanswered`. So does one whose connection
+ * drops while the body is read. Without it a request Cloudflare never answers, or answers only
+ * in part, would hold a wait for as long as the connection stays open. The response it gives
+ * has the parts `cfRequest` uses: `ok`, `status` and `json()`, which holds the body already read.
  */
 export function withRequestTimeout(cf, ms) {
   if (!(ms > 0)) return cf;
   const fetch = (url, init = {}) => new Promise((resolve, reject) => {
     const abort = new AbortController();
+    const path = withoutAccount(String(url).replace(/^https?:\/\/[^/]+(?:\/client\/v4)?/, "").split("?")[0]);
+    const unanswered = (what) => Object.assign(new Error(`Cloudflare did not answer ${init.method ?? "GET"} ${path} ${what}`), { unanswered: true });
     const timer = setTimeout(() => {
       abort.abort();
-      const path = withoutAccount(String(url).replace(/^https?:\/\/[^/]+(?:\/client\/v4)?/, "").split("?")[0]);
-      reject(Object.assign(new Error(`Cloudflare did not answer ${init.method ?? "GET"} ${path} within ${seconds(ms)}`), { unanswered: true }));
+      reject(unanswered(`within ${seconds(ms)}`));
     }, ms);
-    Promise.resolve().then(() => cf.fetch(url, { ...init, signal: abort.signal })).then(
-      (res) => { clearTimeout(timer); resolve(res); },
-      (err) => { clearTimeout(timer); reject(err); });
+    const answer = async () => {
+      const res = await cf.fetch(url, { ...init, signal: abort.signal });
+      let json;
+      try {
+        const body = await res.json();
+        json = async () => body;
+      } catch (err) {
+        // A whole body that is not JSON is an answer, which `cfRequest` reports by its status; any other failure is a body that did not arrive.
+        if (err.name !== "SyntaxError") throw unanswered(`in full: the connection failed while its answer was read (${err.message})`);
+        json = async () => { throw err; };
+      }
+      return { ok: res.ok, status: res.status, json };
+    };
+    answer().then(resolve, reject).finally(() => clearTimeout(timer));
   });
   return { ...cf, fetch };
 }
@@ -386,7 +401,7 @@ export async function applyWorkers({ deployCf, sleep, now, log }, actions) {
  * The guard a deploy job runs before it migrates or deploys anything: each Worker must be
  * reported on all three endpoints, `rounds` rounds in a row, as bootstrap's wait asks. The first
  * round that misses one refuses that Worker: a deploy must not start then. Reads only.
- * It ends after `rounds` rounds for each Worker, and a request Cloudflare does not answer
+ * It ends after `rounds` rounds for each Worker, and a request Cloudflare does not answer in full
  * within `requestTimeoutMs` fails the step: a deploy does not start on no answer.
  * `{ ok, results: [{ worker, ok, reason }] }`.
  */
@@ -446,9 +461,5 @@ export function liveWorkerNames(run, cloneDir, wranglerFile = DEFAULT_WRANGLER) 
   return { names, notes };
 }
 
-const MARK = { ok: "✓", create: "+", warn: "!", conflict: "✗", info: "·" };
-
-/** The live bootstrap's Workers block: a heading and one line for each action. */
-export function formatWorkersPlan(actions, { environment }) {
-  return [`Workers (${environment})`, ...actions.map((a) => `  ${MARK[a.state]} ${a.summary}`)].join("\n");
-}
+/** The last line of a plan that creates nothing and has `waits` Workers to wait for. */
+export const waitsSummary = (waits) => `nothing to create; --apply waits until Cloudflare reports ${waits} Worker(s) that no deploy has reached yet, or that it does not report everywhere`;
