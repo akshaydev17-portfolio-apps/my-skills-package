@@ -11,8 +11,8 @@
 //
 // and, for feature switches (one key-value store for each app and environment):
 //
-//   portfolio-app flags check | status | on | off | report | release | notes | log
-//                 bootstrap [--env preprod] --flags-only
+//   portfolio-app flags check | status | on | off | report | release | rolled-back | withdraw-note | notes | log
+//   portfolio-app bootstrap [--env preprod] --flags-only
 //
 // This file only wires the real world (fetch, child processes, the filesystem) into the
 // library under ./lib, where every function takes its dependencies as arguments.

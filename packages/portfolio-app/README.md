@@ -339,7 +339,8 @@ than showing a value. The tag is not a secret; no token or secret value is ever 
 
 Without `--apply`, the command prints the plan and changes nothing: planning makes Cloudflare
 `GET`s (with the setup token read from the keychain), `gh` reads, `git remote get-url`, and an
-*existence* check on the deploy-token keychain entry only. Exit codes: `0`
+*existence* check on the deploy-token keychain entry only. For a repo with a `flags.json` it also
+reads the deploy token, to list the account's key-value stores with it. Exit codes: `0`
 ok, `1` a step failed, `2` usage error or a conflict in the plan.
 
 **What it refuses or leaves alone.**
@@ -1793,4 +1794,3 @@ services accept them.
   "branch" }`. The calls that set it (`PUT …/environments/{env}`, `POST
   …/deployment-branch-policies`) are from the REST reference and were not run.
 - **The OpenFeature SDK in workerd**: see [The reader](#the-reader-an-openfeature-provider).
-

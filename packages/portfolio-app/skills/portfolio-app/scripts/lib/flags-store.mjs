@@ -6,8 +6,8 @@
 //   namespaces   GET/POST /accounts/{id}/storage/kv/namespaces — `{ id, title }`; POST takes
 //                `{ title }` and answers 400 when the title is taken
 //   one value    GET /accounts/{id}/storage/kv/namespaces/{ns}/values/{key} — the raw value,
-//                not an envelope. A key that does not exist is a 404 (observed, not stated on
-//                the page)
+//                not an envelope. A key that does not exist is taken to be a 404 (not stated on
+//                the page, not verified against this account)
 //   many values  PUT /accounts/{id}/storage/kv/namespaces/{ns}/bulk — `[{ key, value }]`, up
 //                to 10,000; answers `{ successful_key_count, unsuccessful_keys }`
 //   keys         GET /accounts/{id}/storage/kv/namespaces/{ns}/keys?prefix=&cursor=&limit=
