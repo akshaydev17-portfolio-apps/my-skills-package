@@ -6,7 +6,7 @@
 // Every run here ends before any network call: in check-env, which makes none, or in a usage
 // error. That the commands behind them work is the other test files' subject. That GitHub
 // itself runs an action is shown by this repo's CI, which uses actions/check-env by local
-// path; `uses: owner/repo/actions/<x>@v1` from another repo is shown by nothing yet.
+// path; `uses: owner/repo/actions/<x>@v2.0.0` from another repo is shown by nothing yet.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
