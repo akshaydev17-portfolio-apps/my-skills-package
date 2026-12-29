@@ -110,18 +110,22 @@ const isAddress = (text) => typeof text === "string" && /^[^@\s\p{Cc}]+@[^@\s\p{
 //     and the tool reads what a pattern requires from its text;
 //   - one made of `*` and `?` alone: it names no character of a value, and `*` matches any text;
 //   - one that does not itself require what makes its values not addresses. The one such
-//     feature the tool knows is a URL scheme directly after the `@`: the pattern must hold
-//     exactly one `@`, with a scheme and `://` spelt out directly after it (`@https://`). A
-//     scheme here is a letter, then letters, digits, `+` or `-`: no `*`, no `?`, and no dot,
-//     so that `@example.com://` is none. `*@*`, `*@*.*`, `*@*://*` and `*@http?://*` are
-//     refused; `*@https://*` and `claude-*@https://*/v1/messages` are taken.
+//     feature the tool knows is a URL scheme directly after the last `@`: the pattern's last
+//     `@` must have a scheme and `://` spelt out directly after it (`@https://`). A scheme here
+//     is a letter, then letters, digits, `+` or `-`: no `*`, no `?`, and no dot, so that
+//     `@example.com://` is none. `*@*`, `*@*.*`, `*@*://*`, `*@http?://*` and `*@https://*@*`
+//     are refused; `*@https://*` and `claude-*@https://*/v1/messages` are taken.
+// An `@` before the last one admits an `@` in the name: a value holds exactly as many `@` as its
+// pattern spells, so `name@20240620@https://host/path` needs `*@*@https://*`.
 
 /** D1 refuses a LIKE or GLOB pattern of more bytes. */
 export const PATTERN_BYTES = 50;
-const SCHEME_AFTER_AT = /@([A-Za-z][A-Za-z0-9+-]*:\/\/)/;
+const SCHEME_AFTER_LAST_AT = /@([A-Za-z][A-Za-z0-9+-]*:\/\/)[^@]*$/;
 
 /** `https://` for `*@https://*`: what a pattern accepted by `patternProblem` requires directly after the value's last `@`. */
-export const schemeOf = (pattern) => SCHEME_AFTER_AT.exec(pattern)[1];
+export const schemeOf = (pattern) => SCHEME_AFTER_LAST_AT.exec(pattern)[1];
+/** How many `@` a pattern spells: as many as each value must hold. */
+const atSignsOf = (pattern) => pattern.split("@").length - 1;
 
 /** Why `pattern` cannot be the pattern of a notAddress entry, as the end of a sentence; null when it can. */
 export function patternProblem(pattern) {
@@ -129,8 +133,8 @@ export function patternProblem(pattern) {
   if (Buffer.byteLength(pattern) > PATTERN_BYTES) return `is longer than ${PATTERN_BYTES} bytes, and D1 refuses a longer GLOB pattern`;
   if (pattern.includes("[")) return `holds "[": of GLOB a pattern here takes "*", "?" and characters that stand for themselves, and no character class`;
   if (/^[*?]+$/.test(pattern)) return `names no character of a value, so it matches any text: it must spell out what the values hold, as "*@https://*" does`;
-  if (pattern.split("@").length !== 2 || !SCHEME_AFTER_AT.test(pattern)) {
-    return `does not itself require what makes a value no address: it must hold exactly one "@", with a URL scheme and "://" spelt out directly after it (as "*@https://*"; the scheme a letter, then letters, digits, "+" or "-", with no "*", "?" or dot in it)`;
+  if (!SCHEME_AFTER_LAST_AT.test(pattern)) {
+    return `does not itself require what makes a value no address: its last "@" must have a URL scheme and "://" spelt out directly after it (as "*@https://*"; the scheme a letter, then letters, digits, "+" or "-", with no "*", "?" or dot in it)`;
   }
   return null;
 }
@@ -322,10 +326,8 @@ const BLANKS = "char(32, 9, 10, 13)";
  * else lower-cased, with the owner's address (when `owner` is known) and `@preprod.invalid`
  * replaced by their marks.
  */
-export const searchedSql = (column, owner) => searchedTextSql(ident(column), owner);
-
-/** `searchedSql` for any SQL expression `name`, not a column alone. */
-function searchedTextSql(name, owner) {
+export function searchedSql(column, owner) {
+  const name = ident(column);
   const lowered = owner ? `replace(lower(${name}), ${literal(owner)}, ${OWNER_MARK})` : `lower(${name})`;
   return `CASE WHEN typeof(${name}) = 'text' AND instr(${name}, '@') > 0 THEN replace(${lowered}, ${literal(PLACEHOLDER_AT)}, ${PLACEHOLDER_MARK}) END`;
 }
@@ -350,6 +352,9 @@ export function emailShapedSql(s, owner) {
 // value that is not NULL passes only when all of these hold:
 //   text     SQLite stores it as text;
 //   pattern  it matches the entry's pattern in full, as GLOB compares: the case of letters counts;
+//   count    it holds exactly as many `@` as the pattern spells. `*` would match an `@` too, so
+//            without this rule `*@https://*` would admit names that hold one, and nobody
+//            reading the pattern would know;
 //   mailbox  it does not read as a mailbox. The rule is the tool's, and no pattern changes it.
 //            It is made on the text after the value's LAST `@`: in a mailbox a host name
 //            stands there (`user@host.tld`); here the scheme the pattern spells out must stand
@@ -357,11 +362,10 @@ export function emailShapedSql(s, owner) {
 //            mailbox's host and fails: `user@host.tld`, `USER@HOST.TLD`, `用户@例子.中国`,
 //            `user@host.tld/path`, `user@host.tld and more`. So nothing after the scheme holds
 //            an `@`: `model@https://someone@host.tld/path` fails at its last `@`;
-//   before   the text before the last `@`, which may hold an `@` of its own (a model named
-//            `name@20240620`), is not shaped like an email address by the scan's own two
-//            patterns, as any other column's value is not: `a@b.co@https://host/path` and
-//            `ada@example.com, m@https://host/path` fail, `name@20240620@https://host/path`
-//            passes. The owner's address and placeholders are no finding there, as in the scan.
+//   before   the text before the last `@` holds no `@` that has a dot anywhere after it. Under
+//            `*@*@https://*` the name `name@20240620` passes, and `a@b.c`, `a@b.co`,
+//            `ada@example.com` and `name@1.50` fail. This is stricter than the scan's patterns,
+//            and it knows no exception: the owner's address or a placeholder is no model's name.
 // An empty string is a value: it matches no pattern the tool takes, and fails. NULL passes.
 //
 // Where the last `@` is: `rtrim(value, <the value without its @>)` takes every character but
@@ -371,17 +375,19 @@ export function emailShapedSql(s, owner) {
 /** The number of characters of `name`, an SQL expression, up to and including its last `@`; 0 when it holds none. */
 const throughLastAtSql = (name) => `length(rtrim(${name}, replace(${name}, '@', '')))`;
 
-/** Whether the row's value of the column of `entry` is not text of the declared pattern with the pattern's scheme directly after its last `@`: 1 or 0, and 0 for NULL. */
-export function shapeBrokenSql(entry) {
-  const name = ident(entry.column);
-  const scheme = schemeOf(entry.pattern);
-  return `CASE WHEN ${name} IS NULL THEN 0 WHEN typeof(${name}) = 'text' AND ${name} GLOB ${literal(entry.pattern)} AND substr(${name}, ${throughLastAtSql(name)} + 1, ${scheme.length}) = ${literal(scheme)} THEN 0 ELSE 1 END`;
-}
-
-/** The text before the last `@` of the column's value, as the scan searches a value (`searchedSql`); NULL when the value is not text or holds no `@`. */
-export function beforeLastAtSql(column, owner) {
+/** Whether the row's value of the column of `entry` breaks the shape above: 1 or 0, and 0 for NULL. */
+export function shapeBrokenSql({ column, pattern }) {
   const name = ident(column);
-  return searchedTextSql(`CASE WHEN typeof(${name}) = 'text' AND instr(${name}, '@') > 0 THEN substr(${name}, 1, ${throughLastAtSql(name)} - 1) END`, owner);
+  const scheme = schemeOf(pattern);
+  const lastAt = throughLastAtSql(name);
+  const holds = [
+    `typeof(${name}) = 'text'`,
+    `${name} GLOB ${literal(pattern)}`,
+    `length(${name}) - length(replace(${name}, '@', '')) = ${atSignsOf(pattern)}`,
+    `substr(${name}, ${lastAt} + 1, ${scheme.length}) = ${literal(scheme)}`,
+    `substr(${name}, 1, ${lastAt} - 1) NOT GLOB '*@*.*'`,
+  ];
+  return `CASE WHEN ${name} IS NULL THEN 0 WHEN ${holds.join(" AND ")} THEN 0 ELSE 1 END`;
 }
 
 /** D1 refuses the scan statement of a table with 75 columns (wrangler 4.152.0, local), so one statement takes this many. */
@@ -403,12 +409,8 @@ export const scanParts = (plan) => plan.flatMap(({ table, columns }) => inGroups
  */
 export function scanTableSql({ table, part, columns }, owner, shapeOf = () => null) {
   const shapes = columns.map((column) => shapeOf(table, column) ?? null);
-  const searched = columns.flatMap((column, i) => (shapes[i]
-    ? [`${beforeLastAtSql(column, owner)} AS s${i}`, `${shapeBrokenSql({ ...shapes[i], column })} AS b${i}`]
-    : [`${searchedSql(column, owner)} AS s${i}`]));
-  const marks = columns.map((_, i) => (shapes[i]
-    ? `coalesce(max(b${i} OR coalesce(${emailShapedSql(`s${i}`, owner)}, 0)), 0)`
-    : `coalesce(max(${emailShapedSql(`s${i}`, owner)}), 0)`));
+  const searched = columns.map((column, i) => `${shapes[i] ? shapeBrokenSql({ ...shapes[i], column }) : searchedSql(column, owner)} AS s${i}`);
+  const marks = columns.map((_, i) => `coalesce(max(${shapes[i] ? `s${i}` : emailShapedSql(`s${i}`, owner)}), 0)`);
   return `INSERT INTO ${ident(SCAN_TABLE)} (name, part, flags) SELECT ${literal(table)}, ${part}, ${["''", ...marks].join(" || ")} FROM (SELECT ${searched.join(", ")} FROM ${ident(table)})`;
 }
 
@@ -503,7 +505,7 @@ export function checkContactColumns(cloneDir, configs) {
     return [
       { ok: true, reason: `${CONTACTS_FILE}: ${replaced}` },
       ...freeText.map((entry) => ({ ok: true, reason: `${CONTACTS_FILE}: in the pre-prod copy of "${name}", other people's addresses inside the free text of ${columnLabel(entry)} are redacted: ${entry.freeText.trim()}` })),
-      ...shapes.map((entry) => ({ ok: true, reason: `${CONTACTS_FILE}: in the pre-prod copy of "${name}", ${columnLabel(entry)} stays as copied: its values hold an "@" and are declared not to be addresses. A seed fails unless every value matches ${entry.pattern} with "${schemeOf(entry.pattern)}" directly after its last "@" and nothing shaped like an email address before it: ${entry.notAddress.trim()}` })),
+      ...shapes.map((entry) => ({ ok: true, reason: `${CONTACTS_FILE}: in the pre-prod copy of "${name}", ${columnLabel(entry)} stays as copied: its values hold an "@" and are declared not to be addresses. A seed fails unless every value matches ${entry.pattern}, holds exactly as many "@" as that pattern (${atSignsOf(entry.pattern)}), has "${schemeOf(entry.pattern)}" directly after the last one and, before that one, holds no "@" with a dot anywhere after it: ${entry.notAddress.trim()}` })),
     ];
   });
   return { ok: true, lines };

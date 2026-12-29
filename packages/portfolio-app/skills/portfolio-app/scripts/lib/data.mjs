@@ -48,9 +48,7 @@
 // leaves out, are proved after it.
 // A column declared as holding an `@` and no address (`notAddress`) is kept as copied, and the
 // same scan holds each of its values to the declared shape (contacts.mjs, "the shape"); the seed
-// prints one yes line for it. A seed on its own fails when the copy lacks such a column, as it
-// does for a contact column; inside migrate it waits for the migrations, after which the column
-// must be there.
+// prints one yes line for it, or that no table of the copy stores such a column.
 // The dump carries prod's migrations table, so afterwards the twin is at exactly prod's
 // schema level (wrangler 4.152.0, local databases; test/fixtures/wrangler-d1-lab.json).
 //
@@ -404,18 +402,14 @@ const isVirtual = (object) => /^\s*CREATE\s+VIRTUAL\s+TABLE\b/i.test(object.sql 
  * Redacts the free-text columns that the declaration of `source`, the live database, names, then
  * scans every column of the pre-prod one that is not a declared contact column for a value
  * shaped like an email address that is neither the owner's nor a placeholder (contacts.mjs says
- * what that is, exactly). Returns `{ lines, absent }`: the lines for the log, and the declared
- * not-an-address columns that no table stores. Throws when a column holds one,
+ * what that is, exactly). Returns the lines for the log. Throws when a column holds one,
  * declared free text or not: the message names table and column, never a value, a row or how
  * many.
  *
- * A column declared as holding an `@` and no address is in the same scan, under its own rule:
- * each value that is not NULL is text of the declared pattern, with the pattern's scheme directly
- * after its last `@` and nothing shaped like an address before it. A column that holds another
- * value fails the run in the same way, by table and column. `absentShapes` says what a declared
- * column of that kind means when no table of the database stores it: "fail" (a seed on its own),
- * "wait" (a seed that migrations follow), or, after the migrations, the list of those the seed
- * did not find, which must be there now.
+ * A column declared as holding an `@` and no address is in the same scan, under its own rule
+ * (contacts.mjs, "the shape"). A column that holds a value which breaks it fails the run in the
+ * same way, by table and column. One that no table stores has no value to hold to a shape: the
+ * lines say so.
  *
  * Which columns. Every column of every table the app owns, whatever type it declares: in
  * SQLite a declared type is an affinity, so a column declared INTEGER stores `ada@example.com`
@@ -436,20 +430,19 @@ const isVirtual = (object) => /^\s*CREATE\s+VIRTUAL\s+TABLE\b/i.test(object.sql 
  * a table of the twin that the next query reads and drops, and that row holds the table's name,
  * the part of it that was scanned and a 0 or 1 for each column.
  */
-function redactAndScan(ctx, configPath, database, source, { absentShapes = "fail" } = {}) {
+function redactAndScan(ctx, configPath, database, source) {
   const { listed, owner } = ctx.contacts;
   const replaced = new Set(entriesFor(listed, source).map(columnKey));
   const freeText = freeTextFor(listed, source);
   const shapes = notAddressFor(listed, source);
-  const { columnsOf, computed } = scannedColumns(ctx, configPath, database);
-  const absent = absentFrom(columnsOf, shapes);
-  const awaited = absentShapes === "fail" ? absent : absentShapes === "wait" ? [] : absent.filter((entry) => absentShapes.some((missing) => columnKey(missing) === columnKey(entry)));
-  if (awaited.length > 0) {
-    throw new Error(absentShapes === "fail"
-      ? `${CONTACTS_FILE} names ${labels(awaited)} as "notAddress", which the copy in "${database}" does not have, so its values could not be held to their shape: if a pending migration brings it, run migrate --env ${PREPROD}, which seeds, migrates and then verifies it; otherwise ${FIX_DECLARATION}`
-      : `${CONTACTS_FILE} names ${labels(awaited)} as "notAddress", which "${database}" had neither before nor after the migrations: ${FIX_DECLARATION}`);
-  }
   const shapeOf = new Map(shapes.map((entry) => [columnKey(entry), entry]));
+  const tables = listObjects(ctx, configPath, PREPROD, database, { quiet: true })
+    .filter((object) => object.type === "table" && !isVirtual(object) && foldName(object.name) !== SCAN_TABLE).map((object) => object.name);
+  const schema = tables.length === 0 ? [] : querySets(ctx, configPath, PREPROD, database, tables.map((table) => `PRAGMA table_xinfo(${ident(table)})`).join("; "), { quiet: true });
+  // A table always has a column: an empty answer is a question that was not answered, and its table would go unscanned.
+  if (schema.length !== tables.length || schema.some((columns) => columns.length === 0)) throw new Error(`reading the columns of "${database}" for the scan did not answer for every table`);
+  const computed = new Set(tables.flatMap((table, i) => schema[i].filter(isGenerated).map((column) => columnKey({ table, column: column.name }))));
+  const columnsOf = tables.map((table, i) => ({ table, columns: schema[i].map((column) => column.name) }));
   // A declared contact column was replaced and proved just now, strictly; the scan is for the rest.
   const plan = columnsOf.map(({ table, columns }) => ({ table, columns: columns.filter((column) => !replaced.has(columnKey({ table, column }))) })).filter(({ columns }) => columns.length > 0);
 
@@ -488,39 +481,17 @@ function redactAndScan(ctx, configPath, database, source, { absentShapes = "fail
   }
   if (strayComputed.length > 0) problems.push(`in "${database}" a value of ${labels(strayComputed)} is shaped like an email address that is ${whose}, and ${CLEAN_SOURCES}`);
   if (broken.length > 0) {
-    problems.push(`contact columns: ${labels(broken)}: declared shape verified: no: ${CONTACTS_FILE} declares ${broken.length > 1 ? "each" : "it"} as "notAddress", and in "${database}" a value there is not text of the declared pattern with the pattern's scheme directly after its last at sign and nothing shaped like an email address before it. If the column holds addresses, declare it as a contact column or as free text instead; if its values have another shape, correct the pattern`);
+    problems.push(`contact columns: ${labels(broken)}: declared shape verified: no: ${CONTACTS_FILE} declares ${broken.length > 1 ? "each" : "it"} as "notAddress", and in "${database}" a value there breaks the declared shape: text that matches the pattern in full, with exactly as many at signs as the pattern spells, the pattern's scheme directly after the last one, and before that one no at sign with a dot anywhere after it. If the column holds addresses, declare it as a contact column or as free text instead; if its values have another shape, correct the pattern`);
   }
   if (problems.length > 0) throw new Error(problems.join("; "));
   if (found.length > 0) throw new Error(`${labels(found)}: declared free text and redacted, and in "${database}" a value there is still shaped like an email address that is ${whose}: a trigger of the app may have written it back`);
+  const copied = new Set(columnsOf.flatMap(({ table, columns }) => columns.map((column) => columnKey({ table, column }))));
   const stored = new Set(toRedact.flatMap(({ table, columns }) => columns.map((column) => columnKey({ table, column }))));
-  const lines = [
+  return [
     "contact columns: every other column scanned: no email address found but the owner's and placeholders",
     ...freeText.filter((entry) => !stored.has(columnKey(entry))).map((entry) => `contact columns: ${columnLabel(entry)}: declared free text, and no table of the copy stores such a column: nothing to redact`),
-    ...shapes.map((entry) => (absent.includes(entry)
-      ? `contact columns: ${columnLabel(entry)}: declared as not an address, and ${absentShapes === "wait" ? "prod does not have it yet; its shape is verified once the pending migration has added it" : "no table stores such a column: nothing to verify"}`
-      : `contact columns: ${columnLabel(entry)}: declared shape verified: yes`)),
+    ...shapes.map((entry) => `contact columns: ${columnLabel(entry)}: ${copied.has(columnKey(entry)) ? "declared shape verified: yes" : "declared as not an address, and no table of the copy stores such a column: nothing to verify"}`),
   ];
-  return { lines, absent };
-}
-
-/**
- * The columns a scan reads: `{ columnsOf: [{ table, columns }], computed }`, every column of every
- * table the app owns, by name, and the keys of those that are generated.
- */
-function scannedColumns(ctx, configPath, database) {
-  const tables = listObjects(ctx, configPath, PREPROD, database, { quiet: true })
-    .filter((object) => object.type === "table" && !isVirtual(object) && foldName(object.name) !== SCAN_TABLE).map((object) => object.name);
-  const schema = tables.length === 0 ? [] : querySets(ctx, configPath, PREPROD, database, tables.map((table) => `PRAGMA table_xinfo(${ident(table)})`).join("; "), { quiet: true });
-  // A table always has a column: an empty answer is a question that was not answered, and its table would go unscanned.
-  if (schema.length !== tables.length || schema.some((columns) => columns.length === 0)) throw new Error(`reading the columns of "${database}" for the scan did not answer for every table`);
-  const computed = new Set(tables.flatMap((table, i) => schema[i].filter(isGenerated).map((column) => columnKey({ table, column: column.name }))));
-  return { columnsOf: tables.map((table, i) => ({ table, columns: schema[i].map((column) => column.name) })), computed };
-}
-
-/** Those of `entries` whose column no table of `columnsOf` stores. */
-function absentFrom(columnsOf, entries) {
-  const stored = new Set(columnsOf.flatMap(({ table, columns }) => columns.map((column) => columnKey({ table, column }))));
-  return entries.filter((entry) => !stored.has(columnKey(entry)));
 }
 
 /**
@@ -528,18 +499,15 @@ function absentFrom(columnsOf, entries) {
  * the copy does not have fails it, unless `migrationsFollow`: then the caller applies the pending
  * migrations, then replaces and proves it in the same run, and the scan of the other columns
  * waits for that too, since until then the addresses may be under another name. Returns
- * `{ lagging, awaited }`: those columns, and the not-an-address columns the copy does not have,
- * which fail a seed on its own in the same way and wait for the migrations otherwise.
+ * `{ lagging }`, those columns.
  */
 async function seedDatabase(ctx, configPath, { source, target }, cloneDir, { migrationsFollow = false } = {}) {
   const scratch = mkdtempSync(join(tmpdir(), "portfolio-app-seed-"));
   const dump = join(scratch, "dump.sql");
   const afterSeed = join(cloneDir, AFTER_SEED_FILE);
   const entries = entriesFor(ctx.contacts.listed, source.name);
-  const shapes = notAddressFor(ctx.contacts.listed, source.name);
   let contact;
   let scan = null;
-  let awaited = [];
   ctx.log(`"${target.name}": copying prod into it`);
   try {
     const exported = wrangler(ctx, configPath, PRODUCTION, ["d1", "export", source.name, "--output", dump]);
@@ -566,9 +534,7 @@ async function seedDatabase(ctx, configPath, { source, target }, cloneDir, { mig
         if (cleared.code !== 0) throw wranglerFailed(ctx, `${AFTER_SEED_FILE} failed on "${target.name}"`, cleared);
       }
       // On the copy as the seed leaves it: what after-seed.sql deleted is gone, what it added is looked at.
-      if (contact.lagging.length === 0) ({ lines: scan, absent: awaited } = redactAndScan(ctx, configPath, target.name, source.name, { absentShapes: migrationsFollow ? "wait" : "fail" }));
-      // Which of them the copy has is asked even when the scan waits: after the migrations, one it lacked must be there.
-      else if (shapes.length > 0) awaited = absentFrom(scannedColumns(ctx, configPath, target.name).columnsOf, shapes);
+      if (contact.lagging.length === 0) scan = redactAndScan(ctx, configPath, target.name, source.name);
       if (existsSync(afterSeed) || freeTextFor(ctx.contacts.listed, source.name).length > 0) contact.lines = proveContacts(ctx, configPath, target.name, contact.present, proofSql);
     });
   } finally {
@@ -579,7 +545,7 @@ async function seedDatabase(ctx, configPath, { source, target }, cloneDir, { mig
   for (const line of contact.lines) ctx.log(`  ${line}`);
   for (const entry of contact.lagging) ctx.log(`  contact columns: ${columnLabel(entry)}: prod does not have it yet; migrate replaces and proves it once the pending migration has added it`);
   for (const line of scan ?? ["contact columns: the other columns are scanned after the migration, once every declared column is there"]) ctx.log(`  ${line}`);
-  return { lagging: contact.lagging, awaited };
+  return { lagging: contact.lagging };
 }
 
 /**
@@ -589,18 +555,18 @@ async function seedDatabase(ctx, configPath, { source, target }, cloneDir, { mig
  * still exist: every value is a placeholder or the owner's address, so a migration that wrote
  * another address into one fails. Before those proofs the free-text columns are redacted and
  * every other column is scanned, as at the end of a seed, so a migration that wrote an address
- * into a column the declaration does not name fails too. A not-an-address column the seed did
- * not find (`awaited`) must be there now, and each such column is held to its shape by that scan.
+ * into a column the declaration does not name fails too, and so does one that wrote a value of
+ * another shape into a column declared as not an address.
  * If this throws, the caller empties the database.
  */
-function contactsAfterMigration(ctx, configPath, { source, target }, missingAtSeed, awaited) {
+function contactsAfterMigration(ctx, configPath, { source, target }, missingAtSeed) {
   refuseGenerated(ctx, configPath, target.name, source.name);
   const { present, lagging } = replaceContacts(ctx, configPath, target.name, missingAtSeed);
   if (lagging.length > 0) throw new Error(`${CONTACTS_FILE} names ${labels(lagging)}, which "${target.name}" had neither before nor after the migrations: ${FIX_DECLARATION}`);
   const provedAtSeed = entriesFor(ctx.contacts.listed, source.name).filter((entry) => !missingAtSeed.includes(entry));
   const { has } = readColumns(ctx, configPath, target.name, provedAtSeed);
   const still = provedAtSeed.filter((entry) => has(entry, entry.column));
-  const { lines: scanned } = redactAndScan(ctx, configPath, target.name, source.name, { absentShapes: awaited });
+  const scanned = redactAndScan(ctx, configPath, target.name, source.name);
   const proved = [...proveContacts(ctx, configPath, target.name, still, placeholderFormSql), ...proveContacts(ctx, configPath, target.name, present, proofSql)];
   for (const line of [...proved, ...scanned]) ctx.log(`  after the migration, ${line}`);
 }
@@ -657,16 +623,15 @@ async function migrateDatabases(ctx, loaded, { environment, cloneDir, done }) {
     }
     const pair = pairs.find((p) => p.target.name === database.name);
     let lagging = [];
-    let awaited = [];
     if (environment === PREPROD) {
       log(`"${database.name}": migrations pending — refreshing it from prod first, so they run on today's data`);
-      ({ lagging, awaited } = await seedDatabase(ctx, loaded.path, pair, cloneDir, { migrationsFollow: true }));
+      ({ lagging } = await seedDatabase(ctx, loaded.path, pair, cloneDir, { migrationsFollow: true }));
     }
     const emptiedIf = (condition, work) => (condition ? orEmptied(ctx, loaded.path, database.name, work) : work());
     const migrateSeeded = async () => {
       if (environment === PREPROD) state = pendingMigrations(ctx, loaded, environment, database);
       if (state.pending.length === 0) {
-        if (lagging.length + awaited.length > 0) throw new Error(`${CONTACTS_FILE} names ${labels([...lagging, ...awaited])}, which "${database.name}" does not have, and no migration is pending that could add it: ${FIX_DECLARATION}`);
+        if (lagging.length > 0) throw new Error(`${CONTACTS_FILE} names ${labels(lagging)}, which "${database.name}" does not have, and no migration is pending that could add it: ${FIX_DECLARATION}`);
         return null;
       }
       log(`"${database.name}": applying ${state.pending.join(", ")}`);
@@ -682,8 +647,7 @@ async function migrateDatabases(ctx, loaded, { environment, cloneDir, done }) {
       if (environment === PREPROD && !(failed && lagging.length > 0)) {
         await emptiedIf(lagging.length === 0, () => {
           try {
-            // A migration that failed may be the one that was to add an awaited column: its absence is then the migration's failure, reported as that.
-            contactsAfterMigration(ctx, loaded.path, pair, lagging, failed ? [] : awaited);
+            contactsAfterMigration(ctx, loaded.path, pair, lagging);
           } catch (err) {
             // The migration's reason stays under the migration's line; what the proof found comes after it.
             throw failed ? Object.assign(new Error(`${withSaid(failed.message, failed)}\n  ${err.message}`), { said: err.said }) : err;

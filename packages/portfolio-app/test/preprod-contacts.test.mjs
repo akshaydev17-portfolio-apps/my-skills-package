@@ -998,8 +998,8 @@ const ENDPOINTS = { table: "evaluation_endpoints", column: "endpoint", notAddres
 const SHAPED = declare(USERS, INVITES, CALLS, ENDPOINTS);
 const AT_API = "@https://api.example.com/v1/messages";
 const AT_REGION = "@https://models.eu-west-x.api.example/provider/v1/messages";
-/** What the app writes: a plain model name, one that holds an at sign of its own, one with dots, slashes and a colon. */
-const LABELS = [`opus-large${AT_API}`, `sonnet-small@twentyfour${AT_REGION}`, `vendor.family/opus-v.one:zero${AT_REGION}`];
+/** What the app writes, with one at sign each: a plain model name, another host, a name with dots, slashes and a colon. */
+const LABELS = [`opus-large${AT_API}`, `sonnet-small${AT_REGION}`, `vendor.family/opus-v.one:zero${AT_REGION}`];
 const sqlValue = (value) => (Buffer.isBuffer(value) ? `X'${value.toString("hex")}'` : typeof value === "number" ? String(value) : quoted(value));
 /** Not a recorded dump: the two tables in the export's form, with `calls` and `endpoints` as their endpoint values. */
 const ledger = (calls, endpoints = []) => [
@@ -1010,7 +1010,8 @@ const ledger = (calls, endpoints = []) => [
 ].join("\n");
 const callEndpoints = (twin) => rows(twin, "SELECT endpoint FROM evaluation_calls ORDER BY id").map((x) => x.endpoint);
 const VERIFIED = (label) => new RegExp(`^  (after the migration, )?contact columns: ${label}: declared shape verified: yes$`, "m");
-const shapeNo = (label) => new RegExp(`contact columns: ${label}: declared shape verified: no: preprod/contact-columns\\.json declares (it|each) as "notAddress", and in "demo-preprod" a value there is not text of the declared pattern with the pattern's scheme directly after its last at sign and nothing shaped like an email address before it\\. If the column holds addresses, declare it as a contact column or as free text instead; if its values have another shape, correct the pattern; "demo-preprod" was emptied again, so it holds no uncleared copy of prod$`);
+const UNSTORED = (label) => new RegExp(`^  (after the migration, )?contact columns: ${label}: declared as not an address, and no table of the copy stores such a column: nothing to verify$`, "m");
+const shapeNo = (label) => new RegExp(`contact columns: ${label}: declared shape verified: no: preprod/contact-columns\\.json declares (it|each) as "notAddress", and in "demo-preprod" a value there breaks the declared shape: text that matches the pattern in full, with exactly as many at signs as the pattern spells, the pattern's scheme directly after the last one, and before that one no at sign with a dot anywhere after it\\. If the column holds addresses, declare it as a contact column or as free text instead; if its values have another shape, correct the pattern; "demo-preprod" was emptied again, so it holds no uncleared copy of prod$`);
 
 /** The run failed for the declared columns `label` (a pattern), kept nothing, and printed no value, no SQL and no figure. */
 function assertShapeBroken(sc, r, label, what) {
@@ -1076,6 +1077,31 @@ test("a real address in a column declared as not an address stops the copy, wher
   assertShapeBroken(both, await seed(both), "evaluation_calls\\.endpoint, evaluation_endpoints\\.endpoint", "both columns are named at once");
 });
 
+test("a model's name may hold an at sign only where the pattern spells it, and never what may be a mailbox", async () => {
+  const NAMED = { ...CALLS, pattern: "*@*@https://*" };
+  const run = async (value, entry) => {
+    const sc = scene({ dump: withTables(ledger([value, null])), declared: declare(USERS, INVITES, entry) });
+    return { sc, r: await seed(sc) };
+  };
+  const named = `name@20240620${AT_API}`;
+  const kept = await run(named, NAMED);
+  assert.equal(kept.r.code, 0, kept.r.out);
+  assert.deepEqual(callEndpoints(kept.sc.twin), [named, null], "kept exactly as copied");
+  assert.match(kept.r.out, VERIFIED("evaluation_calls\\.endpoint"));
+  assertSaysNoValue(kept.r.out);
+
+  const unspelt = await run(named, CALLS);
+  assertShapeBroken(unspelt.sc, unspelt.r, "evaluation_calls\\.endpoint", "a name's at sign the pattern does not spell");
+  const single = await run(LABELS[0], NAMED);
+  assertShapeBroken(single.sc, single.r, "evaluation_calls\\.endpoint", "one at sign where the pattern spells two");
+  for (const value of ["a@b.c@https://x", "a@b.co@https://x", `ada@example.com${AT_API}`, `${OWNER}${AT_API}`]) {
+    for (const entry of [{ ...CALLS, pattern: "*@https://*" }, NAMED]) {
+      const { sc, r } = await run(value, entry);
+      assertShapeBroken(sc, r, "evaluation_calls\\.endpoint", `${value} under ${entry.pattern}`);
+    }
+  }
+});
+
 test("a value that does not match the declared pattern stops the copy, address or not", async () => {
   const others = {
     "a label with no at sign": "fake:opus-large",
@@ -1120,8 +1146,8 @@ test("a declaration as not an address covers its own column and no other: the re
   // A view stores nothing, so an entry that names a view's column names no column of the copy.
   const view = scene({ dump: joined("nowhere"), declared: declare(USERS, INVITES, { ...JOINED, table: "people", column: "shown" }) });
   const unseen = await seed(view);
-  assert.equal(unseen.code, 1);
-  assert.match(unseen.out, /names people\.shown as "notAddress", which the copy in "demo-preprod" does not have/);
+  assert.equal(unseen.code, 0, unseen.out);
+  assert.match(unseen.out, UNSTORED("people\\.shown"));
 
   // For a table with no such column the scan's statement is the one it always was.
   const users = scanParts([{ table: "users", columns: ["name", "created_at"] }]);
@@ -1151,7 +1177,7 @@ test("a migration cannot write an address into a column declared as not an addre
   const added = scene({ declared: declare(USERS, INVITES, ROUTE), extraFiles: adds });
   const later = await migrate(added);
   assert.equal(later.code, 0, later.out);
-  assert.match(later.out, /^  contact columns: trackers\.route: declared as not an address, and prod does not have it yet; its shape is verified once the pending migration has added it$/m);
+  assert.match(later.out, /^  contact columns: trackers\.route: declared as not an address, and no table of the copy stores such a column: nothing to verify$/m);
   assert.match(later.out, /^  after the migration, contact columns: trackers\.route: declared shape verified: yes$/m);
   assert.deepEqual(rows(added.twin, "SELECT route FROM trackers ORDER BY id").map((x) => x.route), [null, `opus${AT_API}`, `opus${AT_API}`]);
 
@@ -1160,7 +1186,7 @@ test("a migration cannot write an address into a column declared as not an addre
   const failed = await migrate(fails);
   assert.equal(failed.code, 1);
   assert.match(failed.out, /wrangler d1 migrations apply on "demo-preprod" failed/);
-  assert.doesNotMatch(failed.out, /had neither before nor after|was emptied again/);
+  assert.doesNotMatch(failed.out, /was emptied again/);
   assert.equal(emails(fails.twin)[2], "user-2@preprod.invalid");
 
   const badly = scene({ declared: declare(USERS, INVITES, ROUTE), extraFiles: { "migrations/0003_route.sql": "ALTER TABLE trackers ADD COLUMN route TEXT;\nUPDATE trackers SET route = (SELECT email FROM users WHERE users.id = trackers.user_id);\n" } });
@@ -1173,48 +1199,30 @@ test("a migration cannot write an address into a column declared as not an addre
   const drops = scene({ dump, declared: SHAPED, extraFiles: { "migrations/0003_drop.sql": "DROP TABLE evaluation_endpoints;\n" } });
   const dropped = await migrate(drops);
   assert.equal(dropped.code, 0, dropped.out);
-  assert.match(dropped.out, /^  after the migration, contact columns: evaluation_endpoints\.endpoint: declared as not an address, and no table stores such a column: nothing to verify$/m);
+  assert.match(dropped.out, /^  after the migration, contact columns: evaluation_endpoints\.endpoint: declared as not an address, and no table of the copy stores such a column: nothing to verify$/m);
   assert.match(dropped.out, /^  after the migration, contact columns: evaluation_calls\.endpoint: declared shape verified: yes$/m);
 });
 
-test("a column declared as not an address that the database does not have is refused, as a contact column is", async () => {
-  const dump = withTables(ledger([LABELS[0]]));
-  const typo = declare(USERS, INVITES, { ...CALLS, column: "endpiont" });
+test("a column declared as not an address that no table stores fails nothing, and a misspelt entry leaves the real column to the scan", async () => {
   const more = { "migrations/0003_more.sql": "CREATE TABLE more (id INTEGER PRIMARY KEY);\n" };
-
-  for (const extraFiles of [{}, more]) {
-    const alone = scene({ dump, declared: typo, extraFiles });
-    const r = await seed(alone);
-    assert.equal(r.code, 1, r.out);
-    assert.match(r.out, new RegExp(`names evaluation_calls\\.endpiont as "notAddress", which the copy in "demo-preprod" does not have, so its values could not be held to their shape: if a pending migration brings it, run migrate --env preprod, which seeds, migrates and then verifies it; otherwise ${FIX_ENTRY}; "demo-preprod" was emptied again`));
-    assert.deepEqual(rows(alone.twin, APP_TABLES), [], "the copy is not kept");
-    assert.ok(!alone.files.some((f) => f.name === "scan.sql"), "and it is said before the scan names the real column as undeclared");
+  const nowhere = declare(USERS, INVITES, { ...CALLS, table: "no_such_table" });
+  for (const [command, extraFiles, lines] of [[seed, {}, 1], [seed, more, 1], [migrate, more, 2]]) {
+    const sc = scene({ declared: nowhere, extraFiles });
+    const r = await command(sc);
+    assert.equal(r.code, 0, r.out);
+    assert.match(r.out, UNSTORED("no_such_table\\.endpoint"));
+    assert.equal(r.out.match(/no_such_table/g).length, lines, "one line for each scan");
+    assert.match(r.out, SCANNED);
+    assert.doesNotMatch(r.out, /declared shape verified/);
+    assert.equal(emails(sc.twin)[2], "user-2@preprod.invalid", "the copy is kept");
     assertSaysNoValue(r.out);
   }
 
-  // The seed inside migrate waits for the migrations, and there the real column, which no entry names, stops the copy.
-  for (const extraFiles of [{}, more]) {
-    const pending = scene({ dump, declared: typo, extraFiles });
-    const stopped = await migrate(pending);
-    assert.equal(stopped.code, 1);
-    assert.match(stopped.out, stray("evaluation_calls\\.endpoint"));
-    assert.deepEqual(rows(pending.twin, APP_TABLES), []);
+  const typo = declare(USERS, INVITES, { ...CALLS, column: "endpiont" });
+  for (const command of [seed, migrate]) {
+    const sc = scene({ dump: withTables(ledger([LABELS[0]])), declared: typo, extraFiles: more });
+    assertStray(sc, await command(sc), "evaluation_calls\\.endpoint", "the real column, which no entry names");
   }
-
-  // Where no column holds such a value, the entry that names nothing is refused once no migration is left that could add it,
-  const nowhere = declare(USERS, INVITES, { ...CALLS, table: "no_such_table" });
-  const prodHasAll = scene({ declared: nowhere });
-  const nothingPending = await migrate(prodHasAll);
-  assert.equal(nothingPending.code, 1);
-  assert.match(nothingPending.out, new RegExp(`names no_such_table\\.endpoint, which "demo-preprod" does not have, and no migration is pending that could add it: ${FIX_ENTRY}`));
-  assert.doesNotMatch(nothingPending.out, /declared shape verified: yes/);
-
-  // or after the migrations, when there was one.
-  const never = scene({ declared: nowhere, extraFiles: more });
-  const after = await migrate(never);
-  assert.equal(after.code, 1);
-  assert.match(after.out, new RegExp(`names no_such_table\\.endpoint as "notAddress", which "demo-preprod" had neither before nor after the migrations: ${FIX_ENTRY}; "demo-preprod" was emptied again`));
-  assert.deepEqual(rows(never.twin, APP_TABLES), []);
 });
 
 test("a declaration as not an address needs no owner's address, and with a contact column lagging its check waits for the migration too", async () => {
@@ -1224,13 +1232,6 @@ test("a declaration as not an address needs no owner's address, and with a conta
   assert.equal(r.code, 0, r.out);
   assert.match(r.out, VERIFIED("evaluation_calls\\.endpoint"));
   assert.doesNotMatch(sc.files.at(-1).sql, /example\.com'/, "no address is named in the scan's file: none reached the run");
-
-  // Without the owner's address the owner's own counts as anyone's, before the last at sign as in any column.
-  const owners = () => scene({ dump: withTables(ledger([`${OWNER}${AT_API}`]), NO_ADDRESS), declared: declare(CALLS, ENDPOINTS) });
-  const unknown = owners();
-  assertShapeBroken(unknown, await seed(unknown, { owner: null }), "evaluation_calls\\.endpoint", "the owner's address where the model's name stands, with no owner known");
-  const known = owners();
-  assert.equal((await seed(known)).code, 0, "and is no finding when it is known, as in the scan");
 
   const renamed = scene({ dump: withTables(ledger([LABELS[0]])), declared: declare({ table: "users", column: "contact", id: "id" }, INVITES, CALLS, ENDPOINTS), extraFiles: { "migrations/0003_rename.sql": "ALTER TABLE users RENAME COLUMN email TO contact;\n" } });
   const waited = await migrate(renamed);
@@ -1244,25 +1245,17 @@ test("what passes in a column declared as not an address, value by value, in SQL
   const BROKEN = "1";
   const cases = [
     ["model@https://host.example/path", OK], ["@https://host.example/path", OK], [null, OK],
-    ["name@twenty@https://host.example/path", OK, "a model's name may hold an at sign of its own"], ["name@20240620@https://host.example/path", OK], ["name-3.5@v2@https://host.example/path", OK],
-    ["name@1.50@https://host.example/path", BROKEN, "a name the scan's whole-value pattern takes for an address fails here too"],
-    ["a@b.c@https://x", OK, "one character behind the dot is no address to the scan's patterns, here as in any column"],
     ["模型@https://例子.中国/路径", OK, "an international host in the URL"],
     ["MODEL@https://HOST.EXAMPLE/PATH", OK, "the case of letters counts only where the pattern spells them"],
     ["model@https://host.example/path and more", OK, "text behind the URL holds no at sign: the pattern decides, and this one ends in *"],
-    ["owner@example.com@https://x", OK, "the owner's own address before the last at sign is no finding, as in the scan"],
-    ["user-7@preprod.invalid@https://x", OK, "nor is a placeholder"],
     ["user@host.tld", BROKEN], ["USER@HOST.TLD", BROKEN], ["  user@host.tld\n", BROKEN], ["user@localhost", BROKEN, "no dot, and no scheme either"],
     ["用户@例子.中国", BROKEN], ["user@host.tld/path", BROKEN], ["user@host.tld and more", BROKEN], ["user@host.tld, see https://host.example/", BROKEN],
     ["owner@example.com", BROKEN, "the owner's address is not a model endpoint"], ["user-7@preprod.invalid", BROKEN],
-    ["a@b.co@https://x", BROKEN, "an address where the model's name stands"], ["ada@example.com@https://host.example/path", BROKEN],
-    ["用户@例子.中国@https://x", BROKEN, "in another script, as the whole of what stands before the last at sign"],
-    ["ask ada@example.com, then model@https://host.example/path", BROKEN], ["logo@2x.png@https://x", BROKEN, "what the scan takes for an address anywhere"],
+    ["ask ada@example.com, then model@https://host.example/path", BROKEN],
     ["model@https://someone@host.tld/path", BROKEN, "nothing behind the scheme may hold an at sign: the last one is not followed by the scheme"],
     ["model@https://host.example/path?to=ada@example.com", BROKEN], ["model@https://host.example/@handle", BROKEN], ["model@https://host.example/path\nada@example.com", BROKEN],
     ["MODEL@HTTPS://HOST.EXAMPLE/PATH", BROKEN, "the scheme is compared as the pattern spells it"], ["model@http://host.example/path", BROKEN], ["model@https:/host.example/path", BROKEN],
-    ["model@ https://host.example/path", BROKEN], ["model@https://host.example/a@https://x", BROKEN, "the scheme twice: what stands before the last at sign is scanned, and the URL there has the dot the scan looks for"],
-    ["model@https://localhost/a@https://x", OK, "and with no dot there, nothing in it is shaped like an address"],
+    ["model@ https://host.example/path", BROKEN], ["model@https://host.example/a@https://x", BROKEN, "the scheme twice"],
     ["provider:model", BROKEN, "no at sign"], ["https://host.example/path", BROKEN], ["", BROKEN, "an empty string is a value"], ["@", BROKEN], ["@@@", BROKEN],
     [42, BROKEN], [4.5, BROKEN], [Buffer.from("model@https://host.example/path"), BROKEN, "a BLOB is not text"],
   ];
@@ -1277,7 +1270,24 @@ test("what passes in a column declared as not an address, value by value, in SQL
     return rows(db, read)[0].flags;
   };
   for (const [value, expected, why = ""] of cases) assert.equal(answer(value, "*@https://*", OWNER), expected, `${JSON.stringify(String(value))} ${why}`);
-  assert.equal(answer("owner@example.com@https://x", "*@https://*", null), BROKEN, "with no owner known the owner's own counts as anyone's");
+
+  // Values with an at sign before the last one: [value, under a pattern that spells one at sign, under one that spells two].
+  const twoSigns = [
+    ["model@https://host.example/path", OK, BROKEN, "a value holds as many at signs as its pattern spells, no fewer"],
+    ["name@20240620@https://host.example/path", BROKEN, OK, "and no more"], ["name-3.5@v2@https://host.example/path", BROKEN, OK, "a dot before the name's at sign is no host's"],
+    ["a@b.c@https://x", BROKEN, BROKEN], ["a@b.co@https://x", BROKEN, BROKEN], ["ada@example.com@https://host.example/path", BROKEN, BROKEN],
+    ["name@1.50@https://host.example/path", BROKEN, BROKEN], ["name@v2, or so.@https://x", BROKEN, BROKEN, "a dot anywhere after the at sign"], ["logo@2x.png@https://x", BROKEN, BROKEN],
+    ["用户@例子.中国@https://x", BROKEN, BROKEN], ["owner@example.com@https://x", BROKEN, BROKEN, "the owner's address is no exception"], ["user-7@preprod.invalid@https://x", BROKEN, BROKEN, "nor is a placeholder"],
+    ["model@https://host.example/a@https://x", BROKEN, BROKEN], ["model@https://host.example/a@b", BROKEN, BROKEN, "the scheme must follow the last at sign"],
+    ["a@b@c@https://x", BROKEN, BROKEN, "three at signs"], ["用户@二@https://例子.中国", BROKEN, OK, "characters are counted, not bytes"],
+  ];
+  for (const [value, one, two, why = ""] of twoSigns) {
+    for (const owner of [OWNER, null]) {
+      assert.equal(answer(value, "*@https://*", owner), one, `${value} under one at sign ${why}`);
+      assert.equal(answer(value, "*@*@https://*", owner), two, `${value} under two at signs ${why}`);
+    }
+  }
+  assert.equal(answer("a@b@c@https://x", "*@*@*@https://*", OWNER), OK, "a pattern may spell more");
 
   // The pattern is compared with the whole value.
   const exact = "opus-*@https://api.example.com/v1/messages";
@@ -1305,9 +1315,9 @@ test("the pattern of a not-an-address entry must itself require the scheme after
   assert.deepEqual(notAddressFor(listed, "demo"), [CALLS]);
   assert.deepEqual(entriesFor(listed, "demo"), [USERS], "it is not replaced");
   assert.deepEqual(freeTextFor(listed, "demo").map((e) => e.column), ["body"], "and not redacted");
-  for (const taken of ["*@https://*", "@https://*", "*@https://", "opus-?@https://*/v1/messages", "*@wss://*", "*@Git+SSH://*", "*]@https://*"]) assert.equal(withPattern(taken), undefined, taken);
+  for (const taken of ["*@https://*", "@https://*", "*@https://", "opus-?@https://*/v1/messages", "*@wss://*", "*@Git+SSH://*", "*]@https://*", "*@*@https://*", "name@*@https://*/v1/messages", "*@http?://*@https://*"]) assert.equal(withPattern(taken), undefined, taken);
 
-  const NO_FEATURE = /^preprod\/contact-columns\.json: entry 1 of "demo": the "pattern" of evaluation_calls\.endpoint does not itself require what makes a value no address: it must hold exactly one "@", with a URL scheme and ":\/\/" spelt out directly after it/;
+  const NO_FEATURE = /^preprod\/contact-columns\.json: entry 1 of "demo": the "pattern" of evaluation_calls\.endpoint does not itself require what makes a value no address: its last "@" must have a URL scheme and ":\/\/" spelt out directly after it/;
   const refused = {
     "*": /the "pattern" of evaluation_calls\.endpoint names no character of a value, so it matches any text/,
     "**": /names no character of a value, so it matches any text/,
@@ -1321,7 +1331,7 @@ test("the pattern of a not-an-address entry must itself require the scheme after
     "*@example.com://*": NO_FEATURE,
     "*@9p://*": NO_FEATURE,
     "*https://*": NO_FEATURE,
-    "*@*@https://*": NO_FEATURE,
+    "*@*@*": NO_FEATURE,
     "*@https://*@*": NO_FEATURE,
     "opus": NO_FEATURE,
     "[@https://]*": /holds "\[": of GLOB a pattern here takes "\*", "\?" and characters that stand for themselves, and no character class/,
@@ -1410,7 +1420,7 @@ test("check-env refuses a repo with a database and no declaration for it, from t
   const shaped = await checkEnv(declare(USERS, CALLS));
   assert.equal(shaped.code, 0, shaped.out);
   assert.match(shaped.out, /✓ preprod\/contact-columns\.json: in the pre-prod copy of "demo", other people's addresses in users\.email are replaced by placeholders; a seed fails if another column holds one/, "the lines of the other kinds are as they were");
-  assert.match(shaped.out, /✓ preprod\/contact-columns\.json: in the pre-prod copy of "demo", evaluation_calls\.endpoint stays as copied: its values hold an "@" and are declared not to be addresses\. A seed fails unless every value matches \*@https:\/\/\*\/v1\/messages with "https:\/\/" directly after its last "@" and nothing shaped like an email address before it: a model's name joined by an at sign to the URL its calls go to$/m, "a reviewer reads the shape and the reason beside the column");
+  assert.match(shaped.out, /✓ preprod\/contact-columns\.json: in the pre-prod copy of "demo", evaluation_calls\.endpoint stays as copied: its values hold an "@" and are declared not to be addresses\. A seed fails unless every value matches \*@https:\/\/\*\/v1\/messages, holds exactly as many "@" as that pattern \(1\), has "https:\/\/" directly after the last one and, before that one, holds no "@" with a dot anywhere after it: a model's name joined by an at sign to the URL its calls go to$/m, "a reviewer reads the shape and the reason beside the column");
   const onlyShape = await checkEnv(declare(CALLS));
   assert.equal(onlyShape.code, 0, onlyShape.out);
   assert.match(onlyShape.out, /✓ preprod\/contact-columns\.json: "demo" declares no contact column, so its copy in pre-prod stays as copied; a seed fails if a column of it holds an email address/);
