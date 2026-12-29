@@ -744,7 +744,8 @@ wrong id pasted into `env.preprod` stops there, not at a dropped table.
 1. compares the migration files with the database's migrations table;
 2. in `preprod`, if one is pending, seeds that database first, so the migration is rehearsed on a copy
    of today's prod at prod's schema level;
-3. prints the D1 Time Travel bookmark (the point to restore to) and runs
+3. prints the D1 Time Travel bookmark (the point to restore to; not for a pre-prod copy that
+   still [lacks a declared contact column](#contact-columns-no-address-but-the-owners-in-the-copy)) and runs
    `wrangler d1 migrations apply`;
 4. runs `PRAGMA foreign_key_check` and fails if it returns a row, saying that the migration
    was applied and is not rolled back. The check runs when nothing was pending too, so
@@ -924,8 +925,10 @@ holds real addresses under another name, and the tool cannot tell the three apar
   replaces and proves **every** declared column again (`after the migration, contact columns: …:
   placeholders verified: yes`). It does all of them because a migration can move addresses:
   rename a column, or fill a declared column from one the declaration no longer names. While a
-  declared column is still to come, anything that fails before that proof (a query, the restore
-  point, the migration, a check) empties the twin. So does a declared column that is still
+  declared column is still to come, anything that fails before that proof (a query, the
+  migration, a check) empties the twin, and no Time Travel bookmark is printed: restoring to it
+  would bring the unreplaced addresses back. Fix the migration and run `migrate` again, which
+  seeds afresh. The twin is emptied too for a declared column that is still
   missing when no migration is left to apply: a misspelt declaration never passes.
 
 **What this does not do.**

@@ -47,15 +47,15 @@ function scene({ declared = declare(USERS, INVITES), dump = lab.dump, stub = {},
 }
 
 /** Runs a command the way a deploy job does: credentials and, unless `owner` is null, the owner's address in the environment. */
-async function cli(sc, argv, { owner = OWNER, configPath = NO_CONFIG, refuseRequest = () => false } = {}) {
+async function cli(sc, argv, { owner = OWNER, configPath = NO_CONFIG } = {}) {
   const out = [];
   const http = preprodFetch(sc.world.site);
   const proc = preprodRun(sc.world.local);
   const code = await main([...argv, "--clone", sc.cloneDir, "--wrangler", "wrangler.jsonc", "--config", configPath], {
-    fetch: async (url, init) => (refuseRequest(String(url)) ? new Response("{}", { status: 503 }) : http.fetch(url, init)), run: proc.run, log: (l) => out.push(l), error: (l) => out.push(l),
+    fetch: http.fetch, run: proc.run, log: (l) => out.push(l), error: (l) => out.push(l),
     env: { CLOUDFLARE_API_TOKEN: DEPLOY_TOKEN, CLOUDFLARE_ACCOUNT_ID: ACCOUNT, ...(owner === null ? {} : { PREPROD_OWNER_EMAIL: owner }) },
   });
-  return { code, out: out.join("\n"), proc };
+  return { code, out: out.join("\n"), proc, http };
 }
 const seed = (sc, opts) => cli(sc, ["seed", "--env", "preprod"], opts);
 const migrate = (sc, opts) => cli(sc, ["migrate", "--env", "preprod"], opts);
@@ -314,22 +314,25 @@ test("a migration that renames a contact column: what it moved is replaced after
   await refusedAlone(scene({ declared: declare({ table: "users", column: "contact", id: "id" }, INVITES), extraFiles: { "migrations/0003_rename.sql": "ALTER TABLE users RENAME COLUMN email TO contact;\n" } }), "users\\.contact");
 });
 
+/** A repo whose pending migration renames the address column to the declared name. */
+const renamed = () => scene({ declared: declare({ table: "users", column: "contact", id: "id" }), extraFiles: { "migrations/0003_rename.sql": "ALTER TABLE users RENAME COLUMN email TO contact;\n" } });
+
+/** Gives `answer` to the `nth` query whose text matches; by default the failure of a wrangler that could not reach D1. */
+function answerQuery(sc, pattern, nth, answer = { code: 1, stdout: "", stderr: "fetch failed" }) {
+  const real = sc.world.local.wrangler;
+  let seen = 0;
+  sc.world.local.wrangler = (args, opts) => (pattern.test(args.at(args.indexOf("--command") + 1)) && ++seen === nth ? answer : real(args, opts));
+}
+
 test("while a declared column is still to come, a failure of any step between the seed and the migration empties the twin", async () => {
-  const renamed = () => scene({ declared: declare({ table: "users", column: "contact", id: "id" }), extraFiles: { "migrations/0003_rename.sql": "ALTER TABLE users RENAME COLUMN email TO contact;\n" } });
-  /** Fails the `nth` query whose text matches, as a wrangler that could not reach D1 would. */
-  const failQuery = (sc, pattern, nth) => {
-    const real = sc.world.local.wrangler;
-    let seen = 0;
-    sc.world.local.wrangler = (args, opts) => (pattern.test(args.at(args.indexOf("--command") + 1)) && ++seen === nth ? { code: 1, stdout: "", stderr: "fetch failed" } : real(args, opts));
-  };
   const steps = {
-    "which migrations are pending": (sc) => { failQuery(sc, /^SELECT name FROM "d1_migrations"$/, 1); return {}; },
-    "the restore point": () => ({ refuseRequest: (url) => url.includes("/time_travel/bookmark") }),
-    "the row counts before": (sc) => { failQuery(sc, /count\(\*\)/, 2); return {}; },
+    "which migrations are pending": (sc) => answerQuery(sc, /^SELECT name FROM "d1_migrations"$/, 1),
+    "the row counts before": (sc) => answerQuery(sc, /count\(\*\)/, 2),
   };
   for (const [what, arrange] of Object.entries(steps)) {
     const sc = renamed();
-    const r = await migrate(sc, arrange(sc));
+    arrange(sc);
+    const r = await migrate(sc);
     assert.equal(r.code, 1, what);
     assert.match(r.out, /seeded "demo-preprod"/, `${what}: it failed after the seed`);
     assert.match(r.out, /"demo-preprod" was emptied again, so it holds no uncleared copy of prod/, what);
@@ -337,6 +340,32 @@ test("while a declared column is still to come, a failure of any step between th
     assert.deepEqual(rows(sc.twin, APP_TABLES), [], what);
     assertSaysNoValue(r.out.replaceAll("wrangler@", ""));
   }
+});
+
+test("a copy whose addresses are not replaced yet is never offered as a restore point, and a violation after its migration says to seed afresh", async () => {
+  const askedBookmark = (r) => r.http.calls.some((c) => JSON.stringify(c).includes("time_travel"));
+  const violation = { code: 0, stdout: JSON.stringify([{ results: [{ table: "trackers", rowid: 1, parent: "users", fkid: 0 }], success: true }]), stderr: "" };
+  const sc = renamed();
+  answerQuery(sc, /^PRAGMA foreign_key_check$/, 2, violation);
+  const r = await migrate(sc);
+  assert.equal(r.code, 1);
+  assert.match(r.out, /1 foreign-key violation\(s\) after the migration \(in trackers\); fix the migration and run migrate again, which seeds afresh; "demo-preprod" was emptied again/);
+  assert.doesNotMatch(r.out, /restore|NOT rolled back/);
+  assert.equal(askedBookmark(r), false);
+  assert.deepEqual(rows(sc.twin, APP_TABLES), []);
+
+  const again = await migrate(sc);
+  assert.equal(again.code, 0, again.out);
+  assert.match(again.out, /users\.contact: placeholders verified: yes/, "the advice holds: the next run seeds afresh");
+
+  const replaced = scene({ extraFiles: { "migrations/0003_more.sql": "CREATE TABLE more (id INTEGER PRIMARY KEY);\n" } });
+  answerQuery(replaced, /^PRAGMA foreign_key_check$/, 2, violation);
+  const kept = await migrate(replaced);
+  assert.equal(kept.code, 1);
+  assert.match(kept.out, /Time Travel bookmark before the migration \(restore point\)/);
+  assert.match(kept.out, /it was applied and is NOT rolled back — restore to the bookmark above, or fix forward/);
+  assert.equal(askedBookmark(kept), true);
+  assert.equal(emails(replaced.twin)[2], "user-2@preprod.invalid", "a copy whose addresses were replaced is kept, and may be restored");
 });
 
 test("when a migration that was to bring a declared column fails, the copy it left unreplaced is not kept", async () => {

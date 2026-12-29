@@ -7,7 +7,8 @@
 //   1. which migration files are not yet in the database's migrations table
 //   2. pre-prod only, and only if one is pending: seed that database first, so the migration
 //      runs on a copy of today's prod at prod's schema level
-//   3. print the Time Travel bookmark (the point to restore to), then
+//   3. print the Time Travel bookmark (the point to restore to; none for a copy that lacks a
+//      declared contact column, which may hold addresses not replaced yet), then
 //      `wrangler d1 migrations apply`
 //   4. `PRAGMA foreign_key_check` must come back empty; it runs when nothing was pending too,
 //      so re-running a step that failed on it fails again
@@ -404,6 +405,7 @@ export async function migrateConfig(ctx, loaded, { environment, cloneDir, done }
   const { log } = ctx;
   let applied = 0;
   const noneLeft = (tables) => `(in ${tables}) with no migration left to apply — restore to the bookmark an earlier run printed, or fix forward`;
+  const seedAfresh = "fix the migration and run migrate again, which seeds afresh";
   // A config with a live database and no twin for it must not read as "nothing to migrate".
   const pairs = environment === PREPROD ? await verifiedPairs(ctx, loaded.config) : [];
   for (const database of databasesOf(loaded.config, environment)) {
@@ -433,14 +435,16 @@ export async function migrateConfig(ctx, loaded, { environment, cloneDir, done }
         return null;
       }
       log(`"${database.name}": applying ${state.pending.join(", ")}`);
-      if (database.id) {
+      if (lagging.length > 0) {
+        log(`  no bookmark to go back to: this copy may still hold addresses that are not replaced. If anything fails before they are, it is emptied; ${seedAfresh}`);
+      } else if (database.id) {
         log(`  Time Travel bookmark before the migration (restore point): ${await d1Bookmark(ctx.cf, database.id)}`);
       }
       const counts = tableCounts(ctx, loaded.path, environment, database.name);
       const res = wrangler(ctx, loaded.path, environment, ["d1", "migrations", "apply", database.name]);
       if (res.code !== 0) throw new Error(`wrangler d1 migrations apply on "${database.name}" failed (exit ${res.code}):\n${masked(ctx, (res.stderr.trim() || res.stdout.trim()).split("\n").slice(-12).join("\n"))}`);
       checkForeignKeys(ctx, loaded.path, environment, database.name,
-        (tables) => `after the migration (in ${tables}); it was applied and is NOT rolled back — restore to the bookmark above, or fix forward`);
+        (tables) => `after the migration (in ${tables}); ${lagging.length > 0 ? seedAfresh : "it was applied and is NOT rolled back — restore to the bookmark above, or fix forward"}`);
       return counts;
     };
     // A copy with a declared contact column still to come may hold addresses under another
