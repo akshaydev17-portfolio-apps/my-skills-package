@@ -126,7 +126,8 @@ pre-prod (preprod.<domain>, every app behind one sign-in app; the README has the
       production: each --protected-path asks for sign-in, and an app that lets anyone in
       holds nothing under --path but the --public-path destinations.
   portfolio-app migrate --env <preprod|production> [--clone <dir>] [--wrangler <path>…]
-      Applies pending D1 migrations: bookmark, apply, foreign-key check, row counts. In
+      Applies pending D1 migrations: bookmark, apply, foreign-key check, and which tables'
+      row counts changed. In
       preprod a pending migration first refreshes the database from prod, as seed does. After
       it the declared contact columns are proved again, the free-text columns are redacted
       again and every column but the contact columns is scanned again.
@@ -139,6 +140,9 @@ pre-prod (preprod.<domain>, every app behind one sign-in app; the README has the
       email address in a column the file does not name fails the seed, and the database is
       emptied. A declared contact column prod does not have fails it: migrate is the command
       for a column a pending migration brings.
+      Of the comparison of the copy with the export it prints one line, "counts match: yes"
+      or "counts match: no", and fails on no. Neither seed nor migrate prints a row count or
+      any other figure about the data, nor how many migrations: a deploy log may be public.
   portfolio-app verify-deploy --env <env> --sha <commit> [--clone <dir>] [--wrangler <path>…]
       Exits 0 only when Cloudflare says every Worker of the app is running that commit.
   portfolio-app status --env <env> [--clone <dir>] [--wrangler <path>…]
@@ -441,10 +445,10 @@ async function migrateCommand(values, deps) {
   const { cloneDir, configs } = workerConfigs(values, deps.run);
   // In pre-prod a pending migration seeds first; whether one is pending is not known yet.
   const ctx = dataContext(values, deps, environment === PREPROD ? preprodContacts(values, deps, cloneDir, configs) : null);
-  let applied = 0;
+  let applied = false;
   const done = new Set();
-  for (const loaded of configs) applied += await migrateConfig(ctx, loaded, { environment, cloneDir, done });
-  deps.log(`${environment}: ${applied} migration(s) applied`);
+  for (const loaded of configs) applied = (await migrateConfig(ctx, loaded, { environment, cloneDir, done })) || applied;
+  deps.log(`${environment}: ${applied ? "migrations applied" : "no migration to apply"}`);
   return 0;
 }
 

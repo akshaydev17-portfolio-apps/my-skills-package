@@ -137,7 +137,7 @@ test("the owner's address is an input of the two actions that need it, and reach
   // In production the address is not read, so a release job needs neither the secret nor the declaration.
   const production = run("migrate", { clone: cloneWith({ "wrangler.jsonc": fixtureText("t2.wrangler.jsonc") }), wrangler: "wrangler.jsonc", env: "production", ...CREDENTIALS }, { baseEnv: { HOME: home } });
   assert.equal(production.code, 0, production.stdout + production.stderr);
-  assert.match(production.stdout, /production: 0 migration\(s\) applied/, "the fixture has no migration files, so nothing is asked of any database");
+  assert.match(production.stdout, /production: no migration to apply/, "the fixture has no migration files, so nothing is asked of any database");
 });
 
 test("credentials are required inputs and reach the tool under the names a job's environment uses", () => {
