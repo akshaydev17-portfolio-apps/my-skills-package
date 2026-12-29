@@ -11,7 +11,7 @@
 //
 // and, for feature switches (one key-value store for each app and environment):
 //
-//   portfolio-app flags check | status | on | off | report | release | rolled-back | withdraw-note | notes | log
+//   portfolio-app flags check | status | on | off | record-check | report | release | rolled-back | withdraw-note | notes | log
 //   portfolio-app bootstrap [--env preprod] --flags-only
 //
 // This file only wires the real world (fetch, child processes, the filesystem) into the
@@ -40,9 +40,11 @@ import { migrateConfig, seedConfig } from "./lib/data.mjs";
 import { applyRollback, formatStatus, fullSha, planRollback, releaseGate, runningVersion, verifyDeploy } from "./lib/deploys.mjs";
 import { PREPROD, PRODUCTION, SERVICE_TOKEN_NAME, parseEnvironment, preprodHost } from "./lib/env.mjs";
 import {
-  declarationAt, describeChange, describeOn, envName, findStore, flipRequestProblems, formatAfterReport, formatEntry, formatReport, formatStatus as formatFlagStatus,
-  planFlip, readLog, readState, runningCommit, servedNotes, shownBy, sinceLastRelease, storedOn, writeEntry,
+  MERGED_FORMAT, declarationAt, describeChange, describeOn, draftEntry, envName, findStore, flipRequestProblems, formatAfterReport, formatEntry, formatReport,
+  formatStatus as formatFlagStatus, lastLiveState, lookupStore, nextState, parseMerged, planFlip, readLog, readState, rollbackSwitchOffs, runningCommit, servedNotes, servedOn,
+  shownBy, sinceLastRelease, storedOn, writeEntry,
 } from "./lib/flags.mjs";
+import { checksKey, readChecks, requiredChecks, withCheck } from "./lib/flags-checks.mjs";
 import { goLive, holdsNote, readRecord, recordProblem, withdrawNote } from "./lib/release-record.mjs";
 import { applyFlagStore, formatFlagStorePlan, planFlagStore, usesFlags } from "./lib/flags-bootstrap.mjs";
 import { FLAGS_FILE, emptyDeclaration, isScanned, lineProblem, parseFlagsFile, scanReads, usageFindings } from "./lib/flags-file.mjs";
@@ -59,7 +61,8 @@ const USAGE = `usage:
       a Cloudflare Access app for the path, its D1 database id in backend/wrangler.jsonc,
       and the GitHub "production" environment secrets. Each Access app it creates or finds
       is printed with its AUD tag (not a secret; the app's Worker checks Access tokens
-      against it).
+      against it). It also restricts the GitHub environment "production" to jobs from the
+      main branch.
       --wrangler <path> names the Worker config when it is not backend/wrangler.jsonc:
       a path inside --clone (say shell/wrangler.jsonc). It replaces that file everywhere
       the tool reads or writes it. The D1 step replaces REPLACE_AFTER_d1_create or
@@ -132,6 +135,13 @@ pre-prod (preprod.<domain>, every app behind one sign-in app; the README has the
   portfolio-app rollback --env <env> --to <commit> [--clone <dir>] [--wrangler <path>…] [--apply]
       Plans (default) or applies a rollback of each Worker, in the order of --wrangler,
       to the version deployed from that commit.
+  portfolio-app rollback --env production --to <commit> --broken "<what broke>" --seen <what showed it>
+                          --by <name> [--repo <owner/name>] [--clone <dir>] [--wrangler <path>…] [--apply]
+      A broken live release. The same rollback, and with it, in one write to the app's live
+      switch store: every switch that was not on when that version was last live is switched
+      off, the rollback is recorded, and the release notes recorded since are withdrawn. Then
+      it prints the report the owner is owed. It turns nothing on. It needs no word from the
+      owner beforehand; the report is owed at once.
   portfolio-app verify --env preprod [--path /<prefix>] [--domain <host>] [--team <team>]
       Exits 0 only when the pre-prod hostname redirects to Cloudflare Access.
   The commands a deploy job runs take the deploy token from CLOUDFLARE_API_TOKEN and the
@@ -160,9 +170,21 @@ feature switches (one key-value store for each app and environment; the README h
       on needs --word; off needs --word, or --broken and --seen for something broken, which
       also switches off whatever depends on it and prints the report the owner is owed.
       Pre-prod needs neither. Every flip is added to the store's log.
+      In production, on also needs a check recorded on pre-prod (flags record-check) for the
+      commit live runs, made while that switch was on there. So does a switch named with
+      --flag in flags release or flags rolled-back.
+  portfolio-app flags record-check --env preprod --sha <commit> --checked "<which checks passed>"
+                          --by <name> [--run <address of the run>] [--flag <name>…]
+      Records, in pre-prod's store, that the checks passed on pre-prod at that commit, and
+      which switches pre-prod served as on at that moment. Refuses unless pre-prod is running
+      that commit; with --flag, unless each named switch is on there. That the checks passed
+      is the caller's statement: the tool does not run them. It turns nothing.
   portfolio-app flags report [--repo <owner/name>] [--clone <dir>] [--wrangler <path>…]
-      What a release of pre-prod's commit would do to live, as text for a message: each
-      feature, its state in both places, what stays off, the candidates for removal. Reads only.
+      What a release of pre-prod's commit would do to live, as text for a message: the merged
+      changes split into "not behind a switch" and "behind a switch" (by a line "Flag: <name>"
+      or "Flag: none (<why>)" in each commit message; no such line counts as not behind one),
+      each feature, its state in both places, what stays off, which features have no recorded
+      check, the candidates for removal. Reads only.
   portfolio-app flags release --env <env> --sha <commit> --by <name> [--word "<the owner's words>"]
                           [--note "<one line>"…] [--flag <name>…]
       Records a release after it ran: the commit, the approved one-line notes for changes
@@ -179,7 +201,7 @@ feature switches (one key-value store for each app and environment; the README h
   portfolio-app flags notes --env <env>
       Prints what the app's release-notes page serves: released features and approved notes.
   portfolio-app flags log --env <env> [--entry <id>]
-      The newest flips, releases, rollbacks and withdrawn notes; with --entry, one of them (and its after-report).
+      The newest flips, recorded checks, releases, rollbacks and withdrawn notes; with --entry, one of them (and its after-report).
   The flags commands other than check read the deploy token, as status does.
 
 exit codes: 0 ok · 1 verify failed or a step failed · 2 usage error or plan conflict`;
@@ -436,6 +458,8 @@ async function rollbackCommand(values, deps) {
   if (values.env === undefined) throw new UsageError(`rollback needs --env ${PREPROD} or --env ${PRODUCTION}`);
   const environment = environmentArg(values);
   const sha = shaArg(values.to, "--to");
+  // A broken live release: the same rollback, and with it the switches and the report.
+  if (values.broken !== undefined || values.seen !== undefined) return await brokenRollbackCommand(values, deps, { environment, sha });
   const { configs } = workerConfigs(values, deps.run);
   const cf = deployCf(values, deps);
   const actions = await planRollback(cf, workersOf(configs, environment).map((w) => w.worker), sha);
@@ -448,6 +472,109 @@ async function rollbackCommand(values, deps) {
   await applyRollback({ cf, log: deps.log }, actions, sha);
   deps.log("done");
   return 0;
+}
+
+/**
+ * `rollback --env production --broken … --seen …`: a broken live release. It rolls each Worker
+ * back as `rollback` does, then, in one write to the app's live switch store, switches off every
+ * switch that was not on when the version returned to was last live, records the rollback, and
+ * prints the report the owner is owed. It turns nothing on.
+ *
+ * The Workers go first and the store second: a release that is broken is rolled back at once.
+ * A Worker keeps the switch states it read for up to about a minute, so for that long the older
+ * code can still serve a switch that this command has switched off.
+ */
+async function brokenRollbackCommand(values, deps, { environment, sha }) {
+  if (environment !== PRODUCTION) throw new UsageError(`--broken and --seen are for a broken live release (rollback --env ${PRODUCTION}); roll ${envName(environment)} back without them`);
+  const request = flipRequest(values, deps, environment, "rolled-back");
+  const { cloneDir, configs } = workerConfigs(values, deps.run);
+  const repo = flagsRepo(values, deps.run, cloneDir, "rollback --broken");
+  const cf = deployCf(values, deps);
+  const workers = workersOf(configs, environment).map((w) => w.worker);
+  const actions = await planRollback(cf, workers, sha);
+  const from = await runningCommit(cf, workers);
+  const short = sha.slice(0, 7);
+
+  // Read-only: what the store holds, and what its log says was on when this version was last live.
+  const store = await lookupStore(cf, { repo, environment, configs });
+  const ctx = { environment, cloneDir, configs, repo, cf, store };
+  let found = null;
+  if (store) {
+    const state = await readState(cf, store.id);
+    const then = await lastLiveState(cf, store.id, sha);
+    let shown = new Set();
+    try {
+      if (from.sha) shown = shownBy(declarationAt(deps.run, cloneDir, from.sha).declaration, state);
+    } catch {
+      // Without the commit that broke, a switch is listed as "stored on".
+    }
+    found = { state, then, record: await readRecord(cf, store.id), ...rollbackSwitchOffs(state, then, shown) };
+  }
+
+  const conflict = actions.some((a) => a.state === "conflict");
+  const mark = { ok: "✓", create: "+", conflict: "✗" };
+  deps.log(`portfolio-app rollback --env ${environment} --to ${sha} — a BROKEN live release — ${values.apply && !conflict ? "applying" : "plan only; nothing changes without --apply"}`);
+  for (const a of actions) deps.log(`  ${mark[a.state]} ${a.summary}`);
+  if (!store) deps.log(`Switches: ${repo} has no switch store, so there is none to switch off`);
+  else {
+    deps.log(`Switches (store "${store.title}")`);
+    deps.log(found.then.entry ? `  · live's log last saw ${short} live at entry ${found.then.entry}: what was stored as on then stays, everything turned on since goes off`
+      : `  · live's log has no entry written while ${short} was live (its ${found.then.read} newest read), so nothing is known to have been on then: every switch stored as on goes off`);
+    for (const change of found.changes) deps.log(`  - ${describeChange(change)}`);
+    for (const name of found.kept) deps.log(`  = ${name}: stays as it is (stored as on when ${short} was last live)`);
+    if (found.changes.length === 0 && found.kept.length === 0) deps.log(`  · no switch is stored as on`);
+  }
+  if (conflict) return 2;
+  if (!values.apply) return 0;
+
+  const rolled = actions.some((a) => a.state === "create");
+  await applyRollback({ cf, log: deps.log }, actions, sha);
+  const unsaved = (why) => ({ unsaved: why });
+  const logged = { released: sha, notes: [], rolled_back_from: from.sha && from.sha !== sha ? from.sha : null };
+  if (!store) {
+    // No store, so no log to keep the report in: it is printed, and that is the whole record.
+    const commit = await runningCommit(cf, workers);
+    if (!rolled) {
+      deps.log(`${envName(environment)} is already running ${sha}; nothing was changed`);
+      return 0;
+    }
+    const entry = draftEntry(writer(ctx, deps), { environment, kind: "rollback", state: { flags: {} }, declaration: null, request, commit, logged: { ...logged, ...unsaved("This report is not kept anywhere: the app has no switch store. Send it now.") }, owed: true });
+    for (const line of ["", ...formatAfterReport(entry, { repo })]) deps.log(line);
+    deps.log("done");
+    return 0;
+  }
+
+  const running = await runningDeclaration(ctx, deps.run);
+  const where = envName(environment);
+  const placed = running.commit.sha === sha && found.record.live !== sha ? recordProblem(found.record, { sha, rollback: true, where }) : null;
+  const moves = running.commit.sha === sha && found.record.live !== sha && !placed;
+  if (!rolled && found.changes.length === 0 && !moves) {
+    deps.log(`${where} is already running ${sha} and no switch is left to switch off; nothing was written`);
+    return 0;
+  }
+  if (running.commit.sha !== sha) deps.log(`! ${where} is not running ${sha} after the rollback (${running.commit.sha ?? running.commit.problem}); the switches are switched off all the same, and the release record is left as it is`);
+  if (placed) deps.log(`! ${placed}. The notes of the release that went away are still served until then.`);
+  const why = `${where} was rolled back to ${sha}: ${request.broken}`;
+  const entryOf = { store, environment, kind: "rollback", state: found.state, declaration: running.sound, changes: found.changes, request, commit: running.commit, owed: true,
+    logged: { ...logged, ...(found.then.entry ? { on_then: found.then.on, on_then_entry: found.then.entry } : { switches_note: `live's log has no entry from when ${short} was live, so every switch that was stored as on went off` }) } };
+  let written;
+  try {
+    written = await writeEntry(writer(ctx, deps), { ...entryOf, record: found.record, notes: await readKey(cf, store.id, NOTES_KEY),
+      nextRecord: moves ? (stamp) => goLive(found.record, { sha, notes: [], why, ...stamp }) : null });
+  } catch (err) {
+    // The Workers are back; the store is not written. Say exactly what is left, and still give the report.
+    const names = found.changes.map((c) => c.name);
+    deps.log(`✗ the Workers are rolled back, but the switch store was NOT written: ${err.message}`);
+    if (names.length > 0) deps.log(`  NOT switched off: ${names.join(", ")}. Do it now: portfolio-app flags off --env ${PRODUCTION} ${names.map((n) => `--flag ${n}`).join(" ")} --by ${request.by} --broken "<what broke>" --seen <what showed it>`);
+    deps.log(`  Then record the rollback: portfolio-app flags rolled-back --env ${PRODUCTION} --to ${sha} --by ${request.by} --broken "<what broke>" --seen <what showed it>`);
+    const entry = draftEntry(writer(ctx, deps), { ...entryOf, changes: [], logged: { ...logged, switches_note: names.length > 0 ? `NOT switched off, the store could not be written: ${names.join(", ")}` : "the store could not be written", ...unsaved("This report is not kept in the log: the store could not be written. Send it now.") } });
+    for (const line of ["", ...formatAfterReport(entry, { repo })]) deps.log(line);
+    return 1;
+  }
+  const code = await reportWrite(ctx, deps, written);
+  for (const line of ["", ...formatAfterReport(written.entry, { repo })]) deps.log(line);
+  deps.log(code === 0 ? "done" : "written, but not confirmed");
+  return code;
 }
 
 /** The flags.json in the clone as it is on disk, or the empty declaration when there is none. */
@@ -541,13 +668,15 @@ async function flagsStatusCommand(values, deps) {
 
 /** `--by`, `--word`, `--broken`, `--seen`, `--reason` as one request, or a usage error saying what is missing. */
 function flipRequest(values, deps, environment, to) {
-  const request = { environment, to, word: values.word, broken: values.broken, seen: values.seen, reason: values.reason, by: values.by ?? deps.env?.PORTFOLIO_APP_OPERATOR };
+  const request = { environment, to, word: values.word, broken: values.broken, seen: values.seen, reason: values.reason, checked: values.checked, run: values.run, by: values.by ?? deps.env?.PORTFOLIO_APP_OPERATOR };
   const problems = flipRequestProblems(request);
   if (problems.length > 0) throw new UsageError(problems.join("; "));
   return request;
 }
 
 const writer = (ctx, deps) => ({ cf: ctx.cf, randomBytes: deps.randomBytes ?? randomBytes, now: deps.now ?? Date.now });
+/** The state after `changes`, for showing what would be served; nothing is stamped. */
+const nextStateOf = (state, changes) => nextState(state, changes, {});
 
 /** Prints what was written, then reads the state back and says if the store answers otherwise. */
 async function reportWrite(ctx, deps, written) {
@@ -565,6 +694,75 @@ async function reportWrite(ctx, deps, written) {
   return 0;
 }
 
+/**
+ * Live only: the pre-prod check each switch about to be turned on relies on, as
+ * `[{ flag, entry, at, by, checked, on }]`. A switch with no check recorded for the commit live
+ * runs, made with that switch on, is added to `problems`, and so is a record that cannot be read.
+ */
+async function turnOnChecks(ctx, { changes, commit, problems }) {
+  const names = changes.filter((c) => c.to === "on" && !c.by_release).map((c) => c.name);
+  if (ctx.environment !== PRODUCTION || names.length === 0 || problems.length > 0) return [];
+  let records;
+  try {
+    const store = await findStore(ctx.cf, { repo: ctx.repo, environment: PREPROD, configs: ctx.configs });
+    records = await readChecks(ctx.cf, store.id, commit.sha);
+  } catch (err) {
+    problems.push(`the checks recorded on pre-prod could not be read, and a switch goes on in live only with one: ${err.message}`);
+    return [];
+  }
+  const { relied, problems: missing } = requiredChecks(records, names, commit.sha);
+  problems.push(...missing);
+  return missing.length > 0 ? [] : relied;
+}
+
+/** One line for each check a turn-on relies on, and a note when live will serve another combination than was checked. */
+function logChecks(deps, relied, servedAfter) {
+  for (const check of relied) {
+    deps.log(`  ✓ ${check.flag}: checked on pre-prod on this commit, recorded ${check.at}${check.by ? ` by ${check.by}` : ""}${check.checked ? ` ("${check.checked}")` : ""}`);
+    if (servedAfter && JSON.stringify([...check.on].sort()) !== JSON.stringify(servedAfter)) {
+      deps.log(`    · that check ran with ${check.on.join(", ") || "nothing"} on; live will have ${servedAfter.join(", ") || "nothing"} on. That exact combination was not checked.`);
+    }
+  }
+}
+
+async function flagsRecordCheckCommand(values, deps) {
+  if (values.env === undefined || values.env !== PREPROD) throw new UsageError(`flags record-check needs --env ${PREPROD}: a check is recorded where it ran`);
+  const request = flipRequest(values, deps, environmentArg(values), "check");
+  const sha = shaArg(values.sha, "--sha");
+  const names = [...new Set(values.flag ?? [])];
+  const ctx = await flagsContext(values, deps, "record-check");
+  const running = await runningDeclaration(ctx, deps.run);
+  deps.log(`portfolio-app flags record-check --env ${ctx.environment} --sha ${sha} — ${ctx.repo} (store "${ctx.store.title}")`);
+  const problems = [];
+  if (running.commit.sha !== sha) problems.push(`pre-prod is not running ${sha}: ${running.commit.sha ? `it is running ${running.commit.sha}` : running.commit.problem}. A check is recorded for the commit pre-prod ran it on, while it still runs it.`);
+  else if (running.doubt) problems.push(running.doubt);
+  const state = await readState(ctx.cf, ctx.store.id);
+  const on = running.sound ? servedOn(running.sound, state) : [];
+  if (problems.length === 0) {
+    for (const name of names.filter((n) => !on.includes(n))) {
+      problems.push(name in running.sound.flags
+        ? `"${name}" is off in pre-prod, so these checks were not of it: turn it on there (flags on --env ${PREPROD} --flag ${name}), run the checks again, then record them`
+        : `"${name}" is not a switch the commit pre-prod runs declares in ${FLAGS_FILE}`);
+    }
+  }
+  for (const problem of problems) deps.log(`✗ ${problem}`);
+  if (problems.length > 0) {
+    deps.log("nothing was recorded — refusing");
+    return 1;
+  }
+  const records = await readChecks(ctx.cf, ctx.store.id, sha);
+  const written = await writeEntry(writer(ctx, deps), {
+    store: ctx.store, environment: ctx.environment, kind: "check", state, declaration: running.sound, request, commit: running.commit, withNotes: false,
+    logged: { checked: request.checked, run: request.run ?? null },
+    also: (entry) => [{ key: checksKey(sha), value: withCheck(sha, records, { entry: entry.id, at: entry.at, by: entry.by, run: entry.run, checked: entry.checked, on: entry.on_after }) }],
+  });
+  deps.log(`  checked: "${request.checked}"${request.run ? ` (${request.run})` : ""}`);
+  deps.log(`  switches on in pre-prod, and so covered by this check: ${on.join(", ") || "none"}`);
+  const code = await reportWrite(ctx, deps, written);
+  deps.log(`the check of ${sha} is recorded`);
+  return code;
+}
+
 async function flagsFlipCommand(to, values, deps) {
   if (values.env === undefined) throw new UsageError(`flags ${to} needs --env ${PREPROD} or --env ${PRODUCTION}`);
   const request = flipRequest(values, deps, environmentArg(values), to);
@@ -580,6 +778,7 @@ async function flagsFlipCommand(to, values, deps) {
     : planFlip({ declaration: running.declaration, state, names, to, environment: ctx.environment, emergency, withDependants: values["with-dependants"], ...(running.sound ? {} : { before: new Set() }) });
   if (running.doubt && to === "on") plan.problems.unshift(running.doubt);
   else if (running.doubt) deps.log(`! ${running.doubt}. A switch that depends on one named here may be missing from this plan.`);
+  const checks = await turnOnChecks(ctx, { changes: plan.changes, commit: running.commit, problems: plan.problems });
   for (const problem of [...new Set(plan.problems)]) deps.log(`✗ ${problem}`);
   if (plan.problems.length > 0) {
     deps.log("nothing was changed — refusing");
@@ -591,9 +790,11 @@ async function flagsFlipCommand(to, values, deps) {
     deps.log("nothing to change; nothing was written");
     return 0;
   }
+  logChecks(deps, checks, running.sound ? servedOn(running.sound, nextStateOf(state, plan.changes)) : null);
   const notes = await readKey(ctx.cf, ctx.store.id, NOTES_KEY);
   const record = await readRecord(ctx.cf, ctx.store.id);
-  const written = await writeEntry(writer(ctx, deps), { store: ctx.store, environment: ctx.environment, kind: emergency ? "emergency-off" : "flip", state, notes, record, declaration: running.sound, changes: plan.changes, request, commit: running.commit });
+  const written = await writeEntry(writer(ctx, deps), { store: ctx.store, environment: ctx.environment, kind: emergency ? "emergency-off" : "flip", state, notes, record, declaration: running.sound, changes: plan.changes, request, commit: running.commit,
+    ...(checks.length > 0 ? { logged: { checks: checks.map(({ flag, entry, at }) => ({ flag, entry, at })) } } : {}) });
   const code = await reportWrite(ctx, deps, written);
   if (emergency && ctx.environment === PRODUCTION) for (const line of ["", ...formatAfterReport(written.entry, { repo: ctx.repo })]) deps.log(line);
   deps.log(code === 0 ? "done" : "written, but not confirmed");
@@ -638,6 +839,8 @@ async function flagsLiveCommand(values, deps, { rollback }) {
     ? planFlip({ declaration: running.sound, state, names, to: "on", environment: ctx.environment, before })
     : { changes: [], already: [], problems: [] };
   problems.push(...plan.problems);
+  // A switch turned on with a release, or after a rollback, is turned on: it needs its check as any other.
+  const checks = await turnOnChecks(ctx, { changes: plan.changes, commit: running.commit, problems });
   for (const problem of problems) deps.log(`✗ ${problem}`);
   if (problems.length > 0) {
     deps.log("nothing was recorded — refusing");
@@ -650,12 +853,13 @@ async function flagsLiveCommand(values, deps, { rollback }) {
   for (const note of notes) deps.log(`  note: ${note}`);
   for (const name of plan.already) deps.log(`  = ${name}: already on`);
   for (const change of plan.changes) deps.log(`  ${change.to === "on" ? "+" : "-"} ${describeChange(change)}`);
+  logChecks(deps, checks, servedOn(running.sound, nextStateOf(state, plan.changes)));
   const why = `${where} was rolled back to ${sha}${request.broken ?? request.word ? `: ${request.broken ?? request.word}` : ""}`;
   const written = await writeEntry(writer(ctx, deps), {
     store: ctx.store, environment: ctx.environment, kind: rollback ? "rollback" : "release", state, record, declaration: running.sound, changes: plan.changes, request, commit: running.commit,
     notes: await readKey(ctx.cf, ctx.store.id, NOTES_KEY),
     nextRecord: (stamp) => goLive(record, { sha, notes, why, ...stamp }),
-    logged: { released: sha, notes },
+    logged: { released: sha, notes, ...(checks.length > 0 ? { checks: checks.map(({ flag, entry, at }) => ({ flag, entry, at })) } : {}) },
   });
   const code = await reportWrite(ctx, deps, written);
   deps.log(code === 0 ? `the ${rollback ? "rollback" : "release"} of ${rollback ? `${where} to ${sha}` : `${sha} to ${where}`} is recorded` : "written, but not confirmed");
@@ -707,7 +911,7 @@ async function flagsLogCommand(values, deps) {
       return 1;
     }
     for (const line of formatEntry(entry)) deps.log(line);
-    if (entry.kind === "emergency-off" && entry.environment === PRODUCTION) for (const line of ["", ...formatAfterReport(entry, { repo: ctx.repo })]) deps.log(line);
+    if ((entry.kind === "emergency-off" || entry.kind === "rollback") && entry.report_owed && entry.environment === PRODUCTION) for (const line of ["", ...formatAfterReport(entry, { repo: ctx.repo })]) deps.log(line);
     return 0;
   }
   const entries = await readLog(ctx.cf, ctx.store.id);
@@ -733,8 +937,8 @@ async function flagsReportCommand(values, deps) {
   let merged = null;
   let gate = null;
   if (preprod.commit.sha && live.commit.sha && preprod.commit.sha !== live.commit.sha) {
-    const listed = deps.run("git", ["-C", cloneDir, "log", "--first-parent", "--format=%s", `${live.commit.sha}..${preprod.commit.sha}`]);
-    if (listed.code === 0) merged = listed.stdout.split("\n").filter(Boolean);
+    const listed = deps.run("git", ["-C", cloneDir, "log", "--first-parent", `--format=${MERGED_FORMAT}`, `${live.commit.sha}..${preprod.commit.sha}`]);
+    if (listed.code === 0) merged = parseMerged(listed.stdout);
     try {
       const { ok, checks } = await releaseGate({ cf, run: deps.run }, { repo, sha: preprod.commit.sha, workers: workersOf(configs, PREPROD).map((w) => w.worker) });
       gate = { ok, reasons: checks.filter((c) => !c.ok).map((c) => c.reason) };
@@ -748,13 +952,19 @@ async function flagsReportCommand(values, deps) {
   } catch {
     // The view says the log could not be read.
   }
+  let checks = null;
+  try {
+    if (preprod.commit.sha) checks = await readChecks(cf, preprod.store.id, preprod.commit.sha);
+  } catch {
+    // The view says the recorded checks could not be read.
+  }
   let host = null;
   try {
     host = preprodHost(siteSettings(values, deps.run).domain);
   } catch {
     // Without the site's hostname the view gives paths to look at, not addresses.
   }
-  for (const line of formatReport({ repo, preprod, live, merged, gate, sinceRelease, host, now: (deps.now ?? Date.now)() })) deps.log(line);
+  for (const line of formatReport({ repo, preprod, live, merged, gate, sinceRelease, host, checks, now: (deps.now ?? Date.now)() })) deps.log(line);
   return 0;
 }
 
@@ -763,6 +973,7 @@ const FLAGS_COMMANDS = {
   status: flagsStatusCommand,
   on: (values, deps) => flagsFlipCommand("on", values, deps),
   off: (values, deps) => flagsFlipCommand("off", values, deps),
+  "record-check": flagsRecordCheckCommand,
   report: flagsReportCommand,
   release: (values, deps) => flagsLiveCommand(values, deps, { rollback: false }),
   "rolled-back": (values, deps) => flagsLiveCommand(values, deps, { rollback: true }),
@@ -917,8 +1128,13 @@ async function bootstrapCommand(values, deps) {
     public: values.public, publicPaths, config };
 
   const actions = await planBootstrap({ cf, run, fetch }, opts);
+  // "production" holds the deploy token, so it takes jobs from main only (the owner's rule of 2026-12-29).
+  const creating = actions.some((a) => a.kind === "gh-environment" && a.state === "create") ? [PRODUCTION] : [];
+  const branches = planBranchRestriction(run, values.repo, { creating, environments: [PRODUCTION] });
   const hasConflict = actions.some((a) => a.state === "conflict");
   log(formatPlan(actions, { ...opts, apply: values.apply && !hasConflict }));
+  log(`Branch restriction (GitHub environment "${PRODUCTION}" of ${values.repo})`);
+  for (const a of branches) log(`  ${{ ok: "✓", create: "+", warn: "!" }[a.state]} ${a.summary}`);
   // A repo that declares switches also gets its live switch store; any other repo gets what it always got.
   const store = await planFlagStoreStep(values, deps, { environment: PRODUCTION, repo: values.repo, cloneDir, setupCf: cf, only: false });
   if (hasConflict || store?.conflict) return 2;
@@ -926,6 +1142,7 @@ async function bootstrapCommand(values, deps) {
 
   log("applying:");
   await applyBootstrap({ cf, run, fetch, sleep, log }, actions, opts);
+  applyBranchRestriction({ run, log }, branches, values.repo);
   if (store) await applyFlagStore({ cf, log }, store.actions);
   log("done");
   return 0;
@@ -960,6 +1177,8 @@ export const OPTIONS = {
   note: { type: "string", multiple: true },
   reason: { type: "string" },
   entry: { type: "string" },
+  checked: { type: "string" },
+  run: { type: "string" },
   "flags-only": { type: "boolean", default: false },
   "files-only": { type: "boolean", default: false },
 };
@@ -988,9 +1207,9 @@ const COMMANDS = {
  * verify: it requests pages signed out, and Cloudflare has answered GitHub's runners with a
  * bare 403 there, so from CI the question goes to the API instead (check-access).
  */
-export const ACTION_COMMANDS = ["check-env", "check-access", "migrate", "seed", "verify-deploy", "status", "release-gate", "rollback", "flags-check"];
+export const ACTION_COMMANDS = ["check-env", "check-access", "migrate", "seed", "verify-deploy", "status", "release-gate", "rollback", "flags-check", "flags-record-check"];
 /** An action whose command is two words on the command line. */
-const ACTION_ARGV = { "flags-check": ["flags", "check"] };
+const ACTION_ARGV = { "flags-check": ["flags", "check"], "flags-record-check": ["flags", "record-check"] };
 
 export async function main(argv, deps) {
   const [command, ...rest] = argv;

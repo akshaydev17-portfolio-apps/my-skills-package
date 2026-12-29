@@ -76,7 +76,10 @@ export function flagsFetch(state) {
   return { fetch, calls: inner.calls };
 }
 
-/** preprodRun plus `git show <sha>:flags.json` (from `state.commits`) and `git log` (from `state.merged`). */
+/**
+ * preprodRun plus `git show <sha>:flags.json` (from `state.commits`) and `git log` (from
+ * `state.merged`: each a subject, or `{ subject, body }`), answered in the format the tool asks for.
+ */
 export function flagsRun(state) {
   const inner = preprodRun(state);
   const run = (cmd, args, opts = {}) => {
@@ -89,7 +92,9 @@ export function flagsRun(state) {
     }
     if (cmd === "git" && args.includes("log")) {
       inner.calls.push({ cmd, args });
-      return { code: 0, stdout: `${(state.merged ?? []).join("\n")}\n`, stderr: "" };
+      const format = args.find((a) => a.startsWith("--format="))?.slice("--format=".length) ?? "%s";
+      const one = (commit) => format.replace(/%x1e/g, "\x1e").replace(/%x1f/g, "\x1f").replace("%s", commit.subject ?? commit).replace("%b", commit.body ? `${commit.body}\n` : "");
+      return { code: 0, stdout: `${(state.merged ?? []).map(one).join("\n")}\n`, stderr: "" };
     }
     return inner.run(cmd, args, opts);
   };
@@ -125,10 +130,25 @@ export const READS = `export default { async fetch(request, env) {
 `;
 
 /**
+ * A check recorded on pre-prod for `sha`, made with `names` on, as `flags record-check` writes
+ * it under `checks/<sha>`. The log entry that goes with a real one is left out.
+ */
+export function seedCheck(world, sha, names, at = "2027-01-01T00:00:00Z") {
+  const values = world.site.kv.values[PREPROD_STORE];
+  const doc = values[`checks/${sha}`] ? JSON.parse(values[`checks/${sha}`]) : { version: 1, sha, records: [] };
+  doc.records.push({ entry: `${at}-5eeded00`, at, by: "deploy job", run: null, checked: "the smoke check", on: [...names].sort() });
+  values[`checks/${sha}`] = JSON.stringify(doc);
+}
+
+/**
  * An app with both stores, live on SHA_A and pre-prod on SHA_B, both commits declaring
  * `declared`. `on` lists the switches stored as on in each environment.
+ *
+ * Unless `checks` is false, pre-prod's store already holds a recorded check of each of the two
+ * commits with every declared switch on, so a test about another rule of a live turn-on is not
+ * stopped by that one. A test that puts live on a third commit records its check with seedCheck.
  */
-export function flagsWorld({ declared = DECLARED, liveDeclared = declared, on = {}, stores = true } = {}) {
+export function flagsWorld({ declared = DECLARED, liveDeclared = declared, on = {}, stores = true, checks = true } = {}) {
   const world = preprodWorld();
   world.local.tracked = ["wrangler.jsonc", "flags.json", "src/index.mjs"];
   world.local.commits = { [SHA_A]: flagsJson(liveDeclared), [SHA_B]: flagsJson(declared) };
@@ -140,6 +160,10 @@ export function flagsWorld({ declared = DECLARED, liveDeclared = declared, on = 
     const state = (names) => JSON.stringify({ version: 1, flags: Object.fromEntries(names.map((n) => [n, { on: true, since: "2027-01-01T00:00:00Z", entry: "seeded" }])), updated: "2027-01-01T00:00:00Z" });
     world.site.kv.values[LIVE_STORE] = on.production ? { state: state(on.production) } : {};
     world.site.kv.values[PREPROD_STORE] = on.preprod ? { state: state(on.preprod) } : {};
+    if (checks) {
+      seedCheck(world, SHA_A, Object.keys(liveDeclared));
+      seedCheck(world, SHA_B, Object.keys(declared));
+    }
   }
   return world;
 }

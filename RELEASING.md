@@ -5,6 +5,12 @@ a release is a **manual dispatch** of `.github/workflows/release.yml`. The same 
 the versions of the portfolio-app actions, which are tags and not npm packages
 ([below](#versions-of-the-portfolio-app-actions)).
 
+**A release is cut on the owner's word.** No merge, schedule or agent dispatches the workflow
+by itself: whoever prepares a change says which bump it needs and why, and the dispatch waits
+for the owner to say so for that version. A version cannot be taken back once it is cut
+([Version tags cannot be moved or deleted](#version-tags-cannot-be-moved-or-deleted)), which is
+why.
+
 ## One-time setup — a Trusted Publisher per package
 
 For each package under `packages/`, on npmjs.com ([Trusted Publishing](https://docs.npmjs.com/trusted-publishers)):
@@ -64,6 +70,44 @@ publish, and finishes the commit + tag.
 The one other kind of tag is `v<major>.<minor>.<patch>`, a version of the portfolio-app actions
 (next section). It holds no `@`, so neither kind is read as the other.
 
+### Version tags cannot be moved or deleted
+
+Since 2026-12-29 a repository ruleset, `lock version tags`, holds every version tag where it
+was cut. The owner approved it. It is active, has no bypass list, and applies to:
+
+| pattern | the tags it covers |
+|---|---|
+| `refs/tags/v*.*.*` | the versions of the portfolio-app actions, `v2.0.0` |
+| `refs/tags/*@*` | the package tags, `coursework-author@1.0.2` |
+| `refs/tags/@*/*@*` | the package tags of a scoped package, of the form `@akshaydev17/portfolio-app@<semver>` (none exists yet) |
+
+Its two rules are **update** and **deletion**: such a tag cannot be moved to another commit,
+by a forced push or otherwise, and cannot be deleted. The ruleset names nobody who may bypass
+it, so that holds for the owner and for the workflow's own token too. (Read back from GitHub's
+API on 2026-12-29: ruleset id 30781347, target `tag`, enforcement `active`, an empty list of
+bypass actors, those three patterns and those two rules. Not tried: an actual move or deletion
+of a tag, which would be the test.)
+
+What follows from it:
+
+- **A bad version is fixed by a new version.** There is no correcting a tag in place and no
+  withdrawing it: fix `main` and cut the next version. Apps move to it through their own pull
+  request, as for any version. An app that must not run the bad version stays on, or goes back
+  to, the version before it, in its own `uses:` lines.
+- **Creating a tag is not restricted.** The ruleset has no creation rule, so the release
+  workflow cuts package tags and `vX.Y.Z` tags exactly as before, with the checks described
+  below. Its refusal of a tag that already exists is still what stops a second cut of the same
+  version; the ruleset is what stops a move or a deletion from outside the workflow.
+- **A tag cut by mistake stays.** A wrong number, or the right number on the wrong commit,
+  cannot be undone either. That is one more reason a dispatch waits for the owner's word, and
+  a reason to read the version and the commit in the dispatch form twice.
+- **The moving `v1` is not covered.** It has one number and no dots, so `v*.*.*` does not match
+  it. (This is read from the pattern; nobody tried to move it.) It is not moved again all the
+  same; see "Apps pin the exact version".
+
+The ruleset is changed or removed in the repository's settings, which takes admin rights on the
+repository, and is the owner's decision.
+
 ## Versions of the portfolio-app actions
 
 The directories under `actions/` are GitHub actions that run the `portfolio-app` tool from this
@@ -101,6 +145,10 @@ refuses or needs something it did not before; **minor** for a new action, input 
 **patch** for a fix that changes neither.
 
 ### Cutting a version
+
+A version is cut when the owner says to cut it, never as a side effect of a merge. The change
+that needs one says which bump and why in its own report (a command that now refuses more is a
+major, by the rule above), and stops there.
 
 1. Actions → **release** → *Run workflow*, on `main`.
 2. `package`: **`portfolio-app-actions`**. `bump`: `patch`, `minor` or `major`. Leave `version`
@@ -154,10 +202,12 @@ same tag appeared in between, from a second dispatch, it is refused and no other
 `scripts/actions-tag.mjs` holds these rules and `scripts/test/actions-tag.test.mjs` runs them in
 CI, against a repository in a temporary directory.
 
-What the workflow cannot prevent: somebody with push access moving or deleting a tag from their
-own machine. A tag ruleset on `v*.*.*` that blocks updates and deletions would; none is set.
+What the workflow cannot prevent by itself, somebody with push access moving or deleting a tag
+from their own machine, the ruleset `lock version tags` prevents since 2026-12-29
+([above](#version-tags-cannot-be-moved-or-deleted)).
 
-A version that turns out wrong is not corrected in place. Fix `main` and cut the next version.
+A version that turns out wrong is not corrected in place, and cannot be: fix `main` and cut the
+next version.
 
 ### Apps pin the exact version
 
@@ -211,7 +261,8 @@ The tool's pull request rewrites every `uses:` line of the app that names this r
 the new version. Merging it deploys to that app's pre-prod like any other
 change, and the release to live waits for the owner's word. A major version may refuse or need
 more than the last; what an app needs before `v2.0.0` is in packages/portfolio-app/README.md,
-"Moving an app from version 1 to version 2".
+"Moving an app from version 1 to version 2", and what the version after it changes is in
+"Moving an app from version 2 to version 3".
 
 **What was observed on GitHub.** Two Dependabot runs in `akshaydev17-portfolio-apps/site-themes` on
 2026-12-29, both started about 08:45 UTC, 15 minutes after `v2.0.0` was cut (runs 52484426014
@@ -268,7 +319,7 @@ re-run on this repository's tag names outside Dependabot.
 
 - It reads `owner/repo/path@ref` as the dependency `owner/repo` with the ref; the directory
   plays no part in finding versions (`github_actions/lib/dependabot/github_actions/file_parser.rb`).
-  So all nine actions are one dependency, and one pull request moves every line together.
+  So all the actions are one dependency, and one pull request moves every line together.
 - It lists the repository's tags as git advertises them. A plain git tag is enough; no GitHub
   release is needed (`common/lib/dependabot/git_metadata_fetcher.rb`).
 - A tag is a candidate only when the text before its version equals that of the pinned ref

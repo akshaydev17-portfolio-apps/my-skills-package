@@ -8,18 +8,22 @@
 //   - pre-prod: on and off need nothing but the operator's name.
 //   - live, on: the owner's words for it, quoted. Every switch that goes on is named: a
 //     dependency that is off is never turned on for the caller, and one that was held off
-//     does not come back by itself.
+//     does not come back by itself. And each has a recorded check: pre-prod passed its checks
+//     on the commit live is running, with that switch on (flags-checks.mjs).
 //   - live, off: the owner's words, or, for something broken, what broke and what showed
 //     it. The emergency switches off everything that depends on it in the same write, and
 //     prints the report the owner is owed.
-//   - Every flip, release, recorded rollback and withdrawn note writes one log entry that is never changed afterwards.
+//   - A rollback of a broken live release switches off, in the same command, every switch that
+//     was not on when the version it returns to was last live, and prints the same report.
+//   - Every flip, release, rollback, withdrawn note and recorded check writes one log entry that is never changed afterwards.
 //   - The tool removes no switch. It lists the candidates; the owner decides.
 
 import { publicReleaseNotes, resolveFlags, retiredOn } from "../../reader/flags-provider.mjs";
 import { notRunning, runningVersion } from "./deploys.mjs";
 import { PREPROD, PRODUCTION } from "./env.mjs";
 import { bindingsOf } from "./configs.mjs";
-import { FLAGS_FILE, dependantsOf, dependenciesOf, emptyDeclaration, parseFlagsFile } from "./flags-file.mjs";
+import { checkWith } from "./flags-checks.mjs";
+import { FLAGS_FILE, FLAG_NAME, dependantsOf, dependenciesOf, emptyDeclaration, parseFlagsFile } from "./flags-file.mjs";
 import { FLAGS_BINDING, LOG_PREFIX, NOTES_KEY, RELEASES_KEY, STATE_KEY, listKeys, listStores, permissionError, readKey, storeName, writeKeys } from "./flags-store.mjs";
 import { noteLines } from "./release-record.mjs";
 
@@ -55,6 +59,13 @@ export function declarationAt(run, cloneDir, sha) {
  * FLAGS in that environment to any other store.
  */
 export async function findStore(cf, { repo, environment, configs = [] }) {
+  const store = await lookupStore(cf, { repo, environment, configs });
+  if (!store) throw new Error(`no switch store "${storeName(repo, environment)}" exists — create it with: portfolio-app bootstrap ${environment === PREPROD ? "--env preprod " : ""}--flags-only --repo ${repo}`);
+  return store;
+}
+
+/** As findStore, but null when the store does not exist: an app with no switches has none. */
+export async function lookupStore(cf, { repo, environment, configs = [] }) {
   const title = storeName(repo, environment);
   let stores;
   try {
@@ -63,7 +74,7 @@ export async function findStore(cf, { repo, environment, configs = [] }) {
     throw permissionError(err, { token: DEPLOY_TOKEN, doing: "read the account's key-value stores" });
   }
   const store = stores.find((s) => s.title === title);
-  if (!store) throw new Error(`no switch store "${title}" exists — create it with: portfolio-app bootstrap ${environment === PREPROD ? "--env preprod " : ""}--flags-only --repo ${repo}`);
+  if (!store) return null;
   let bound = 0;
   for (const { file, config } of configs) {
     for (const entry of bindingsOf(config, environment).kv_namespaces ?? []) {
@@ -117,15 +128,20 @@ export async function runningCommit(cf, workers) {
 
 /**
  * What a request to write must carry, by environment and by what it does: a list of problems.
- * `to` is "on" (a release too), "off", "rolled-back" or "withdraw".
+ * `to` is "on" (a release too), "off", "rolled-back", "withdraw" or "check".
  */
-export function flipRequestProblems({ environment, to, word, broken, seen, reason, by }) {
+export function flipRequestProblems({ environment, to, word, broken, seen, reason, checked, run, by }) {
   const undoes = to === "off" || to === "rolled-back";
   const problems = [];
   if (!by) problems.push(`say who is running this: --by <name> (or PORTFOLIO_APP_OPERATOR)`);
   else if (/@/.test(by) || /[\u0000-\u001f]/.test(by) || by.length > 80) problems.push(`--by is a name on one line, not an email address`);
-  for (const [flag, value] of [["--word", word], ["--broken", broken], ["--seen", seen], ["--reason", reason]]) {
+  for (const [flag, value] of [["--word", word], ["--broken", broken], ["--seen", seen], ["--reason", reason], ["--checked", checked], ["--run", run]]) {
     if (value !== undefined && (value.trim() === "" || /[\u0000-\u001f]/.test(value) || value.length > 500)) problems.push(`${flag} must be one line of at most 500 characters`);
+  }
+  if (to === "check") {
+    if (word !== undefined || broken !== undefined || seen !== undefined) problems.push(`a recorded check takes no --word, --broken or --seen: it turns nothing`);
+    if (checked === undefined) problems.push(`say which checks passed: --checked "<which checks passed>"`);
+    return problems;
   }
   if (!undoes && (broken !== undefined || seen !== undefined)) problems.push(`--broken and --seen are for switching off something broken; nothing is turned on by them`);
   if (undoes && word !== undefined && (broken !== undefined || seen !== undefined)) problems.push(`give the owner's words (--word) or what broke (--broken and --seen), not both`);
@@ -296,15 +312,20 @@ export async function readLog(cf, storeId, { limit = 20 } = {}) {
 }
 
 /** One change of a plan or a log entry, as a line. */
-export const describeChange = (c) => `${c.name}: ${c.from} → ${c.to}${c.because ? ` (it depends on ${c.because})` : c.by_release ? " (by the code that went live)" : ""}`;
+export const describeChange = (c) => `${c.name}: ${c.from} → ${c.to}${c.because ? ` (it depends on ${c.because})` : c.by_release ? " (by the code that went live)" : c.not_on_then ? " (it was not on when that version was last live)" : ""}`;
 
 /** One log entry as lines a person reads. */
 export function formatEntry(entry) {
   if (entry.unreadable) return [`${entry.id}  (this entry could not be read)`];
   const lines = [`${entry.id}  ${entry.kind}  by ${entry.by}`];
   if (entry.kind === "release") lines.push(`    released ${entry.released}`);
-  if (entry.kind === "rollback") lines.push(`    rolled back to ${entry.released}`);
+  if (entry.kind === "rollback") lines.push(`    rolled back to ${entry.released}${entry.rolled_back_from ? ` from ${entry.rolled_back_from}` : ""}`);
+  if (entry.kind === "check") {
+    lines.push(`    checked ${entry.commit}: "${entry.checked}"${entry.run ? ` (${entry.run})` : ""}`);
+    lines.push(`    switches on in pre-prod then: ${(entry.on_after ?? []).join(", ") || "none"}`);
+  }
   for (const change of entry.changes ?? []) lines.push(`    ${describeChange(change)}`);
+  for (const check of entry.checks ?? []) lines.push(`    ${check.flag}: relied on the pre-prod check ${check.entry}`);
   for (const note of entry.notes ?? []) lines.push(`    note: ${note}`);
   for (const note of entry.withdrawn ?? []) lines.push(`    withdrawn note: ${note}`);
   for (const note of entry.restored ?? []) lines.push(`    note served again: ${note}`);
@@ -320,8 +341,9 @@ export const describeOn = (entry) => (entry.on_after
   ? `switches on: ${entry.on_after.join(", ") || "none"}`
   : `switches stored as on: ${entry.stored_on_after.join(", ") || "none"} (which of them it serves could not be read)`);
 
-/** The report the owner is owed after an emergency switch-off, from its log entry alone. */
+/** The report the owner is owed after an emergency switch-off or a rollback of a broken release, from its log entry alone. */
 export function formatAfterReport(entry, { repo }) {
+  if (entry.kind === "rollback") return formatRollbackReport(entry, { repo });
   const named = entry.changes.filter((c) => !c.because).map((c) => c.name);
   const dragged = entry.changes.filter((c) => c.because).map((c) => c.name);
   const back = [...named, ...dragged].sort((a, b) => Number(dragged.includes(a)) - Number(dragged.includes(b)));
@@ -337,46 +359,115 @@ export function formatAfterReport(entry, { repo }) {
   ];
 }
 
+/**
+ * The report the owner is owed after a broken live release was rolled back, from its entry
+ * alone. The entry of an app with no switch store was never written: `unsaved` says why.
+ */
+function formatRollbackReport(entry, { repo }) {
+  const off = entry.changes.filter((c) => c.to === "off" && !c.by_release).map((c) => c.name);
+  const sha = entry.released;
+  const lines = [
+    `AFTER-REPORT: ${repo}, live. The owner is owed this now.`,
+    `1. Rolled back at ${utc(entry.at)}: live went from ${entry.rolled_back_from ?? "the release that broke"} back to ${sha}.${(entry.withdrawn ?? []).length > 0 ? ` Release notes no longer served: ${entry.withdrawn.join(" | ")}` : ""}`,
+    `2. What was seen: "${entry.broken}" (${entry.seen})`,
+    `3. Switched off with it, because it was not on when ${sha.slice(0, 7)} was last live: ${off.length > 0 ? off.join(", ") : "nothing"}${entry.switches_note ? ` (${entry.switches_note})` : ""}`,
+    `4. Live now: commit ${entry.commit ?? `unknown (${entry.commit_problem})`}; ${entry.unsaved ? "the app has no switch store, so no switch is on" : describeOn(entry)}`,
+    `5. Not touched: the app's data (a database change the release made stays), every other switch, pre-prod.`,
+    `6. To put it back, which needs the owner's word: a new release (release.yml) of a commit that fixes it${off.length > 0 ? `; then each switch by name: portfolio-app flags on --env ${PRODUCTION} ${off.map((n) => `--flag ${n}`).join(" ")} --by <name> --word "<the owner's words>"` : ""}`,
+    `7. Next: the fix goes to main, then to pre-prod, then back to the owner.`,
+  ];
+  if (entry.unsaved) lines.push(`(${entry.unsaved})`);
+  return lines;
+}
+
+/**
+ * Which switches live's log says were stored as on when `sha` was last live:
+ * `{ on: [<name>], entry }`, from the newest log entry written while live ran `sha`; `entry` is
+ * null, and `on` empty, when the newest `limit` entries hold none. Every write to the store adds
+ * an entry that names the commit live ran then and what was stored as on after it, so the
+ * newest one for `sha` is the state at the end of its time live.
+ */
+export async function lastLiveState(cf, storeId, sha, { limit = 200 } = {}) {
+  const keys = (await listKeys(cf, storeId, LOG_PREFIX)).sort().slice(-limit).reverse();
+  for (const key of keys) {
+    let entry = null;
+    try {
+      entry = await readKey(cf, storeId, key);
+    } catch {
+      // An entry that cannot be read says nothing.
+    }
+    if (isObject(entry) && entry.commit === sha && Array.isArray(entry.stored_on_after)) return { on: entry.stored_on_after, entry: entry.id ?? key.slice(LOG_PREFIX.length), read: keys.length };
+  }
+  return { on: [], entry: null, read: keys.length };
+}
+
+/**
+ * What a rollback of a broken release to `sha` switches off: every switch stored as on now
+ * that was not stored as on when `sha` was last live. It turns nothing on. `shown` names the
+ * switches known to be served before the rollback.
+ */
+export function rollbackSwitchOffs(state, then, shown = new Set()) {
+  const keep = new Set(then.on);
+  const on = storedOn(state);
+  return {
+    changes: on.filter((name) => !keep.has(name)).map((name) => ({ name, from: shown.has(name) ? "on" : "stored on", to: "off", not_on_then: true })),
+    kept: on.filter((name) => keep.has(name)),
+  };
+}
+
 // ------------------------------------------------------------------------------------------
-// Writing: one flip, release, rollback or withdrawn note, as one request to the store.
+// Writing: one flip, release, rollback, withdrawn note or recorded check, as one request to the store.
 
 /**
  * Writes one log entry of `kind` and what goes with it: the state after `changes`, the release
  * record and the release notes, in one request. Returns `{ entry, state }`. `declaration` is the
  * running commit's, or null when it could not be read or is not sound. `nextRecord`, given when
  * and by which entry, returns the record after this entry and the notes it withdrew and restored
- * (goLive, withdrawNote). `logged` is what else the entry holds.
+ * (goLive, withdrawNote). `logged` is what else the entry holds. `owed` marks a rollback whose
+ * report the owner is owed. `also`, given the finished entry, returns further `{ key, value }`
+ * pairs for the same request. `withNotes: false` leaves the release notes unread and unwritten
+ * (a recorded check changes nothing a page serves).
  */
-export async function writeEntry({ cf, randomBytes, now }, { store, environment, kind, state, notes, record, declaration, changes = [], request, commit, nextRecord = null, logged = {} }) {
-  const at = new Date(now()).toISOString().replace(/\.\d{3}Z$/, "Z");
-  const id = entryId(at, randomBytes);
+export async function writeEntry({ cf, randomBytes, now }, { store, environment, kind, state, notes, record, declaration, changes = [], request, commit, nextRecord = null, logged = {}, owed = false, also = null, withNotes = true }) {
+  const entry = draftEntry({ randomBytes, now }, { environment, kind, state, declaration, changes, request, commit, logged, owed });
+  const { id, at } = entry;
   const after = nextState(state, changes, { at, entry: id });
   const recorded = nextRecord?.({ at, entry: id });
-  const entry = {
-    version: 1, id, at, environment, kind, changes,
-    by: request.by,
-    word: request.word ?? null,
-    broken: request.broken ?? null,
-    seen: request.seen ?? null,
-    ...(kind === "emergency-off" && environment === PRODUCTION ? { report_owed: true } : {}),
-    commit: commit.sha,
-    ...(commit.sha ? {} : { commit_problem: commit.problem }),
-    ...logged,
-    ...(recorded ? { withdrawn: recorded.withdrawn, restored: recorded.restored } : {}),
-    on_after: declaration ? servedOn(declaration, after) : null,
-    stored_on_after: storedOn(after),
-  };
-  const noted = nextNotes(notes, { declaration, state: after, changes, record: recorded?.record ?? record, at, refresh: kind === "release" || kind === "rollback" });
+  if (recorded) Object.assign(entry, { withdrawn: recorded.withdrawn, restored: recorded.restored });
   const pairs = [{ key: entryKey(id), value: entry }];
   if (changes.some((c) => !c.by_release)) pairs.push({ key: STATE_KEY, value: after });
   if (recorded) pairs.push({ key: RELEASES_KEY, value: recorded.record });
-  if (noted.changed) pairs.push({ key: NOTES_KEY, value: noted.doc });
+  if (withNotes) {
+    const noted = nextNotes(notes, { declaration, state: after, changes, record: recorded?.record ?? record, at, refresh: kind === "release" || kind === "rollback" });
+    if (noted.changed) pairs.push({ key: NOTES_KEY, value: noted.doc });
+  }
+  if (also) pairs.push(...also(entry));
   try {
     await writeKeys(cf, store.id, pairs);
   } catch (err) {
     throw permissionError(err, { token: DEPLOY_TOKEN, doing: `write to the switch store "${store.title}"` });
   }
   return { entry, state: after };
+}
+
+/** A log entry as writeEntry would write it, not written: what a command prints when the store cannot take it. */
+export function draftEntry({ randomBytes, now }, { environment, kind, state, declaration, changes = [], request, commit, logged = {}, owed = false }) {
+  const at = new Date(now()).toISOString().replace(/\.\d{3}Z$/, "Z");
+  const id = entryId(at, randomBytes);
+  const after = nextState(state, changes, { at, entry: id });
+  return {
+    version: 1, id, at, environment, kind, changes,
+    by: request.by,
+    word: request.word ?? null,
+    broken: request.broken ?? null,
+    seen: request.seen ?? null,
+    ...((kind === "emergency-off" || owed) && environment === PRODUCTION ? { report_owed: true } : {}),
+    commit: commit.sha,
+    ...(commit.sha ? {} : { commit_problem: commit.problem }),
+    ...logged,
+    on_after: declaration ? servedOn(declaration, after) : null,
+    stored_on_after: storedOn(after),
+  };
 }
 
 // ------------------------------------------------------------------------------------------
@@ -441,13 +532,70 @@ function table(rows) {
   return rows.map((r) => `  ${r.map((cell, i) => (i === r.length - 1 ? cell : cell.padEnd(widths[i]))).join("   ")}`.trimEnd());
 }
 
+/** How `git log` is asked for the merged changes, and how its answer is read: `[{ subject, body }]`, newest first. */
+export const MERGED_FORMAT = "%x1e%s%x1f%b";
+export const parseMerged = (stdout) => stdout.split("\x1e").slice(1).map((record) => {
+  const [subject = "", body = ""] = record.split("\x1f");
+  return { subject: subject.trim(), body };
+}).filter((c) => c.subject !== "");
+
+/**
+ * What a commit message says the change is behind: `{ stated, names, none, unread }`. A line
+ * `Flag: <name>[, <name>…]` names switches; `Flag: none (<why>)` says it is behind none. A squash
+ * commit that lists several commits' messages may hold several such lines, each on a line of
+ * its own; `unread` holds the ones that are neither.
+ */
+export function flagLines(message) {
+  const found = { stated: false, names: [], none: false, unread: [] };
+  for (const [, value] of String(message ?? "").matchAll(/^[ \t]*(?:[-*][ \t]+)?Flag:[ \t]*(.*?)[ \t]*$/gim)) {
+    found.stated = true;
+    if (/^none\b/i.test(value)) {
+      found.none = true;
+      continue;
+    }
+    const names = value.split(/[\s,]+/).filter(Boolean);
+    if (names.length === 0 || names.some((n) => !FLAG_NAME.test(n))) found.unread.push(value);
+    else for (const name of names) if (!found.names.includes(name)) found.names.push(name);
+  }
+  return found;
+}
+
+/**
+ * The merged changes of a release, split: `{ behind: [line], notBehind: [line], unstated }`.
+ * A change is behind a switch only when its message says so, every line of it names a switch,
+ * and the commit to be released declares each one. Anything else is counted as not behind a
+ * switch, which is the side that goes live with the release: a missing or wrong line can
+ * overstate what a release shows, never understate it.
+ */
+export function splitMerged(merged, { declared, onAfter }) {
+  const behind = [];
+  const notBehind = [];
+  let unstated = 0;
+  for (const { subject, body } of merged) {
+    const said = flagLines(body);
+    const undeclared = said.names.filter((n) => !(n in declared));
+    if (!said.stated) {
+      unstated += 1;
+      notBehind.push(`${subject}   (no "Flag:" line)`);
+    } else if (said.unread.length > 0) notBehind.push(`${subject}   (its "Flag:" line could not be read: ${said.unread.join("; ")})`);
+    else if (undeclared.length > 0) notBehind.push(`${subject}   (says "Flag: ${undeclared.join(", ")}", which the commit to be released does not declare)`);
+    else if (said.none) notBehind.push(`${subject}${said.names.length > 0 ? `   (one part is behind ${said.names.join(", ")}, another says "Flag: none")` : ""}`);
+    else {
+      const showing = said.names.filter((n) => onAfter(n));
+      behind.push(`${subject}   [${said.names.join(", ")}]${showing.length > 0 ? `   ${showing.join(", ")} ${showing.length > 1 ? "are" : "is"} ON in live after this release, so this shows with it` : ""}`);
+    }
+  }
+  return { behind, notBehind, unstated };
+}
+
 /**
  * `flags report`: what a release of pre-prod's commit would do to live, as plain text for a
  * message. `preprod` and `live` are `{ commit: { sha, problem, deployedAt }, declaration, state }`;
- * `merged` the subjects of the commits between them (null when git could not say); `gate` is
- * `{ ok, reasons }` or null; `sinceRelease` counts live's log since its last release.
+ * `merged` the commits between them as `[{ subject, body }]` (null when git could not say);
+ * `gate` is `{ ok, reasons }` or null; `sinceRelease` counts live's log since its last release;
+ * `checks` the checks recorded for pre-prod's commit (null when they could not be read).
  */
-export function formatReport({ repo, preprod, live, merged, gate, sinceRelease, host, now }) {
+export function formatReport({ repo, preprod, live, merged, gate, sinceRelease, host, now, checks = null }) {
   const lines = [`${repo}: what a release would do. Read ${utc(new Date(now).toISOString())}.`, ""];
   const running = (side) => (side.commit.sha ? `${side.commit.sha.slice(0, 7)}${side.commit.deployedAt ? `   deployed ${utc(side.commit.deployedAt)}` : ""}` : `unknown: ${side.commit.problem}`);
   lines.push(`Pre-prod is running   ${running(preprod)}`);
@@ -457,16 +605,6 @@ export function formatReport({ repo, preprod, live, merged, gate, sinceRelease, 
     lines.push(`A release cannot be described until both commits can be read, each with a sound ${FLAGS_FILE}.`);
     return lines;
   }
-  const same = preprod.commit.sha === live.commit.sha;
-  if (same) lines.push(`Pre-prod and live run the same commit: there is nothing to release.`);
-  else {
-    lines.push(`A release would move live from ${live.commit.sha.slice(0, 7)} to ${preprod.commit.sha.slice(0, 7)}.${merged ? ` ${merged.length} merged change${merged.length === 1 ? "" : "s"}:` : " (The merged changes could not be listed from the clone.)"}`);
-    for (const subject of (merged ?? []).slice(0, 30)) lines.push(`    - ${subject}`);
-    if ((merged ?? []).length > 30) lines.push(`    … and ${merged.length - 30} more`);
-    lines.push(`  Everything in that list that is not behind a switch below goes live with the release.`);
-  }
-  lines.push("");
-
   const next = preprod.declaration;
   const liveKept = retiredOn(live.declaration);
   const arrivesOn = [...retiredOn(next)].filter((name) => !liveKept.has(name));
@@ -474,6 +612,24 @@ export function formatReport({ repo, preprod, live, merged, gate, sinceRelease, 
   const inPreprod = resolveFlags(next.flags, preprod.state.flags);
   const liveNow = resolveFlags(live.declaration.flags, live.state.flags);
   const liveAfter = resolveFlags(next.flags, live.state.flags);
+
+  const same = preprod.commit.sha === live.commit.sha;
+  if (same) lines.push(`Pre-prod and live run the same commit: there is nothing to release.`);
+  else {
+    lines.push(`A release would move live from ${live.commit.sha.slice(0, 7)} to ${preprod.commit.sha.slice(0, 7)}.${merged ? ` ${merged.length} merged change${merged.length === 1 ? "" : "s"}:` : " (The merged changes could not be listed from the clone.)"}`);
+    if (merged) {
+      const split = splitMerged(merged, { declared: next.flags, onAfter: (name) => liveAfter.get(name)?.on === true });
+      const list = (title, items) => {
+        lines.push(`  ${title}: ${items.length === 0 ? "none" : items.length}`);
+        for (const item of items.slice(0, 30)) lines.push(`    - ${item}`);
+        if (items.length > 30) lines.push(`    … and ${items.length - 30} more`);
+      };
+      list("not behind a switch (goes live with the release)", split.notBehind);
+      list("behind a switch (shows only where its switch is on)", split.behind);
+      if (split.unstated > 0) lines.push(`  A change counts as behind a switch only when its commit message says so, on a line "Flag: <name>". One with no such line is counted as not behind a switch.`);
+    }
+  }
+  lines.push("");
   const turnable = [];
   const notYet = [];
   const goesOff = [];
@@ -509,7 +665,9 @@ export function formatReport({ repo, preprod, live, merged, gate, sinceRelease, 
           const needs = dependenciesOf(next.flags, name).filter((d) => !liveAfter.get(d)?.on);
           const together = [name, ...needs];
           const brings = servedOn(next, nextState(live.state, together.map((n) => ({ name: n, to: "on" })), {})).filter((n) => !liveAfter.get(n).on && !together.includes(n));
-          const conditions = [...(needs.length > 0 ? [`only together with, or after, ${needs.join(", ")}`] : []), ...(brings.length > 0 ? [`${brings.join(", ")} would come back on with it and must be named too`] : [])];
+          const unchecked = checks === null ? ["whether a check is recorded for it at this commit could not be read"]
+            : checkWith(checks, name) ? [] : [`no check is recorded with it on at this commit: flags record-check first`];
+          const conditions = [...(needs.length > 0 ? [`only together with, or after, ${needs.join(", ")}`] : []), ...(brings.length > 0 ? [`${brings.join(", ")} would come back on with it and must be named too`] : []), ...unchecked];
           turnable.push(`${name}${conditions.length > 0 ? ` (${conditions.join("; ")})` : ""}`);
         } else notYet.push(`${name} (${inPreprod.get(name).cause === "dependency" ? `held off in pre-prod by ${inPreprod.get(name).heldBy.join(", ")}` : "off in pre-prod, so it has not been judged"})`);
       }
@@ -520,11 +678,19 @@ export function formatReport({ repo, preprod, live, merged, gate, sinceRelease, 
   if (goesOff.length > 0) lines.push(`WARNING: this release would switch off ${goesOff.join(", ")} in live. Turn on what it needs with the release, or do not release.`);
   if (goesOn.length > 0) {
     lines.push(`WARNING: this release would turn on ${goesOn.join(", ")} in live, with no flip. The owner's word for the release must name ${goesOn.length > 1 ? "them" : "it"}; without that, do not release.`);
+    // A feature that goes on with the release is turned on in live all the same: it needs its recorded check too.
+    const unchecked = goesOn.filter((name) => name in next.flags && !(checks && checkWith(checks, name)));
+    if (unchecked.length > 0) lines.push(`  ${checks === null ? `Whether a check is recorded on pre-prod at this commit could not be read for ${unchecked.join(", ")}` : `No check is recorded on pre-prod at this commit with ${unchecked.join(", ")} on`}: record one before the release (flags record-check), or switch ${unchecked.length > 1 ? "them" : "it"} off in live first.`);
     lines.push(`To turn any other feature on in live, name it.`);
   } else lines.push(`The release turns nothing on. To turn a feature on in live, name it.`);
   lines.push(`  Can be turned on after this release:   ${turnable.length > 0 ? turnable.join("; ") : "none"}`);
   lines.push(`  Cannot be turned on yet:               ${notYet.length > 0 ? notYet.join("; ") : "none"}`);
-  lines.push(`Since the last release:                  ${sinceRelease === null ? "live's log could not be read" : sinceRelease.emergencies.length === 0 ? "no emergency switch-off" : `${sinceRelease.emergencies.length} emergency switch-off${sinceRelease.emergencies.length === 1 ? "" : "s"} (${sinceRelease.emergencies.map((e) => `${e.changes.map((c) => c.name).join(", ")} on ${e.at.slice(0, 10)}`).join("; ")})`}`);
+  const emergencies = sinceRelease?.emergencies ?? [];
+  const rollbacks = sinceRelease?.rollbacks ?? [];
+  lines.push(`Since the last release:                  ${sinceRelease === null ? "live's log could not be read" : [
+    emergencies.length === 0 ? "no emergency switch-off" : `${emergencies.length} emergency switch-off${emergencies.length === 1 ? "" : "s"} (${emergencies.map((e) => `${e.changes.map((c) => c.name).join(", ")} on ${e.at.slice(0, 10)}`).join("; ")})`,
+    rollbacks.length === 0 ? "no rollback" : `${rollbacks.length} rollback${rollbacks.length === 1 ? "" : "s"} (${rollbacks.map((e) => `to ${String(e.released).slice(0, 7)} on ${e.at.slice(0, 10)}`).join("; ")})`,
+  ].join(", ")}`);
   const candidates = removalCandidates({ declaration: next, live: live.state, preprod: preprod.state, now });
   lines.push(`Candidates for removal (the owner decides; the tool removes nothing): ${candidates.length === 0 ? "none" : ""}`);
   for (const c of candidates) lines.push(`    - ${c.name}: ${c.why}`);
@@ -533,14 +699,16 @@ export function formatReport({ repo, preprod, live, merged, gate, sinceRelease, 
   return lines;
 }
 
-/** What live's log holds since its newest release: `{ emergencies: [entry] }`. */
+/** What live's log holds since its newest release: `{ emergencies: [entry], rollbacks: [entry] }`. */
 export function sinceLastRelease(entries) {
   const emergencies = [];
+  const rollbacks = [];
   for (const entry of entries) {
     if (entry.kind === "release") break;
     if (entry.kind === "emergency-off") emergencies.push(entry);
+    if (entry.kind === "rollback") rollbacks.push(entry);
   }
-  return { emergencies };
+  return { emergencies, rollbacks };
 }
 
 export { DEPLOY_TOKEN, NOTES_KEY, envName };

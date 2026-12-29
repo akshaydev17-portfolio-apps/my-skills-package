@@ -1,0 +1,60 @@
+# `portfolio-app flags record-check --env preprod`, run from this repository's own copy of the tool: no npm install.
+# Inputs reach the tool as environment variables, never as text in the shell line.
+# The job needs Node 20 or newer on its PATH, and a checkout of the app that holds the commit.
+# It is a step of the pre-prod deploy job itself, after that job's hosted checks have passed:
+# never a job of its own that declares the preprod environment.
+name: portfolio-app flags record-check
+description: "Record, in the app's pre-prod switch store, that this commit passed its hosted checks on pre-prod, and which switches pre-prod served as on when it did. A switch goes on in live only with such a record."
+inputs:
+  sha:
+    description: "The full commit sha the checks ran on. Pre-prod must be running it."
+    required: true
+  checked:
+    description: "One line: which checks passed."
+    required: true
+  flag:
+    description: "Switches the checks were meant for, one per line. The step fails if one of them is off in pre-prod. Default: none; every switch that is on is recorded either way."
+    required: false
+  by:
+    description: "Who recorded it: a name, not an email address."
+    required: false
+    default: "pre-prod deploy job"
+  run:
+    description: "Where the checks ran."
+    required: false
+    default: "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+  repo:
+    description: "owner/name of the app's repo, which names its switch store."
+    required: false
+    default: "${{ github.repository }}"
+  clone:
+    description: "The checkout of the app's repo."
+    required: false
+    default: "."
+  wrangler:
+    description: "Worker config paths inside the checkout, one per line. Default: every tracked wrangler.jsonc."
+    required: false
+  cloudflare-api-token:
+    description: "The narrow deploy token (the environment's CLOUDFLARE_API_TOKEN secret). Never the setup token."
+    required: true
+  cloudflare-account-id:
+    description: "The Cloudflare account id (the environment's CLOUDFLARE_ACCOUNT_ID secret)."
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: portfolio-app flags record-check
+      shell: bash
+      env:
+        INPUT_ENV: preprod
+        INPUT_SHA: ${{ inputs.sha }}
+        INPUT_CHECKED: ${{ inputs.checked }}
+        INPUT_FLAG: ${{ inputs.flag }}
+        INPUT_BY: ${{ inputs.by }}
+        INPUT_RUN: ${{ inputs.run }}
+        INPUT_REPO: ${{ inputs.repo }}
+        INPUT_CLONE: ${{ inputs.clone }}
+        INPUT_WRANGLER: ${{ inputs.wrangler }}
+        CLOUDFLARE_API_TOKEN: ${{ inputs.cloudflare-api-token }}
+        CLOUDFLARE_ACCOUNT_ID: ${{ inputs.cloudflare-account-id }}
+      run: node "$GITHUB_ACTION_PATH/../../packages/portfolio-app/skills/portfolio-app/scripts/portfolio-app.mjs" action flags-record-check

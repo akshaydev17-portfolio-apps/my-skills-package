@@ -10,7 +10,7 @@ import { parseFlagsFile } from "../skills/portfolio-app/scripts/lib/flags-file.m
 import { ACCOUNT, DEPLOY_TOKEN, SETUP_TOKEN, config } from "./helpers.mjs";
 import { SHA_A, SHA_B, workerVersion, worker } from "./preprod-helpers.mjs";
 import {
-  DECLARED, LIVE_STORE, NOW, PREPROD_STORE, REPO, cli, cloneOf, flag, flagsJson, flagsWorld, isWrite, logEntries, stored, wranglerText, writeConfig,
+  DECLARED, LIVE_STORE, NOW, PREPROD_STORE, REPO, cli, cloneOf, flag, flagsJson, flagsWorld, isWrite, logEntries, seedCheck, stored, wranglerText, writeConfig,
 } from "./flags-helpers.mjs";
 import { cloneWith } from "./preprod-helpers.mjs";
 
@@ -260,6 +260,7 @@ test("flags report: each feature, its state in both places, what the release cha
   const world = flagsWorld({ liveDeclared: older, on: { preprod: ["mp-attendance", "mp-attendance-chart"], production: [] } });
   world.local.github.onBranch = [SHA_B];
   world.local.github.deployments = [{ id: 1, sha: SHA_B, environment: "preprod", statuses: ["success"] }];
+  world.local.merged = ["open every seat's MP page", { subject: "add attendance figures behind a switch", body: "Each MP's page gets the figures.\n\nFlag: mp-attendance" }];
   const r = await run(world, ["flags", "report"]);
   assert.equal(r.code, 0, r.out);
   const expected = `owner/demo: what a release would do. Read 2027-01-20 12:00 UTC.
@@ -269,9 +270,11 @@ Pre-prod is running   bbbbbbb   deployed 2026-12-28 06:25 UTC
 Live is running       aaaaaaa   deployed 2026-12-28 06:25 UTC
 
 A release would move live from aaaaaaa to bbbbbbb. 2 merged changes:
-    - open every seat's MP page
-    - add attendance figures behind a switch
-  Everything in that list that is not behind a switch below goes live with the release.
+  not behind a switch (goes live with the release): 1
+    - open every seat's MP page   (no "Flag:" line)
+  behind a switch (shows only where its switch is on): 1
+    - add attendance figures behind a switch   [mp-attendance]
+  A change counts as behind a switch only when its commit message says so, on a line "Flag: <name>". One with no such line is counted as not behind a switch.
 
 Features behind a switch
   Feature               What a visitor will see                       Pre-prod   Live now   After this release
@@ -282,7 +285,7 @@ Features behind a switch
 The release turns nothing on. To turn a feature on in live, name it.
   Can be turned on after this release:   mp-attendance; mp-attendance-chart (only together with, or after, mp-attendance)
   Cannot be turned on yet:               bill-search (off in pre-prod, so it has not been judged)
-Since the last release:                  no emergency switch-off
+Since the last release:                  no emergency switch-off, no rollback
 Candidates for removal (the owner decides; the tool removes nothing): none
 Look here (pre-prod):
     mp-attendance: https://preprod.example.com/demo/mp/`;
@@ -373,7 +376,7 @@ test("flags release records the commit, the approved notes and the switches turn
   assert.deepEqual(onNames(world, LIVE_STORE), ["mp-attendance"]);
 
   const log = await run(world, ["flags", "log", "--env", "production"]);
-  assert.match(log.out, /release  by first-mate\n\s+released a{40}\n\s+mp-attendance: off → on\n\s+note: MP pages open for every seat\./);
+  assert.match(log.out, /release  by first-mate\n\s+released a{40}\n\s+mp-attendance: off → on\n\s+mp-attendance: relied on the pre-prod check \S+\n\s+note: MP pages open for every seat\./);
 });
 
 test("release notes: a switch that is off in live, or not yet released, never appears by name, description or note", async () => {
@@ -450,6 +453,8 @@ function liveNotes(world) {
     runs: (sha, flags = DECLARED, retired = []) => {
       world.local.commits[sha] = flagsJson(flags, retired);
       world.site.workers.demo = worker([workerVersion(`v-${sha[0]}`, sha)]);
+      // A commit the world did not start with passed its checks on pre-prod too, with every switch on.
+      if (!stored(world, PREPROD_STORE, `checks/${sha}`)) seedCheck(world, sha, Object.keys(flags));
     },
     release: (sha, extra = []) => record("release", "--sha", sha, ["--word", WORD, ...extra]),
     rolledBack: (sha, extra = BROKEN) => record("rolled-back", "--to", sha, extra),

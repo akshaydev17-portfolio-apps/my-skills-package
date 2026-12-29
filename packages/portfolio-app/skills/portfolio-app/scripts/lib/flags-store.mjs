@@ -16,7 +16,8 @@
 //   state            the one document Workers read: `{ version, flags: { <name>: { on, since, entry } }, updated }`
 //   release-notes    what the app's release-notes page serves: released features and approved notes only
 //   releases         the release record: every release in order, its notes, which one is live (release-record.mjs)
-//   log/<when>-<id>  one entry for each flip, release, rollback and withdrawn note; written once and never changed
+//   log/<when>-<id>  one entry for each flip, release, rollback, withdrawn note and recorded check; written once and never changed
+//   checks/<commit>  pre-prod's store only: the checks recorded for that commit, and which switches were on (flags-checks.mjs)
 //
 // The store is not the app's database and not part of a Worker version, so neither a
 // database restore nor a rollback of a Worker changes a switch or loses the log.
@@ -26,6 +27,7 @@ import { PREPROD, PREPROD_SUFFIX } from "./env.mjs";
 export { STATE_KEY, NOTES_KEY } from "../../reader/flags-provider.mjs";
 export const RELEASES_KEY = "releases";
 export const LOG_PREFIX = "log/";
+export const CHECKS_PREFIX = "checks/";
 /** The binding every Worker of an app reads its switches through. */
 export const FLAGS_BINDING = "FLAGS";
 /** The API-token permission the store needs, as Cloudflare's dashboard names it. */
