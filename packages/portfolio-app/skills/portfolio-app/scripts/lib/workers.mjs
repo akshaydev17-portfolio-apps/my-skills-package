@@ -30,12 +30,26 @@
 // PLACEHOLDER OR REAL DEPLOY. One rule, `workerServes`, tells them apart everywhere. A Worker
 // that serves a real deploy is left exactly as it is. One that still serves the placeholder is
 // waited for by every --apply, because an earlier run may have stopped during its wait, and
-// its workers.dev and previews are turned off when they are not.
+// its workers.dev and previews are turned off when they are not. When the tool cannot tell
+// (the serving version is not among those Cloudflare lists and cannot be read), it says so at
+// once, in the plan, and writes nothing: waiting would not change that answer.
+//
+// NO WAIT WITHOUT END. Every bound is in `WORKER_WAIT`, and bootstrap's wait and the guard
+// both stop at the first of them:
+//   time      `timeoutMs` on the clock since the wait began, looked at after every round
+//   rounds    as many rounds as fit in that time plus one, so a clock that stands still, or
+//             answers that alternate for ever, cannot keep it going
+//   request   `requestTimeoutMs` for each request of this file (`uploadTimeoutMs` for the
+//             upload): a request Cloudflare never answers is given up and, in the wait, counted
+//             as not answered. A round is at most nine requests, so even if every one of them
+//             hangs the wait ends within `timeoutMs` plus one round
+// An answer that is an error is either worth asking again (429, 5xx, a dropped or unanswered
+// connection: counted, and the bounds above still hold) or stops the run at once.
 //
 // Every request here is made with the deploy token, the one a deploy asks these endpoints
 // with, so the answer is the one the deploy will get.
 
-import { activeDeployment, getWorkerSubdomain, listWorkerVersions, setWorkerSubdomain, uploadWorkerModule, withoutAccount, workerExists, workerReportedOn } from "./cloudflare.mjs";
+import { activeDeployment, getWorkerSubdomain, getWorkerVersion, listWorkerVersions, setWorkerSubdomain, uploadWorkerModule, withoutAccount, workerExists, workerReportedOn } from "./cloudflare.mjs";
 import { loadWorkerConfigs } from "./configs.mjs";
 import { DEFAULT_WRANGLER, discoverWranglerFiles, resolveWranglerPath } from "./wrangler-config.mjs";
 
@@ -71,10 +85,41 @@ const PLACEHOLDER_COMPATIBILITY_DATE = "2026-12-01";
  * Worker counts as reported after `rounds` rounds in a row that all found it, because
  * Cloudflare's answers can alternate between found and not found for a while after a create.
  */
-export const WORKER_WAIT = { rounds: 5, intervalMs: 3000, timeoutMs: 5 * 60 * 1000 };
+export const WORKER_WAIT = { rounds: 5, intervalMs: 3000, timeoutMs: 5 * 60 * 1000, requestTimeoutMs: 10 * 1000, uploadTimeoutMs: 30 * 1000 };
 
 const refused = (err) => err.status === 401 || err.status === 403;
 const seconds = (ms) => `${(ms / 1000).toFixed(1)} s`;
+/** Worth asking again: Cloudflare was busy or failing, or the request never got an answer. */
+const transient = (err) => err.status === 429 || err.status >= 500 || err.unanswered === true ||
+  (err.status === undefined && err.name === "TypeError" && /fetch failed/i.test(err.message));
+
+/**
+ * `cf` whose every request is given up after `ms`: the request is aborted and fails with an
+ * error marked `unanswered`. Without it a request Cloudflare never answers would hold a wait
+ * for as long as the connection stays open.
+ */
+export function withRequestTimeout(cf, ms) {
+  if (!(ms > 0)) return cf;
+  const fetch = (url, init = {}) => new Promise((resolve, reject) => {
+    const abort = new AbortController();
+    const timer = setTimeout(() => {
+      abort.abort();
+      const path = withoutAccount(String(url).replace(/^https?:\/\/[^/]+(?:\/client\/v4)?/, "").split("?")[0]);
+      reject(Object.assign(new Error(`Cloudflare did not answer ${init.method ?? "GET"} ${path} within ${seconds(ms)}`), { unanswered: true }));
+    }, ms);
+    Promise.resolve().then(() => cf.fetch(url, { ...init, signal: abort.signal })).then(
+      (res) => { clearTimeout(timer); resolve(res); },
+      (err) => { clearTimeout(timer); reject(err); });
+  });
+  return { ...cf, fetch };
+}
+
+/** Why a Worker whose serving version cannot be found is not waited for, and what to do: one text for the plan and for a run. */
+const unlistedReason = (name) => `Worker "${name}" exists, but the version it serves is not among the versions Cloudflare lists for it (the ${VERSIONS_LISTED} newest) and could not be read by its id, ` +
+  `so the tool cannot tell a placeholder from a real deploy. Waiting would not change that, so it does not wait, and it writes nothing to this Worker. ` +
+  `If the app is deployed there, deploy it again (its newest version then serves and is listed) and run this command again; ` +
+  `if you do not know what it serves, look at the Worker's deployments in the Cloudflare dashboard first`;
+const VERSIONS_LISTED = 100;
 
 /** What each of the three endpoints says of `name` right now: `{ services, workers, subdomain }`, true where Cloudflare reports it. */
 export async function readWorker(cf, name) {
@@ -96,25 +141,47 @@ async function lookFor(cf, name) {
 }
 
 /**
- * What `name` serves: "placeholder", "deploy" (a version the app deployed), or "unread" when
- * Cloudflare does not say (no deployment, or a serving version its list does not hold).
+ * What `name` serves:
+ *   "placeholder"  the version bootstrap uploaded
+ *   "deploy"       a version the app deployed
+ *   "unread"       Cloudflare reports no deployment of it. That can be its reads lagging
+ *                  behind a create, so it is worth waiting for
+ *   "unlisted"     it serves a version that cannot be told apart: one that is not among the
+ *                  versions Cloudflare lists (the 100 newest) and cannot be read by its id, or
+ *                  one made by a secret change whose earlier versions the list does not reach.
+ *                  Waiting does not change this answer
  *
  * The placeholder is known by its version's message. Setting a secret makes a new version,
  * which may not keep that message, so a version made by a secret change (`workers/triggered_by`
  * is "secret") counts as what the version before it was. In a gradual deployment one deployed
- * version is enough for "deploy".
+ * version is enough for "deploy". A serving version the list does not hold (a Worker rolled
+ * back a long way) is read by its id.
  */
 export async function workerServes(cf, name) {
   const serving = (await activeDeployment(cf, name))?.versions ?? [];
-  const versions = serving.length > 0 ? (await listWorkerVersions(cf, name)) ?? [] : [];
-  const kinds = serving.map(({ version_id }) => {
+  if (serving.length === 0) return "unread";
+  const versions = (await listWorkerVersions(cf, name)) ?? [];
+  const isPlaceholder = (v) => v.annotations?.["workers/message"] === PLACEHOLDER_MESSAGE;
+  const bySecret = (v) => v.annotations?.["workers/triggered_by"] === "secret";
+  const kinds = [];
+  for (const { version_id } of serving) {
     const at = versions.findIndex((v) => v.id === version_id);
-    const origin = at === -1 ? undefined : versions.slice(at).find((v) => v.annotations?.["workers/message"] === PLACEHOLDER_MESSAGE || v.annotations?.["workers/triggered_by"] !== "secret");
-    if (!origin) return "unread";
-    return origin.annotations?.["workers/message"] === PLACEHOLDER_MESSAGE ? "placeholder" : "deploy";
-  });
+    // From the serving version back to the first one that is not a secret change: that is what it is.
+    let origin = at === -1 ? undefined : versions.slice(at).find((v) => isPlaceholder(v) || !bySecret(v));
+    if (at === -1) {
+      let version = null;
+      try {
+        version = await getWorkerVersion(cf, name, version_id);
+      } catch (err) {
+        if (err.status !== 404) throw err;
+      }
+      // A secret change this far back cannot be traced to the version before it.
+      if (version && (isPlaceholder(version) || !bySecret(version))) origin = version;
+    }
+    kinds.push(!origin ? "unlisted" : isPlaceholder(origin) ? "placeholder" : "deploy");
+  }
   if (kinds.includes("deploy")) return "deploy";
-  return kinds.length === 0 || kinds.includes("unread") ? "unread" : "placeholder";
+  return kinds.includes("unlisted") ? "unlisted" : "placeholder";
 }
 
 /**
@@ -124,18 +191,20 @@ export async function workerServes(cf, name) {
  *           placeholder is waited for (`wait: true`), and has workers.dev and previews turned off
  *           if they are not: one round of answers does not show that Cloudflare is done with it
  *   create  reported nowhere, the account's list included: `--apply` creates the placeholder and waits
- *   warn    reported in some places only, or Cloudflare does not say what it serves
+ *   warn    reported in some places only, or Cloudflare reports no deployment of it
  *           (`wait: true`): its reads lag behind; `--apply` uploads nothing and waits
  * A deploy token that cannot be read, or that Cloudflare refuses, is a conflict (`unread: true`).
+ * So is a Worker whose serving version cannot be found (`unlisted: true`): nothing is waited
+ * for and nothing is written, because no wait changes that answer.
  * `deployCf()` gives `cf` with the deploy token.
  */
-export async function planWorkers({ deployCf }, names) {
+export async function planWorkers({ deployCf }, names, { requestTimeoutMs } = WORKER_WAIT) {
   const line = (state, summary, extra = {}) => ({ step: "workers", kind: "worker", state, summary, ...extra });
   const unique = [...new Set(names)];
   if (unique.length === 0) return [];
   let cf;
   try {
-    cf = deployCf();
+    cf = withRequestTimeout(deployCf(), requestTimeoutMs);
   } catch (err) {
     return [line("conflict", `the Workers cannot be read, so none can be created or waited for: ${withoutAccount(err.message)}`, { unread: true })];
   }
@@ -151,10 +220,12 @@ export async function planWorkers({ deployCf }, names) {
       actions.push(line("conflict", `the deploy token may not read Worker "${name}" (${withoutAccount(err.message)}) — it needs "${WORKERS_EDIT_PERMISSION}", as every deploy does`, { name, unread: true }));
       continue;
     }
-    if (found.missing.length === 0 && serves === "placeholder") {
+    if (serves === "unlisted") {
+      actions.push(line("conflict", unlistedReason(name), { name, serves, unlisted: true }));
+    } else if (found.missing.length === 0 && serves === "placeholder") {
       actions.push(line("ok", `Worker "${name}" exists and still serves the placeholder — --apply uploads nothing, waits until Cloudflare reports it ${WORKER_WAIT.rounds} rounds in a row, and turns workers.dev and previews off if they are not`, { name, serves, wait: true }));
     } else if (found.missing.length === 0 && serves === "unread") {
-      actions.push(line("warn", `Worker "${name}" exists, but Cloudflare does not say which version it serves — --apply uploads nothing and waits until it does`, { name, serves, wait: true }));
+      actions.push(line("warn", `Worker "${name}" exists, but Cloudflare reports no deployment of it yet, so it cannot be told whether it is a placeholder or a real deploy — --apply uploads nothing and waits, for at most ${seconds(WORKER_WAIT.timeoutMs)}, until it does`, { name, serves, wait: true }));
     } else if (found.missing.length === 0) {
       actions.push(line("ok", `Worker "${name}" exists (Cloudflare reports it on all three endpoints a deploy asks); it is left exactly as it is`, { name, serves }));
     } else if (found.reported.length === 0 && !found.listed) {
@@ -174,20 +245,24 @@ export async function planWorkers({ deployCf }, names) {
  * what the Worker serves: if that is the placeholder, workers.dev and previews are turned off
  * unless they are off already; a real deploy is sent nothing. With `created`, for a Worker this
  * run has just created, that write is also tried at once. When Cloudflare answers "no such
- * Worker" there, or does not say what the Worker serves, the count of rounds starts again.
+ * Worker" there, or reports no deployment of the Worker, the count of rounds starts again. A
+ * Worker whose serving version cannot be found stops the wait at once, with the reason: no
+ * later answer would differ.
+ *
+ * It always ends (the bounds are at the top of this file): `timeoutMs` on the clock, as many
+ * rounds as fit in it plus one, and `requestTimeoutMs` for each request.
  *
  * Returns `{ ok, elapsedMs, asked, notFound: { services, workers, subdomain }, notFoundWrites,
  * unanswered, lastNotFoundMs, last, serves, switchedOff }`: `asked` is the number of rounds,
  * `notFound` counts the not-found answers by endpoint, `unanswered` the requests Cloudflare
- * failed to answer (5xx, 429, or a connection that failed), and `lastNotFoundMs` is when the
+ * failed to answer (5xx, 429, a connection that failed, or no answer in time), and `lastNotFoundMs` is when the
  * last not-found answer came, counted from `since`. Those are the measurements of the lag.
  * Any other failure (a refused token, a bug) is thrown at once.
  */
-export async function waitForWorker({ cf, sleep, now = Date.now }, name, { rounds, intervalMs, timeoutMs, since = now(), created = false }) {
+export async function waitForWorker({ cf: given, sleep, now = Date.now }, name, { rounds, intervalMs, timeoutMs, requestTimeoutMs, since = now(), created = false }) {
+  const cf = withRequestTimeout(given, requestTimeoutMs);
   const notFound = { services: 0, workers: 0, subdomain: 0 };
   const seen = { asked: 0, notFoundWrites: 0, unanswered: 0, lastNotFoundMs: null, last: {}, serves: null, switchedOff: false };
-  // Worth asking again: Cloudflare was busy or failing, or the request never got an answer. Anything else stops the wait.
-  const transient = (err) => err.status === 429 || err.status >= 500 || (err.status === undefined && err.name === "TypeError" && /fetch failed/i.test(err.message));
   const result = (ok) => ({ ok, elapsedMs: now() - since, notFound, ...seen });
   const maxRounds = Math.ceil(timeoutMs / intervalMs) + 1;
   const isOff = (set) => set.enabled === false && set.previews_enabled !== true;
@@ -214,10 +289,11 @@ export async function waitForWorker({ cf, sleep, now = Date.now }, name, { round
     let set;
     try {
       seen.serves = await workerServes(cf, name);
+      if (seen.serves === "unlisted") throw Object.assign(new Error(unlistedReason(name)), { unlisted: true });
       if (seen.serves !== "placeholder") return seen.serves === "deploy";
       set = await getWorkerSubdomain(cf, name);
     } catch (err) {
-      if (!transient(err)) throw err;
+      if (err.unlisted || !transient(err)) throw err;
       seen.unanswered += 1;
       return false;
     }
@@ -275,11 +351,11 @@ export async function applyWorker({ cf, sleep, now = Date.now, log }, action, wa
   let created = false;
   if (action.state === "create") {
     // Asked again at the last moment: the upload would replace a Worker that has appeared since the plan.
-    const again = await lookFor(cf, name);
+    const again = await lookFor(withRequestTimeout(cf, wait.requestTimeoutMs), name);
     if (again.reported.length > 0 || again.listed) {
       log(`  · Worker "${name}" is reported by Cloudflare now, so nothing is uploaded to it`);
     } else {
-      await uploadWorkerModule(cf, name, { module: PLACEHOLDER_MODULE, source: PLACEHOLDER_SOURCE, compatibilityDate: PLACEHOLDER_COMPATIBILITY_DATE, message: PLACEHOLDER_MESSAGE });
+      await uploadWorkerModule(withRequestTimeout(cf, wait.uploadTimeoutMs), name, { module: PLACEHOLDER_MODULE, source: PLACEHOLDER_SOURCE, compatibilityDate: PLACEHOLDER_COMPATIBILITY_DATE, message: PLACEHOLDER_MESSAGE });
       created = true;
       log(`  + created Worker "${name}" as an inert placeholder; waiting until Cloudflare reports it`);
     }
@@ -288,7 +364,7 @@ export async function applyWorker({ cf, sleep, now = Date.now, log }, action, wa
   const from = created ? "after the upload was acknowledged" : "after this run began to wait";
   const answers = WORKER_ENDPOINTS.map((e) => `${LABEL[e]} ${found.last[e] === true ? "found" : found.last[e] === false ? "not found" : "no answer"}`).join(", ");
   const unanswered = found.unanswered > 0 ? `; ${found.unanswered} request(s) got no answer or a server error` : "";
-  const unsaid = found.serves === "unread" ? "; it did not say which version the Worker serves" : "";
+  const unsaid = found.serves === "unread" ? "; Cloudflare reported no deployment of the Worker, so the tool could not tell a placeholder from a real deploy and wrote no setting of it" : "";
   if (!found.ok) {
     throw new Error(`Cloudflare did not report Worker "${name}" on every endpoint a deploy asks, ${wait.rounds} rounds in a row, within ${seconds(found.elapsedMs)} (${found.asked} rounds asked; last answers: ${answers}; not-found answers: ${notFoundSummary(found)}${unanswered}${unsaid}). ` +
       `${created ? `The Worker was created by this run${found.switchedOff ? "" : ", and Cloudflare has not yet taken the write that turns workers.dev and previews off on it: look at it in the Cloudflare dashboard"}` : "Nothing was uploaded"}. ` +
@@ -310,9 +386,12 @@ export async function applyWorkers({ deployCf, sleep, now, log }, actions) {
  * The guard a deploy job runs before it migrates or deploys anything: each Worker must be
  * reported on all three endpoints, `rounds` rounds in a row, as bootstrap's wait asks. The first
  * round that misses one refuses that Worker: a deploy must not start then. Reads only.
+ * It ends after `rounds` rounds for each Worker, and a request Cloudflare does not answer
+ * within `requestTimeoutMs` fails the step: a deploy does not start on no answer.
  * `{ ok, results: [{ worker, ok, reason }] }`.
  */
-export async function checkWorkers({ cf, sleep }, names, { rounds, intervalMs } = WORKER_WAIT) {
+export async function checkWorkers({ cf: given, sleep }, names, { rounds, intervalMs, requestTimeoutMs } = WORKER_WAIT) {
+  const cf = withRequestTimeout(given, requestTimeoutMs);
   const results = [];
   for (const name of [...new Set(names)]) {
     try {

@@ -13,7 +13,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  PLACEHOLDER_MESSAGE, PLACEHOLDER_SOURCE, WORKER_WAIT, applyWorker, checkWorkers, planWorkers, waitForWorker, workerServes,
+  PLACEHOLDER_MESSAGE, PLACEHOLDER_SOURCE, WORKER_WAIT, applyWorker, checkWorkers, planWorkers, waitForWorker, withRequestTimeout, workerServes,
 } from "../skills/portfolio-app/scripts/lib/workers.mjs";
 import { applyPreprodBootstrap, formatPreprodPlan } from "../skills/portfolio-app/scripts/lib/preprod.mjs";
 import { ACTION_COMMANDS, main } from "../skills/portfolio-app/scripts/portfolio-app.mjs";
@@ -232,6 +232,13 @@ const PLACEHOLDER_VERSION = { id: "p", number: 1, annotations: { "workers/messag
 const secretVersion = (id) => ({ id, number: 2, annotations: { "workers/triggered_by": "secret" } });
 const ON = { enabled: true, previews_enabled: true };
 const OFF = { enabled: false, previews_enabled: false };
+/** `cf` whose list of a Worker's versions holds the `n` newest only, as Cloudflare's holds the 100 newest only. */
+const listingOnly = (cf, n) => ({ ...cf, fetch: async (url, init) => {
+  const res = await cf.fetch(url, init);
+  if (!/\/versions$/.test(new URL(url).pathname)) return res;
+  const body = await res.json();
+  return { ...res, json: async () => ({ ...body, result: { ...body.result, items: body.result.items.slice(0, n) } }) };
+} });
 
 test("what a Worker serves is read from its serving version, and a version made by a secret change counts as the one before it", async () => {
   const deployed = workerVersion("d", SHA_A);
@@ -244,11 +251,18 @@ test("what a Worker serves is read from its serving version, and a version made 
     ["a version uploaded but not serving", [deployed, PLACEHOLDER_VERSION], { deployed: "p" }, "placeholder"],
     ["a gradual deployment of a real version", [deployed, PLACEHOLDER_VERSION], { deployed: ["p", "d"] }, "deploy"],
     ["no deployment", [PLACEHOLDER_VERSION], { deployed: null }, "unread"],
-    ["a serving version the list does not hold", [PLACEHOLDER_VERSION], { deployed: "gone" }, "unread"],
+    ["a serving version Cloudflare neither lists nor has", [PLACEHOLDER_VERSION], { deployed: "gone" }, "unlisted"],
+    // Cloudflare lists the newest versions only. A Worker rolled back a long way serves one the list no longer reaches.
+    ["a deploy the list no longer reaches, read by its id", [workerVersion("new", SHA_B), deployed], { deployed: "d", listed: 1 }, "deploy"],
+    ["the placeholder the list no longer reaches, read by its id", [workerVersion("new", SHA_B), PLACEHOLDER_VERSION], { deployed: "p", listed: 1 }, "placeholder"],
+    ["a secret change the list no longer reaches", [workerVersion("new", SHA_B), secretVersion("s"), deployed], { deployed: "s", listed: 1 }, "unlisted"],
+    ["a secret change whose earlier versions the list does not reach", [secretVersion("s2"), secretVersion("s1"), PLACEHOLDER_VERSION], { listed: 2 }, "unlisted"],
+    ["a gradual deployment of a real version and one that cannot be found", [deployed, PLACEHOLDER_VERSION], { deployed: ["gone", "d"] }, "deploy"],
   ]) {
     const a = account();
-    a.site.workers[NAME] = worker(versions, options);
-    assert.equal(await workerServes(a.cf, NAME), expected, what);
+    const { listed, ...given } = options;
+    a.site.workers[NAME] = worker(versions, given);
+    assert.equal(await workerServes(listed ? listingOnly(a.cf, listed) : a.cf, NAME), expected, what);
   }
   assert.equal(await workerServes(account().cf, NAME), "unread", "no such Worker");
 });
@@ -293,14 +307,174 @@ test("a placeholder that the app deploys over between the plan and the apply kee
   assert.deepEqual(a.site.workers[NAME].subdomain, ON);
 });
 
-test("a Worker whose served version Cloudflare does not say is waited for, sent nothing, and fails the run if that never changes", async () => {
+test("a Worker Cloudflare reports no deployment of is waited for, sent nothing, and fails the run after five minutes with the reason", async () => {
   const a = account();
   a.site.workers[NAME] = { ...worker([PLACEHOLDER_VERSION], { deployed: null }), subdomain: { ...ON } };
   const [action] = await plan(a);
   assert.deepEqual([action.state, action.wait], ["warn", true]);
-  assert.match(action.summary, /exists, but Cloudflare does not say which version it serves/);
-  await assert.rejects(apply(a, action), /; it did not say which version the Worker serves\)\. Nothing was uploaded\./);
+  assert.equal(action.summary, `Worker "${NAME}" exists, but Cloudflare reports no deployment of it yet, so it cannot be told whether it is a placeholder or a real deploy — --apply uploads nothing and waits, for at most 300.0 s, until it does`);
+  const c = clock();
+  const started = c.now();
+  await assert.rejects(apply(a, action, c), /within 300\.0 s \(101 rounds asked; .*; Cloudflare reported no deployment of the Worker, so the tool could not tell a placeholder from a real deploy and wrote no setting of it\)\. Nothing was uploaded\./);
+  assert.equal(c.now() - started, WORKER_WAIT.timeoutMs);
   assert.deepEqual(a.http.calls.filter(isWrite.http), []);
+});
+
+const UNLISTED = `Worker "${NAME}" exists, but the version it serves is not among the versions Cloudflare lists for it (the 100 newest) and could not be read by its id, ` +
+  "so the tool cannot tell a placeholder from a real deploy. Waiting would not change that, so it does not wait, and it writes nothing to this Worker. " +
+  "If the app is deployed there, deploy it again (its newest version then serves and is listed) and run this command again; " +
+  "if you do not know what it serves, look at the Worker's deployments in the Cloudflare dashboard first";
+
+test("a Worker whose serving version cannot be found is a conflict in the plan, with the reason and what to do: nothing waits and nothing is written", async () => {
+  const a = account();
+  a.site.workers[NAME] = { ...worker([deployedWorker().versions[0]], { deployed: "gone" }), subdomain: { ...ON } };
+  const [action] = await plan(a);
+  assert.deepEqual([action.state, action.wait, action.unlisted], ["conflict", undefined, true]);
+  assert.equal(action.summary, UNLISTED);
+  assert.deepEqual(a.http.calls.filter((x) => x.method !== "GET"), [], "the plan only reads");
+
+  // The whole command: exit 2 before anything is applied, and it does not sleep once.
+  const world = twoWorkerWorld();
+  world.site.workers["demo-backend-preprod"] = { ...worker([deployedWorker().versions[0]], { deployed: "gone" }), subdomain: { ...ON } };
+  let slept = 0;
+  const out = [];
+  const http = preprodFetch(world.site);
+  const code = await main(["bootstrap", "--env", "preprod", "--repo", "owner/demo", "--clone", twoWorkerClone(), "--config", writeConfig(), "--apply"],
+    { fetch: http.fetch, run: preprodRun(world.local).run, log: (l) => out.push(l), error: (l) => out.push(l), env: {}, sleep: async () => { slept += 1; }, now: () => 0 });
+  assert.equal(code, 2, out.join("\n"));
+  assert.ok(out.join("\n").includes(`✗ ${UNLISTED}`), out.join("\n"));
+  assert.equal(slept, 0, "it fails at once");
+  assert.deepEqual(http.calls.filter(isWrite.http), [], "nothing is written, to Cloudflare or to GitHub");
+  assert.deepEqual(world.site.workers["demo-backend-preprod"].subdomain, ON, "not even the workers.dev setting");
+});
+
+test("a Worker whose serving version stops being findable after the plan ends the wait at once, with the same reason, not after five minutes", async () => {
+  const a = account();
+  a.site.workers[NAME] = { ...worker([PLACEHOLDER_VERSION]), subdomain: { ...ON } };
+  const [action] = await plan(a);
+  assert.deepEqual([action.state, action.wait], ["ok", true]);
+  a.site.workers[NAME] = { ...worker([deployedWorker().versions[0]], { deployed: "gone" }), subdomain: { ...ON } };
+  const c = clock();
+  await assert.rejects(apply(a, action, c), (err) => err.message === UNLISTED);
+  assert.equal(c.sleeps.length, 4, "the five rounds that show the Worker is there, and no more");
+  assert.deepEqual(a.http.calls.filter(isWrite.http), []);
+  assert.deepEqual(a.site.workers[NAME].subdomain, ON);
+});
+
+// --- no wait without end -------------------------------------------------------------------
+
+/** Answers of one kind for ever: far more of them than any wait asks for. */
+const forEver = (answer) => Array(5000).fill(answer);
+const alternating = () => Array.from({ length: 5000 }, (_, i) => i % 2 === 0);
+/** `cf` that answers every request matching `which` with `answer()` and passes the others on. */
+const answering = (cf, which, answer) => ({ ...cf, fetch: (url, init = {}) => (which(new URL(url).pathname, init.method ?? "GET") ? answer(url, init) : cf.fetch(url, init)) });
+const status = (code) => async () => ({ ok: false, status: code, headers: new Map(), json: async () => ({ success: false, errors: [{ code: 10001, message: "unavailable" }] }) });
+const dropped = async () => { throw new TypeError("fetch failed"); };
+const silence = () => new Promise(() => {});
+const everything = () => true;
+
+test("NO WAIT WITHOUT END: whatever Cloudflare answers, and when it does not answer at all, the wait stops at five minutes on the clock or 101 rounds", async () => {
+  const placeholder = () => ({ ...worker([PLACEHOLDER_VERSION]), subdomain: { ...ON } });
+  const cases = [
+    ["every read alternates between found and not found for ever", deployedWorker, { services: alternating(), workers: alternating(), subdomain: alternating() }, (cf) => cf],
+    ["one endpoint never reports the Worker", deployedWorker, { workers: forEver(false) }, (cf) => cf],
+    ["every read is a server error for ever", deployedWorker, { services: forEver("down"), workers: forEver("down"), subdomain: forEver("down") }, (cf) => cf],
+    ["every request is refused as too many (429) for ever", deployedWorker, {}, (cf) => answering(cf, everything, status(429))],
+    ["every connection drops for ever", deployedWorker, {}, (cf) => answering(cf, everything, dropped)],
+    ["no request is ever answered", deployedWorker, {}, (cf) => answering(cf, everything, silence)],
+    ["one endpoint is never answered, the others are", deployedWorker, {}, (cf) => answering(cf, (path) => /\/workers\/workers\//.test(path), silence)],
+    // What a Worker serves is asked only of one this run did not just create and switch off itself: `true` marks those.
+    ["Cloudflare never reports a deployment", () => ({ ...worker([PLACEHOLDER_VERSION], { deployed: null }), subdomain: { ...ON } }), {}, (cf) => cf, true],
+    ["the deployments read is a server error for ever", placeholder, {}, (cf) => answering(cf, (path) => /\/deployments$/.test(path), status(503)), true],
+    ["the versions list is never answered", placeholder, {}, (cf) => answering(cf, (path) => /\/versions$/.test(path), silence), true],
+    ["the write that turns workers.dev off is answered 'no such Worker' for ever", placeholder, { writes: forEver(false) }, (cf) => cf],
+    ["the write that turns workers.dev off is a server error for ever", placeholder, { writes: forEver("down") }, (cf) => cf],
+    ["the write that turns workers.dev off is never answered", placeholder, {}, (cf) => answering(cf, (path, method) => method === "POST", silence)],
+  ];
+  const maxRounds = Math.ceil(WORKER_WAIT.timeoutMs / WORKER_WAIT.intervalMs) + 1;
+  assert.equal(maxRounds, 101);
+  for (const [what, record, lag, wrap, endsWellAfterCreate = false] of cases) {
+    for (const created of [false, true]) {
+      for (const [which, clockOf] of [["a running clock", clock], ["a clock that stands still", () => ({ now: () => 42, sleep: async () => {}, sleeps: null })]]) {
+        const a = account();
+        a.site.workers[NAME] = record();
+        a.site.workerLag = { [NAME]: JSON.parse(JSON.stringify(lag)) };
+        const c = clockOf();
+        const started = c.now();
+        // A request is given up after 1 ms here instead of 10 s, so that the test takes no time; every other bound is the real one.
+        const found = await waitForWorker({ cf: wrap(a.cf), sleep: c.sleep, now: c.now }, NAME, { ...WORKER_WAIT, requestTimeoutMs: 1, created });
+        const label = `${what}, ${created ? "after a create" : "waiting only"}, ${which}`;
+        // It came back, which is the point. It found no Worker it could call ready, except one it had just created and switched off.
+        assert.equal(found.ok, created && endsWellAfterCreate, label);
+        assert.ok(found.asked <= maxRounds, `${label}: ${found.asked} rounds`);
+        assert.ok(c.now() - started <= WORKER_WAIT.timeoutMs, `${label}: ${c.now() - started} ms on the clock`);
+        if (!found.ok) assert.equal(found.asked, maxRounds, `${label}: it used every round it had, and stopped`);
+        assert.deepEqual(workerUploads(a.site), [], `${label}: nothing is uploaded by a wait`);
+      }
+    }
+  }
+});
+
+test("NO WAIT WITHOUT END: a request Cloudflare never answers is given up, aborted and counted, and the error names the request without the account", async () => {
+  const signals = [];
+  const cf = withRequestTimeout({ token: DEPLOY_TOKEN, accountId: ACCOUNT, fetch: (url, init) => { signals.push(init.signal); return silence(); } }, 5);
+  const url = `https://api.cloudflare.com/client/v4/accounts/${ACCOUNT}/workers/workers/${NAME}?x=1`;
+  await assert.rejects(cf.fetch(url, { method: "GET" }), (err) => {
+    assert.equal(err.message, `Cloudflare did not answer GET /accounts/<account>/workers/workers/${NAME} within 0.0 s`);
+    assert.equal(err.unanswered, true);
+    return true;
+  });
+  assert.equal(signals[0].aborted, true, "the request itself is cancelled, not left open");
+
+  // An answer in time is passed on as it is, and so is a failure.
+  const a = account();
+  a.site.workers[NAME] = deployedWorker();
+  assert.equal(await workerServes(withRequestTimeout(a.cf, 1000), NAME), "deploy");
+  await assert.rejects(withRequestTimeout({ fetch: dropped }, 1000).fetch(url), /fetch failed/);
+  assert.equal(withRequestTimeout(a.cf, undefined), a.cf, "no bound given, no wrapper");
+  assert.deepEqual([WORKER_WAIT.requestTimeoutMs, WORKER_WAIT.uploadTimeoutMs], [10_000, 30_000]);
+
+  // In the wait such a request counts as not answered, like a server error.
+  const c = clock();
+  const found = await waitForWorker({ cf: answering(a.cf, (path) => /\/services\//.test(path), silence), sleep: c.sleep, now: c.now }, NAME, { ...WORKER_WAIT, timeoutMs: 6000, requestTimeoutMs: 1 });
+  assert.deepEqual([found.ok, found.asked, found.unanswered, found.last.services], [false, 3, 3, null]);
+});
+
+test("NO WAIT WITHOUT END: the plan, the last look before an upload and the upload itself give up on a request that is never answered", async () => {
+  const a = account();
+  await assert.rejects(planWorkers({ deployCf: () => answering(a.cf, everything, silence) }, [NAME], { requestTimeoutMs: 1 }), /Cloudflare did not answer GET \/accounts\/<account>\/workers\/services\/demo-backend-preprod within/);
+
+  const [action] = await plan(a);
+  assert.equal(action.state, "create");
+  const c = clock();
+  const quick = { ...WORKER_WAIT, requestTimeoutMs: 1, uploadTimeoutMs: 1 };
+  await assert.rejects(applyWorker({ cf: answering(a.cf, (path, method) => method === "GET", silence), sleep: c.sleep, now: c.now, log: a.log }, action, quick), /did not answer GET /);
+  assert.deepEqual(workerUploads(a.site), [], "no answer to the last look: nothing is uploaded");
+  await assert.rejects(applyWorker({ cf: answering(a.cf, (path, method) => method === "PUT", silence), sleep: c.sleep, now: c.now, log: a.log }, action, quick), /Cloudflare did not answer PUT \/accounts\/<account>\/workers\/scripts\/demo-backend-preprod within/);
+  assert.equal(c.sleeps.length, 0, "and no wait is begun for a Worker the run cannot say it created");
+});
+
+test("NO WAIT WITHOUT END: check-workers asks five rounds for each Worker and no more, and no answer fails the step", async () => {
+  const world = twoWorkerWorld();
+  world.site.workers["demo-backend-preprod"] = deployedWorker();
+  world.site.workers["demo-frontend-preprod"] = deployedWorker();
+  const names = ["demo-backend-preprod", "demo-frontend-preprod"];
+  for (const [what, lag, ok, pauses] of [
+    // Found in the first round, missing in the second: refused there, after one pause for each Worker.
+    ["answers that alternate for ever", { services: alternating(), workers: alternating(), subdomain: alternating() }, false, 2],
+    ["a Worker reported everywhere", {}, true, 2 * (WORKER_WAIT.rounds - 1)],
+  ]) {
+    world.site.workerLag = Object.fromEntries(names.map((n) => [n, JSON.parse(JSON.stringify(lag))]));
+    let slept = 0;
+    const a = account(world.site);
+    const checked = await checkWorkers({ cf: a.cf, sleep: async () => { slept += 1; } }, names);
+    assert.equal(checked.ok, ok, what);
+    assert.equal(slept, pauses, `${what}: ${slept} pauses`);
+    assert.ok(a.http.calls.length <= names.length * WORKER_WAIT.rounds * 3, `${what}: ${a.http.calls.length} requests`);
+    assert.deepEqual(a.http.calls.filter((x) => x.method !== "GET"), []);
+  }
+  const a = account(world.site);
+  await assert.rejects(checkWorkers({ cf: answering(a.cf, everything, silence), sleep: async () => {} }, names, { ...WORKER_WAIT, requestTimeoutMs: 1 }), /Cloudflare did not answer GET \/accounts\/<account>\/workers\/services\/demo-backend-preprod within/);
 });
 
 // --- never over a Worker that exists -----------------------------------------------------

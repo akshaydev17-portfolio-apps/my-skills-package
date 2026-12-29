@@ -733,12 +733,28 @@ is not a fix.
   and reads only as a fallback on a first deploy). The Worker counts as reported after
   **5 rounds in a row** in which all three found it, because the answers can alternate for a
   while. A not-found answer, or a request Cloudflare fails to answer, starts the count again,
-  and so does a Worker for which Cloudflare does not say which version it serves.
+  and so does a Worker of which Cloudflare reports no deployment yet.
 - It gives up after **5 minutes** (300 s, or 101 rounds, whichever comes first) with exit 1,
   saying what each endpoint last answered. Nothing after the Workers step has run by then: no
   GitHub secret and no Worker secret is set in a pre-prod run. Run the same command again: a
   Worker Cloudflare reports anywhere gets no second upload, and one that still serves the
   placeholder gets the whole wait again, even if one round of answers finds it everywhere.
+- **No wait is without end.** Each of these stops it, whatever Cloudflare answers and when it
+  does not answer at all:
+
+  | bound | where | what it stops |
+  |---|---|---|
+  | 300 s on the clock since the wait began, looked at after every round | `WORKER_WAIT.timeoutMs` | answers that never settle: alternating, always not found, always an error |
+  | 101 rounds, as many as fit in that time plus one | counted in `waitForWorker` | the same, should the clock stand still |
+  | 10 s for each request, then it is cancelled and counted as not answered | `WORKER_WAIT.requestTimeoutMs` | a request Cloudflare never answers |
+  | 30 s for the upload, then it is cancelled and the run fails | `WORKER_WAIT.uploadTimeoutMs` | an upload Cloudflare never answers; run again, which looks before it uploads |
+  | 5 rounds for each Worker | `check-workers` | the guard: it never waits for a Worker, it refuses at the first round that misses one |
+
+  A round is at most nine requests, so in the worst case, every request unanswered, a wait
+  ends within the 300 s plus one round of 90 s. An error that is not worth asking again (a
+  refused token, a malformed answer) stops the run at once. The plan's reads have the same
+  10 s for each request. The tests named `NO WAIT WITHOUT END` in `test/workers.test.mjs` run
+  the wait against each of those answers, for ever, and against no answer.
 - It prints what it measured, which is the only record of how long the lag lasts:
 
   ```
@@ -758,7 +774,8 @@ of it. So the decision rests on reads:
 |---|---|---|
 | all three endpoints report it, and it serves a real deploy | `✓ exists … left exactly as it is` | nothing: no wait, no upload, no setting, not even the workers.dev one |
 | all three endpoints report it, and it still serves the placeholder | `✓ exists and still serves the placeholder` | uploads nothing; waits for the 5 rounds in a row; turns workers.dev and previews off if they are not |
-| all three endpoints report it, and not which version it serves | `! exists, but Cloudflare does not say which version it serves` | uploads nothing; waits until it does, then as in the row that applies |
+| all three endpoints report it, and no deployment of it | `! exists, but Cloudflare reports no deployment of it yet` | uploads nothing; waits until it does, for the 5 minutes at most, then as in the row that applies |
+| it exists, and the version it serves cannot be found | `✗` with the reason and what to do: a conflict, exit 2 | nothing: no wait, no upload, no setting, and nothing else of the run either |
 | no endpoint reports it, and the account's list of Workers does not name it | `+ create …` | looks again, all four, immediately before the upload; uploads only if they still say no; then waits |
 | some endpoints report it, or only the list names it | `! exists, but Cloudflare does not report it everywhere yet` | uploads nothing; waits until all three report it; then turns workers.dev and previews off only on a placeholder |
 | a read fails (a server error, a refused token) | the run stops, or a conflict | nothing |
@@ -768,9 +785,22 @@ of it. So the decision rests on reads:
 versions (`…/versions`). A version whose message is the placeholder's is the placeholder. A
 version made by a secret change (`workers/triggered_by` is `secret`) may not keep that message,
 so it counts as what the version before it was. Any other version is a real deploy, and in a
-gradual deployment one such version is enough. When Cloudflare reports no deployment, or a
-serving version that is not in the list, the Worker does not count as deployed and no setting
-of it is written.
+gradual deployment one such version is enough. When Cloudflare reports no deployment, the
+Worker does not count as deployed, no setting of it is written, and `--apply` waits for the
+deployment within the bounds above.
+
+Cloudflare lists a Worker's 100 newest versions. A Worker that serves an older one (rolled
+back a long way) is read by that version's id, and is then a real deploy or the placeholder
+like any other. What is left is a serving version that cannot be told apart: Cloudflare
+neither lists it nor returns it by id, or it was made by a secret change and the versions
+before it are beyond the list. Waiting does not change that answer, so the tool does not wait:
+the plan shows a `✗` that says the Worker's serving version could not be found among the
+versions Cloudflare lists, that the tool therefore cannot tell a placeholder from a real
+deploy, and that nothing is written. It exits 2 before anything is applied. What to do: if
+the app is deployed there, deploy it again, after which its newest version serves and is
+listed, and run bootstrap again; if you do not know what the Worker serves, look at its
+deployments in the Cloudflare dashboard first. If the same thing turns up during a wait (the
+Worker changed after the plan), the wait stops at once with the same text.
 
 `test/workers.test.mjs` holds the tests named `NEVER OVERWRITE`: a deployed Worker, one that
 appears between the plan and the apply, one reported in one place only, one named by the list
@@ -1850,7 +1880,7 @@ two.
 #### Moving an app from version 5 to the next major version
 
 The Workers step of both bootstraps and `check-workers` come with the first version cut after
-`v5.0.0`. By RELEASING.md's rule that is a major version, because a command refuses what it did
+`v5.0.1`. By RELEASING.md's rule that is a major version, because a command refuses what it did
 not refuse before: `bootstrap`, with and without `--env preprod`, now reads the deploy token's
 value when it plans, and asks Cloudflare about the app's Workers with it. On a machine whose
 keychain holds no readable deploy token, or whose deploy token Cloudflare refuses for those
@@ -1859,7 +1889,7 @@ only to set a GitHub secret that was not set yet, or to list the secrets of
 `preprod/secrets.json`). The version's number is set when it is cut: `v6.0.0` if no other major
 change to this package is cut before it. Nothing an app's workflows run refuses or needs
 anything it did not before, and no action input is removed or renamed: an app that only changes
-its `uses:` lines to the new version behaves exactly as on `v5.0.0`.
+its `uses:` lines to the new version behaves exactly as on `v5.0.1`.
 
 What an app adds, in the pull request that names the new version:
 
