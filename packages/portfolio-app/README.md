@@ -1521,13 +1521,16 @@ live after the release is marked as showing with it. The list says where a chang
 puts it; the tool does not read the diff, so a commit that says `Flag: mp-attendance` and also
 changes a page outside the switch is listed as behind it.
 
-**Where the line must be written.** In the message of the commit that lands on `main`. Both
-existing apps squash-merge with GitHub's setting "default to the commit messages of the pull
-request" (`squash_merge_commit_message: COMMIT_MESSAGES`, read from `election-atlas` and
-`site-themes` on 2026-12-29), so a `Flag:` line written only in a pull request's *description*
-does not reach the squash commit: write it in a commit message of the branch, or have the repo's
-setting changed to the pull request's title and description (the owner's, in the repo's
-settings). Nothing checks at merge time that a pull request carries the line
+**Where the line must be written.** In the message of the commit that lands on `main`. In both
+existing apps a squash merge takes its message from the branch's commit messages
+(`squash_merge_commit_message: COMMIT_MESSAGES`, read from `election-atlas` and `site-themes` on
+2026-12-29; which kind of merge each pull request used was not read), so a `Flag:` line written
+only in a pull request's *description* does not reach the squash commit: write it in a commit
+message of the branch, or have the repo's setting changed to the pull request's title and
+description (the owner's, in the repo's settings). Both repos also allow a merge commit. Its
+own message is GitHub's "Merge pull request …" with no `Flag:` line, and it is the one commit
+the first-parent reading sees, so a change merged that way counts as not behind a switch.
+Nothing checks at merge time that a pull request carries the line
 ([below](#what-is-not-built-yet)).
 
 **Recorded checks.** "Can be turned on after this release" marks a feature with `(no check is
