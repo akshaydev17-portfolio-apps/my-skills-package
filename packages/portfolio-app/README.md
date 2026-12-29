@@ -871,7 +871,9 @@ repository's release workflow cuts each version, and nobody tags by hand (RELEAS
 "Versions of the portfolio-app actions"). An app names the full version on every `uses:` line,
 the same one on each, and never a moving tag such as `@v1` or `@v2`. So an app's tool code
 changes only with a change in the app's own repo. Dependabot's `github-actions` updater, turned
-on in each app repo, opens that change as a pull request when a new version is cut; it then goes
+on in each app repo, opens that change as a pull request of its own after a new version is cut:
+on the app's next daily run, because each app excludes the tool from the 3 days Dependabot
+otherwise waits before it offers a new version (RELEASING.md, "Dependabot"). It then goes
 through the app's pre-prod and the owner's release word like any other. The version of the
 actions is not the `version` in this package's `package.json`.
 

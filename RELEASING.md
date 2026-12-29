@@ -180,19 +180,91 @@ updates:
     directory: /
     schedule:
       interval: daily
+    cooldown:
+      default-days: 3
+      exclude:
+        - "akshaydev17-portfolio-apps/my-skills-package"
+    groups:
+      actions:
+        patterns:
+          - "*"
+        exclude-patterns:
+          - "akshaydev17-portfolio-apps/my-skills-package*"
 ```
 
-When a new version is cut here, Dependabot opens a pull request in the app that rewrites its
-`uses:` lines to the new version. Merging it deploys to that app's pre-prod like any other
+What that file does:
+
+- **Daily check of every action.** One entry covers the tool's actions and every other action
+  the app's workflows use (`actions/checkout` and the like).
+- **A 3-day wait, which the tool is excluded from.** Dependabot offers a new version of an
+  action only once its tag is 3 days old (the "cooldown"), also when the file has no `cooldown`
+  block. `cooldown.exclude` takes the tool out of that wait in each app, so a new version cut
+  here is offered by the app's next daily run. Every other action keeps the 3-day wait because
+  `default-days: 3` is written out. Do not leave it out: a `cooldown` block without it removes
+  the wait for every action. Without the exclusion a new tool version is still offered, by the
+  first daily run after its tag is 3 days old.
+- **Two kinds of pull request.** Upgrades of every action except the tool's share one grouped
+  pull request (the group `actions`). The tool is excluded from the group, so a new tool version
+  is a pull request of its own.
+
+The tool's pull request rewrites every `uses:` line of the app that names this repository to
+the new version. Merging it deploys to that app's pre-prod like any other
 change, and the release to live waits for the owner's word. A major version may refuse or need
 more than the last; what an app needs before `v2.0.0` is in packages/portfolio-app/README.md,
 "Moving an app from version 1 to version 2".
 
+**What was observed on GitHub.** Two Dependabot runs in `akshaydev17-portfolio-apps/site-themes` on
+2026-12-29, both started about 08:45 UTC, 15 minutes after `v2.0.0` was cut (runs 52484426014
+and 52484432220). The app pinned `v1.0.0` and its Dependabot file had no `cooldown` key. Both
+runs found the new version and set it aside. They logged, for the tool:
+
+```
+Available release version/ref is 2.0.0
+Days since release : 0 (cooldown days 3)
+All versions are in cooldown period, returning current version
+Latest version is 1.0.0
+No update needed for akshaydev17-portfolio-apps/my-skills-package 1.0.0
+```
+
+In the same runs `actions/checkout` and `actions/setup-node`, whose tags were months old, were
+each offered 4 to 7. So the runs show: the tool's actions are read as one dependency, a
+plain tag with no GitHub release is found, and the 3-day wait applies with no setting. A third
+run there at 08:59 UTC (52486592856), after the `groups` block was added, carried the group
+`actions` with the tool excluded from it, and logged the same lines for the tool.
+
+A fourth run there at 09:11 UTC (52488442383) had a `cooldown` block with the tool under
+`exclude` and no `default-days`. It offered the tool's `1.0.0` to `2.0.0` at once and opened
+site-themes' pull request #21, which rewrote all five `uses:` lines for the tool. It also showed
+that GitHub had given the job `"default-days":0`: for `actions/checkout` and
+`actions/setup-node` it logged `cooldown days 0`. A fifth run at 09:18 UTC (52489581236), after
+`default-days: 3` was added, had `"default-days":3` in its job with the tool still under
+`exclude`, and logged `cooldown days 3` for those two. The app was already on `v2.0.0` by then.
+
+**What was run locally, not on GitHub.** Dependabot's own updater (the image the runs above
+used), given the same site-themes commit and job, in a dry-run that creates nothing:
+
+- with no cooldown setting it gave the same result as the real runs;
+- with the tool in the cooldown's `exclude` it offered `1.0.0` to `2.0.0` at once, as one pull
+  request that rewrote all five of site-themes' `uses:` lines for the tool, while the other
+  actions kept the wait. That held only for the job used in that dry-run, not for the job
+  GitHub builds from a file with no `default-days` (the fourth run above);
+- with the job GitHub built in that fourth run, `"default-days":0`, an action that is not
+  excluded was offered with a tag 0 days old; with `default-days` at 3 it was held back;
+- with `default-days` at 3 and the tool in `exclude`, as in the file above, the tool's upgrade
+  was still offered at once;
+- with no setting and its clock moved 4 days on it offered the upgrade, and at 2 days it did
+  not.
+
+**What is still unobserved on GitHub:** a run that offers the tool's upgrade with both the
+exclusion and `default-days: 3` in place; a run that holds back another action's new version
+under `default-days: 3`; and a run that offers the tool's upgrade after 3 days with no
+exclusion. Each was seen only in the local runs above.
+
 How Dependabot finds a version of an action that sits in a directory of a repository. This was
-**read** in Dependabot's source (`dependabot/dependabot-core`, commit `b6ba589`, 2026-12-29)
-and in GitHub's documentation, and the tag rules below were re-run on this repository's tag
-names outside Dependabot. **No Dependabot run against this repository has been observed yet**;
-the first app's first upgrade pull request is the proof.
+**read** in Dependabot's source (`dependabot/dependabot-core`, commit `b6ba589`, read on
+2026-12-29, and commit `1dfbdcc`, the one the runs above used) and in GitHub's documentation
+(the Dependabot options reference, for `cooldown` and `groups`), and the tag rules below were
+re-run on this repository's tag names outside Dependabot.
 
 - It reads `owner/repo/path@ref` as the dependency `owner/repo` with the ref; the directory
   plays no part in finding versions (`github_actions/lib/dependabot/github_actions/file_parser.rb`).
@@ -205,8 +277,19 @@ the first app's first upgrade pull request is the proof.
   number. The one tag shape that would leak in is a bare `X.Y.Z`, so this repository never
   creates one.
 - It proposes tags with as many numbers as the pin (`select_matching_existing_precision`, same
-  file). A pin of `v1.0.0` is offered `v2.0.0`, never the moving `v1` or `v2`. A pin of `v1`
-  would be offered only a `v2`, which is one more reason apps pin all three numbers.
+  file). A pin of `v1.0.0` is offered `v2.0.0`, not the moving `v1`. A shorter tag is offered
+  in one case only: the app already pins the highest three-number tag, and a shorter tag of a
+  higher version exists, such as a moving `v3` with no `v3.0.0` yet (`latest_version_tag` in
+  `github_actions/lib/dependabot/github_actions/package/package_details_fetcher.rb`; read, not
+  run). That cannot arise while this repository creates no new moving tag. A pin of `v1` would
+  be offered only a `v2`, which is one more reason apps pin all three numbers.
+- The version it picked is then held back while its tag is in cooldown (`cooldown_filter` in
+  `github_actions/lib/dependabot/github_actions/update_checker/latest_version_finder.rb`). A job
+  with no cooldown setting gets one of 3 days (`DEFAULT_COOLDOWN_DAYS` in
+  `updater/lib/dependabot/job.rb`). The date that counts is the git tag's own: for an annotated
+  tag, when the tag was made. A GitHub release's date plays no part. An earlier reading of the
+  source missed these two files, and this section then said a new version is offered with no
+  wait.
 - GitHub's documentation says Dependabot updates actions referenced "using the GitHub repository
   syntax", and that it supports public and private repositories. This repository is public, so
   an app repo needs no extra access for Dependabot to read its tags.
