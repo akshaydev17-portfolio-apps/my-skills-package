@@ -2,7 +2,7 @@
 # Inputs reach the tool as environment variables, never as text in the shell line.
 # The job needs Node 20 or newer on its PATH.
 name: portfolio-app migrate
-description: "Apply pending D1 migrations: restore point, apply, foreign-key check, row counts. In preprod a pending migration first refreshes the database from prod, as the seed action does: other people's email addresses in the columns of preprod/contact-columns.json are replaced with placeholders."
+description: "Apply pending D1 migrations: restore point, apply, foreign-key check, row counts. In preprod a pending migration first refreshes the database from prod, as the seed action does: other people's email addresses in the columns of preprod/contact-columns.json are replaced with placeholders, the whole value of a contact column and the addresses inside a free-text column, and every other column is scanned for an email address, after the seed and again after the migrations."
 inputs:
   env:
     description: "preprod or production."
@@ -21,7 +21,7 @@ inputs:
     description: "The Cloudflare account id (the environment's CLOUDFLARE_ACCOUNT_ID secret)."
     required: true
   preprod-owner-email:
-    description: "The owner's own email address (the preprod environment's PREPROD_OWNER_EMAIL secret): the one address a pre-prod copy keeps. Needed for preprod when preprod/contact-columns.json declares a column; not read for production."
+    description: "The owner's own email address (the preprod environment's PREPROD_OWNER_EMAIL secret): the one address a pre-prod copy keeps. Needed for preprod when preprod/contact-columns.json declares a column, contact or free text; not read for production."
     required: false
 runs:
   using: composite

@@ -102,10 +102,10 @@ pre-prod (preprod.<domain>, every app behind one sign-in app; the README has the
       An app's pre-prod twins: D1 <db>-preprod (its id written into env.preprod), R2
       <bucket>-preprod, the GitHub "preprod" environment with the deploy credentials and the
       service token, and the Worker secrets listed in preprod/secrets.json. For an app that
-      declares contact columns it sets the secret PREPROD_OWNER_EMAIL from the config. It also
-      restricts the GitHub environments "preprod" and "production" to jobs from the main
-      branch. No Access app is created: the whole-host one must exist. --access-vars sets
-      ACCESS_AUD and ACCESS_TEAM_DOMAIN in "preprod" only.
+      declares a column, contact or free text, it sets the secret PREPROD_OWNER_EMAIL from
+      the config. It also restricts the GitHub environments "preprod" and "production" to jobs
+      from the main branch. No Access app is created: the whole-host one must exist.
+      --access-vars sets ACCESS_AUD and ACCESS_TEAM_DOMAIN in "preprod" only.
   portfolio-app check-env [--domain <host>] [--clone <dir>] [--wrangler <path>…] [--path /<prefix>…]
                           [--allow-cron "<expr>"…] [--allowed-destination <email>…]
                           [--repo <owner/name>] [--files-only]
@@ -113,7 +113,8 @@ pre-prod (preprod.<domain>, every app behind one sign-in app; the README has the
       Cloudflare token. --path names the live route prefixes of a Worker whose routes are
       attached outside its config. --allow-cron names a cron that runs in pre-prod too.
       It also refuses a repo with a database and no preprod/contact-columns.json entry for
-      it: the columns that store a person's email address, or an empty list.
+      it: the columns that store a person's email address, whole or in free text, or an
+      empty list.
       With --repo it also asks GitHub (through gh) whether the environments "preprod" and
       "production" take jobs from the main branch only, and refuses when either does not;
       --files-only skips that. The check-env action names the job's own repo by default.
@@ -126,14 +127,18 @@ pre-prod (preprod.<domain>, every app behind one sign-in app; the README has the
       holds nothing under --path but the --public-path destinations.
   portfolio-app migrate --env <preprod|production> [--clone <dir>] [--wrangler <path>…]
       Applies pending D1 migrations: bookmark, apply, foreign-key check, row counts. In
-      preprod a pending migration first refreshes the database from prod, as seed does, and
-      every column of preprod/contact-columns.json is proved again after it.
+      preprod a pending migration first refreshes the database from prod, as seed does. After
+      it the declared contact columns are proved again, the free-text columns are redacted
+      again and every column but the contact columns is scanned again.
   portfolio-app seed --env preprod [--clone <dir>] [--wrangler <path>…]
-      Replaces each pre-prod database with a copy of prod, replaces other people's email
-      addresses in the columns of preprod/contact-columns.json with user-<id>@preprod.invalid
-      (the owner's stays: PREPROD_OWNER_EMAIL), runs preprod/after-seed.sql and proves it. A
-      declared column prod does not have fails it: migrate is the command for a column a
-      pending migration brings.
+      Replaces each pre-prod database with a copy of prod and clears it of other people's
+      email addresses (the owner's is kept: PREPROD_OWNER_EMAIL). preprod/contact-columns.json
+      names the columns: a contact column's value becomes user-<id>@preprod.invalid, which is
+      proved; an address inside a free-text column becomes redacted@preprod.invalid in place.
+      It runs preprod/after-seed.sql, then scans every column but the contact columns: an
+      email address in a column the file does not name fails the seed, and the database is
+      emptied. A declared contact column prod does not have fails it: migrate is the command
+      for a column a pending migration brings.
   portfolio-app verify-deploy --env <env> --sha <commit> [--clone <dir>] [--wrangler <path>…]
       Exits 0 only when Cloudflare says every Worker of the app is running that commit.
   portfolio-app status --env <env> [--clone <dir>] [--wrangler <path>…]

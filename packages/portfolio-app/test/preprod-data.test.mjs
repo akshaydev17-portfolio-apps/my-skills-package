@@ -52,7 +52,7 @@ function loadDump(sql) {
  * `{ tables: { name: rows }, views: [], migrations: [files] | null }`. `violations` is what
  * `PRAGMA foreign_key_check` answers, or a function of how many times it was asked before.
  */
-function wranglerStub(dbs, { files, failImport = false, failAfterSeed = false, failDropOf = null, failQuery = null, violations = [] } = {}) {
+function wranglerStub(dbs, { files, failImport = false, failAfterSeed = false, failScan = false, failDropOf = null, failQuery = null, violations = [] } = {}) {
   const ran = [];
   let checks = 0;
   const wrangler = (args, opts) => {
@@ -79,6 +79,12 @@ function wranglerStub(dbs, { files, failImport = false, failAfterSeed = false, f
       if (file.endsWith("after-seed.sql")) {
         if (failAfterSeed) return { code: 1, stdout: "", stderr: "✘ [ERROR] no such column: nickname: SQLITE_ERROR" };
         db.afterSeed = readFileSync(file, "utf8");
+        return { code: 0, stdout: lab.executeFile.stdout, stderr: "" };
+      }
+      // The scan's file: one statement for each table, which leaves that table's row of the answer.
+      if (file.endsWith("scan.sql")) {
+        if (failScan) return { code: 1, stdout: "", stderr: "✘ [ERROR] no such column: v: SQLITE_ERROR" };
+        db.scan = [...readFileSync(file, "utf8").matchAll(/^INSERT INTO "_portfolio_app_contact_scan" \(name, part, flags\) SELECT '([^']+)', 0, /gm)].map(([, name]) => name);
         return { code: 0, stdout: lab.executeFile.stdout, stderr: "" };
       }
       // An import that fails may quote the statement it failed on: that is a row of real data.
@@ -110,6 +116,9 @@ function wranglerStub(dbs, { files, failImport = false, failAfterSeed = false, f
         Object.assign(db, { tables: {}, views: [], migrations: null });
         return jsonAnswer([], []);
       }
+      // Every table of the stub has the one column `v`, and none of its rows holds an address.
+      if (/^PRAGMA table_xinfo\(/.test(sql)) return jsonAnswer(...sql.split("; ").map(() => [{ cid: 0, name: "v", type: "", notnull: 0, dflt_value: null, pk: 0, hidden: 0 }]));
+      if (sql === 'SELECT name, part, flags FROM "_portfolio_app_contact_scan"; DROP TABLE "_portfolio_app_contact_scan"') return jsonAnswer((db.scan ?? []).map((name) => ({ name, part: 0, flags: "0" })), []);
       if (sql === "PRAGMA foreign_key_check") return jsonAnswer(typeof violations === "function" ? violations(checks++) : violations);
     }
     return { code: 1, stdout: "", stderr: `unexpected wrangler call: ${args.join(" ")}` };
@@ -327,8 +336,15 @@ test("seed replaces the twin with a copy of prod, runs after-seed.sql, prints co
   const r = await cli(sc, ["seed", "--env", "preprod"]);
   assert.equal(r.code, 0, r.out);
   const twin = "demo-preprod [env preprod]";
-  assert.deepEqual(d1(sc.ran), ["export demo", `sql ${twin}`, `sql ${twin}`, `file ${twin}`, `sql ${twin}`, `sql ${twin}`, `sql ${twin}`, `file ${twin}`, `sql ${twin}`, `sql ${twin}`]);
+  assert.deepEqual(d1(sc.ran), ["export demo", `sql ${twin}`, `sql ${twin}`, `file ${twin}`, `sql ${twin}`, `sql ${twin}`, `sql ${twin}`, `file ${twin}`, `sql ${twin}`, `sql ${twin}`,
+    `file ${twin}`, `sql ${twin}`, `sql ${twin}`, `sql ${twin}`], "after after-seed.sql comes the scan (the tables, their columns, the scan's file, its answer), then the counts to print");
   const sqlOf = (call) => call.args[call.args.indexOf("--command") + 1];
+  const fileOf = (call) => call.args[call.args.indexOf("--file") + 1];
+  assert.equal(sqlOf(sc.ran[9]), 'PRAGMA table_xinfo("d1_migrations"); PRAGMA table_xinfo("people")', "every table the copy has, and no view");
+  assert.ok(fileOf(sc.ran[10]).endsWith("scan.sql") && !existsSync(fileOf(sc.ran[10])) && !fileOf(sc.ran[10]).startsWith(sc.cloneDir), "the scan's file is outside the checkout and is deleted");
+  assert.deepEqual(sc.dbs["demo-preprod"].scan, ["d1_migrations", "people"], "one statement for each table: its rows are read once");
+  assert.equal(sqlOf(sc.ran[11]), 'SELECT name, part, flags FROM "_portfolio_app_contact_scan"; DROP TABLE "_portfolio_app_contact_scan"', "the answer is read and its table dropped");
+  assert.match(r.out, /^  contact columns: none declared for "demo" in preprod\/contact-columns\.json\n  contact columns: every other column scanned: no email address found but the owner's and placeholders$/m);
   assert.equal(sqlOf(sc.ran[2]), 'PRAGMA defer_foreign_keys = on; DROP TABLE IF EXISTS "old"; DROP VIEW IF EXISTS "old_view"');
   assert.equal(sqlOf(sc.ran[5]), countSql(["d1_migrations", "people"]), "the copy is counted");
   assert.equal(sqlOf(sc.ran[6]), "PRAGMA foreign_key_check", "and checked, before after-seed.sql changes it");
@@ -355,6 +371,37 @@ test("when the import fails, only its reason is shown, not the row it quotes ove
   ].join("\n"));
   assert.ok(!r.out.includes(ROW) && !r.out.includes(DEPLOY_TOKEN) && !r.out.includes(ACCOUNT));
   assert.ok(!existsSync(sc.ran[0].args[sc.ran[0].args.indexOf("--output") + 1]));
+});
+
+test("when the scan for addresses cannot run or does not answer for every table, the seed fails and the twin is emptied", async () => {
+  const failed = scene({ stub: { failScan: true } });
+  const r = await cli(failed, ["seed", "--env", "preprod"]);
+  assert.equal(r.code, 1);
+  assert.equal(r.out, [
+    'portfolio-app: scanning the columns of "demo-preprod" for email addresses failed (exit 1); "demo-preprod" was emptied again, so it holds no uncleared copy of prod',
+    "  wrangler's reason:",
+    "    [ERROR] no such column: v: SQLITE_ERROR",
+  ].join("\n"));
+  assert.deepEqual(failed.dbs["demo-preprod"].tables, {});
+
+  // An answer that lacks a table is not read as "no address there".
+  const silent = scene();
+  const real = silent.world.local.wrangler;
+  silent.world.local.wrangler = (args, opts) => {
+    const res = real(args, opts);
+    if (args.includes("--file") && args[args.indexOf("--file") + 1].endsWith("scan.sql")) silent.dbs["demo-preprod"].scan.pop();
+    return res;
+  };
+  const short = await cli(silent, ["seed", "--env", "preprod"]);
+  assert.equal(short.code, 1);
+  assert.match(short.out, /the scan of "demo-preprod" for email addresses did not answer for every table and column; "demo-preprod" was emptied again/);
+  assert.deepEqual(silent.dbs["demo-preprod"].tables, {});
+
+  const unreadable = scene({ stub: { failQuery: /^PRAGMA table_xinfo/ } });
+  const refused = await cli(unreadable, ["seed", "--env", "preprod"]);
+  assert.equal(refused.code, 1);
+  assert.match(refused.out, /wrangler d1 execute on "demo-preprod" failed \(wrangler's output is withheld[^\n]*; "demo-preprod" was emptied again/);
+  assert.doesNotMatch(refused.out, /D1 says no/);
 });
 
 test("when a failed import gives no reason that can be recognised, nothing of wrangler's output is shown", async () => {
