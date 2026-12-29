@@ -1,0 +1,266 @@
+// `release-tag`: the tag vX.Y.Z of a release, on the app's repository, at the released commit.
+//
+// The tool is run through `main` against the fake account (what live runs, the two release
+// records), and its git commands for tags go to a real git: a clone whose "origin" is a bare
+// repository in a temporary directory, so a push here reaches nothing but that directory. The
+// origin refuses every change to a tag that exists and every deletion of one, by an `update`
+// hook, as a GitHub ruleset with the rules "update" and "deletion" does; creating a tag is
+// allowed. That hook is a stand-in: no test here talks to GitHub.
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { chmodSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { main } from "../skills/portfolio-app/scripts/portfolio-app.mjs";
+import { worker, workerVersion } from "./preprod-helpers.mjs";
+import { DECLARED, LIVE_STORE, REPO, cli, flagsJson, flagsWorld, isWrite, stored, wranglerText, writeConfig } from "./flags-helpers.mjs";
+
+const IDENTITY = { GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.invalid" };
+const ENV = { ...process.env, ...IDENTITY, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null" };
+const realGit = (args) => {
+  const r = spawnSync("git", args, { env: ENV, encoding: "utf8" });
+  return { code: r.status ?? 1, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
+};
+const git = (cwd, ...args) => {
+  const r = realGit(["-C", cwd, ...args]);
+  assert.equal(r.code, 0, `git ${args.join(" ")}: ${r.stderr}`);
+  return r.stdout.trim();
+};
+
+/** The hook that stands in for the ruleset: a tag that exists is neither moved nor deleted. */
+const LOCK_TAGS = `#!/bin/sh
+case "$1" in refs/tags/*) ;; *) exit 0 ;; esac
+[ "$2" = "0000000000000000000000000000000000000000" ] && exit 0
+echo "ruleset: $1 cannot be updated or deleted" >&2
+exit 1
+`;
+
+/** A bare origin and a clone of it holding an app: main is first <- second <- third, and `side` leaves main at first. */
+function repository() {
+  const root = mkdtempSync(join(tmpdir(), "release-tag-"));
+  const origin = join(root, "origin.git");
+  const clone = join(root, "clone");
+  git(root, "init", "--quiet", "--bare", "--initial-branch=main", origin);
+  writeFileSync(join(origin, "hooks", "update"), LOCK_TAGS);
+  chmodSync(join(origin, "hooks", "update"), 0o755);
+  git(root, "clone", "--quiet", origin, clone);
+  git(clone, "checkout", "--quiet", "-b", "main");
+  const commit = (name) => {
+    writeFileSync(join(clone, "wrangler.jsonc"), wranglerText());
+    writeFileSync(join(clone, "file.txt"), `${name}\n`);
+    git(clone, "add", "wrangler.jsonc", "file.txt");
+    git(clone, "commit", "--quiet", "-m", name);
+    return git(clone, "rev-parse", "HEAD");
+  };
+  const first = commit("first");
+  const second = commit("second");
+  const third = commit("third");
+  git(clone, "checkout", "--quiet", "-b", "side", first);
+  const side = commit("side");
+  git(clone, "checkout", "--quiet", "main");
+  git(clone, "push", "--quiet", "origin", "main", "side");
+  return { origin, clone, first, second, third, side };
+}
+
+/** The tags of the bare origin, each with the commit it names. */
+function originTags(repo) {
+  const out = {};
+  for (const name of git(repo.origin, "tag", "--list").split("\n").filter(Boolean)) out[name] = git(repo.origin, "rev-parse", `${name}^{commit}`);
+  return out;
+}
+
+// The git commands of the tag step go to the real git; everything else stays with the stubs.
+const TAG_GIT = ["for-each-ref", "ls-remote", "merge-base", "tag", "push"];
+const wrapRun = (run) => (cmd, args, opts) => (cmd === "git" && TAG_GIT.some((word) => args.includes(word)) ? realGit(args) : run(cmd, args, opts));
+const tool = (world, repo, argv, opts = {}) => cli(main, world, [...argv, "--repo", REPO, "--clone", repo.clone, "--config", writeConfig()], { wrapRun, ...opts });
+const tag = (world, repo, sha, version, extra = ["--apply"]) => tool(world, repo, ["release-tag", "--sha", sha, "--version", version, ...extra], { env: IDENTITY });
+
+/** An app whose live and pre-prod both run `sha`. */
+function appOn(sha) {
+  const world = flagsWorld();
+  runs(world, "production", sha);
+  runs(world, "preprod", sha);
+  return world;
+}
+function runs(world, environment, sha) {
+  world.local.commits[sha] = flagsJson(DECLARED);
+  world.site.workers[environment === "production" ? "demo" : "demo-preprod"] = worker([workerVersion(`v-${sha.slice(0, 7)}-${environment}`, sha)]);
+}
+const record = async (world, repo, environment, sha, version, extra = []) => {
+  const r = await tool(world, repo, ["flags", "release", "--env", environment, "--sha", sha, "--version", version, "--by", "first-mate", ...(environment === "production" ? ["--word", "release it"] : []), ...extra]);
+  assert.equal(r.code, 0, r.out);
+};
+
+test("release-tag creates the tag at the released commit once pre-prod has recorded the version, and only with --apply", async () => {
+  const repo = repository();
+  const world = appOn(repo.third);
+  await record(world, repo, "preprod", repo.third, "v1.0.0", ["--note", "Added a release notes page."]);
+  const stores = JSON.stringify(world.site.kv.values);
+
+  const planned = await tag(world, repo, repo.third, "v1.0.0", []);
+  assert.equal(planned.code, 0, planned.out);
+  assert.match(planned.out, /plan only; nothing changes without --apply/);
+  assert.match(planned.out, new RegExp(`✓ live is running ${repo.third}`));
+  assert.match(planned.out, /✓ recorded as v1\.0\.0 in pre-prod$/m);
+  assert.match(planned.out, new RegExp(`\\+ create the tag v1\\.0\\.0 at ${repo.third} and push it to origin`));
+  assert.deepEqual(originTags(repo), {});
+  assert.equal(git(repo.clone, "tag", "--list"), "", "no tag was made in the clone either");
+
+  const done = await tag(world, repo, repo.third, "v1.0.0");
+  assert.equal(done.code, 0, done.out);
+  assert.match(done.out, new RegExp(`created the tag v1\\.0\\.0 at ${repo.third}$`));
+  assert.deepEqual(originTags(repo), { "v1.0.0": repo.third });
+  assert.equal(git(repo.origin, "cat-file", "-t", "v1.0.0"), "tag", "an annotated tag");
+  assert.equal(git(repo.origin, "tag", "--list", "--format=%(contents:subject)", "v1.0.0"), "demo v1.0.0");
+  assert.equal(JSON.stringify(world.site.kv.values), stores, "the step reads the stores and writes nothing to them");
+  assert.deepEqual(done.http.calls.filter(isWrite), []);
+
+  // Live records it afterwards, under the same version: the tag and both records agree.
+  await record(world, repo, "production", repo.third, "v1.0.0", ["--note", "Added a release notes page."]);
+  assert.equal(stored(world, LIVE_STORE, "releases").releases[0].version, "v1.0.0");
+  const again = await tag(world, repo, repo.third, "v1.0.0");
+  assert.equal(again.code, 0, again.out);
+  assert.match(again.out, /✓ recorded as v1\.0\.0 in live and in pre-prod$/m);
+});
+
+test("release-tag from the fleet's machine, after live alone recorded the version, creates the tag", async () => {
+  const repo = repository();
+  const world = appOn(repo.third);
+  await record(world, repo, "production", repo.third, "v1.0.0", ["--note", "Added a release notes page."]);
+  const done = await tag(world, repo, repo.third, "v1.0.0");
+  assert.equal(done.code, 0, done.out);
+  assert.match(done.out, /✓ recorded as v1\.0\.0 in live$/m);
+  assert.deepEqual(originTags(repo), { "v1.0.0": repo.third });
+});
+
+test("release-tag run again for the same commit leaves the tag as it is and passes", async () => {
+  const repo = repository();
+  const world = appOn(repo.third);
+  await record(world, repo, "preprod", repo.third, "v1.0.0");
+  assert.equal((await tag(world, repo, repo.third, "v1.0.0")).code, 0);
+  const object = git(repo.origin, "rev-parse", "v1.0.0");
+  const again = await tag(world, repo, repo.third, "v1.0.0");
+  assert.equal(again.code, 0, again.out);
+  assert.match(again.out, new RegExp(`✓ the tag v1\\.0\\.0 already names ${repo.third}; nothing to create`));
+  assert.doesNotMatch(again.out, /created the tag/);
+  assert.equal(git(repo.origin, "rev-parse", "v1.0.0"), object, "the same tag object: it was not made again");
+});
+
+test("release-tag refuses a version that is not the recorded one, and one no record holds", async () => {
+  const repo = repository();
+  const world = appOn(repo.third);
+  const none = await tag(world, repo, repo.third, "v1.0.0");
+  assert.equal(none.code, 1, none.out);
+  assert.match(none.out, new RegExp(`✗ no release record holds ${repo.third} as v1\\.0\\.0\\. Record the version first, on pre-prod, .*flags release --env preprod --sha ${repo.third} --version v1\\.0\\.0`));
+  assert.match(none.out, /no tag was created — refusing/);
+
+  await record(world, repo, "preprod", repo.third, "v1.0.0");
+  const other = await tag(world, repo, repo.third, "v1.1.0");
+  assert.equal(other.code, 1, other.out);
+  assert.match(other.out, new RegExp(`✗ pre-prod's release record holds ${repo.third} as v1\\.0\\.0, not v1\\.1\\.0`));
+  assert.deepEqual(originTags(repo), {});
+  assert.equal(git(repo.clone, "tag", "--list"), "");
+
+  for (const bad of ["1.0.0", "v1.0", "v1.0.0-rc.1"]) {
+    const r = await tag(world, repo, repo.third, bad);
+    assert.equal(r.code, 2, bad);
+    assert.match(r.out, /--version must be v and three numbers/);
+  }
+  const missing = await tool(world, repo, ["release-tag", "--sha", repo.third, "--apply"]);
+  assert.equal(missing.code, 2);
+  assert.match(missing.out, /release-tag needs --version vX\.Y\.Z/);
+});
+
+test("release-tag refuses a version live's record could not take, though pre-prod recorded it", async () => {
+  const repo = repository();
+  const world = appOn(repo.second);
+  await record(world, repo, "production", repo.second, "v2.0.0");
+  // Pre-prod's store is its own, and holds a lower version for the next commit.
+  runs(world, "preprod", repo.third);
+  runs(world, "production", repo.third);
+  await record(world, repo, "preprod", repo.third, "v1.5.0");
+  const r = await tag(world, repo, repo.third, "v1.5.0");
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /✗ v1\.5\.0 is not higher than v2\.0\.0, the last version recorded in live: .*, so live could not record this release under it/);
+  assert.deepEqual(originTags(repo), {});
+});
+
+test("release-tag refuses until live runs the commit, and a commit that is not on main", async () => {
+  const repo = repository();
+  const world = appOn(repo.third);
+  await record(world, repo, "preprod", repo.third, "v1.0.0");
+  runs(world, "production", repo.second);
+  const early = await tag(world, repo, repo.third, "v1.0.0");
+  assert.equal(early.code, 1, early.out);
+  assert.match(early.out, new RegExp(`✗ live is not running ${repo.third}: it is running ${repo.second}\\. A release is tagged after it has finished\\.`));
+
+  const off = appOn(repo.side);
+  await record(off, repo, "preprod", repo.side, "v1.0.0");
+  const side = await tag(off, repo, repo.side, "v1.0.0");
+  assert.equal(side.code, 1, side.out);
+  assert.match(side.out, new RegExp(`✗ ${repo.side} is not a commit of main`));
+  assert.deepEqual(originTags(repo), {});
+});
+
+test("a tag that exists on another commit is refused and stays where it is, also when only the remote has it", async () => {
+  const repo = repository();
+  const world = appOn(repo.second);
+  await record(world, repo, "preprod", repo.second, "v1.0.0");
+  assert.equal((await tag(world, repo, repo.second, "v1.0.0")).code, 0);
+
+  // Another app state that would have v1.0.0 on the next commit: its records say so, the tag does not move.
+  const later = appOn(repo.third);
+  await record(later, repo, "preprod", repo.third, "v1.0.0");
+  git(repo.clone, "tag", "-d", "v1.0.0");
+  const moved = await tag(later, repo, repo.third, "v1.0.0");
+  assert.equal(moved.code, 1, moved.out);
+  assert.match(moved.out, new RegExp(`✗ the tag v1\\.0\\.0 already exists, at ${repo.second}\\. A version's tag is never moved or used again`));
+  assert.deepEqual(originTags(repo), { "v1.0.0": repo.second });
+  assert.equal(git(repo.clone, "tag", "--list"), "", "and none was made in the clone");
+});
+
+test("a tag that exists in the clone alone is not pushed and not replaced", async () => {
+  const repo = repository();
+  const world = appOn(repo.third);
+  await record(world, repo, "preprod", repo.third, "v1.0.0");
+  git(repo.clone, "tag", "v1.0.0", repo.third);
+  const r = await tag(world, repo, repo.third, "v1.0.0");
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /✗ the tag v1\.0\.0 exists in the clone at .*, and not on origin: this step did not make it and will not push or replace it/);
+  assert.deepEqual(originTags(repo), {});
+});
+
+test("the origin of these tests refuses a moved and a deleted tag, as the ruleset does, and the step needs neither", async () => {
+  const repo = repository();
+  const world = appOn(repo.second);
+  await record(world, repo, "preprod", repo.second, "v1.0.0");
+  assert.equal((await tag(world, repo, repo.second, "v1.0.0")).code, 0, "creating a tag is allowed");
+  const force = realGit(["-C", repo.clone, "push", "--force", "origin", `${repo.third}:refs/tags/v1.0.0`]);
+  assert.notEqual(force.code, 0);
+  assert.match(force.stderr, /cannot be updated or deleted/);
+  const remove = realGit(["-C", repo.clone, "push", "origin", ":refs/tags/v1.0.0"]);
+  assert.notEqual(remove.code, 0);
+  assert.deepEqual(originTags(repo), { "v1.0.0": repo.second });
+  // The next release, tagged under the same lock.
+  runs(world, "preprod", repo.third);
+  runs(world, "production", repo.third);
+  await record(world, repo, "preprod", repo.third, "v1.1.0");
+  const next = await tag(world, repo, repo.third, "v1.1.0");
+  assert.equal(next.code, 0, next.out);
+  assert.deepEqual(originTags(repo), { "v1.0.0": repo.second, "v1.1.0": repo.third });
+});
+
+test("a push the remote refuses leaves no tag behind in the clone, and the step fails", async () => {
+  const repo = repository();
+  const world = appOn(repo.third);
+  await record(world, repo, "preprod", repo.third, "v1.0.0");
+  // The remote takes no tag at all, as when the job's token may not write.
+  writeFileSync(join(repo.origin, "hooks", "update"), "#!/bin/sh\necho 'remote: permission denied' >&2\nexit 1\n");
+  const r = await tag(world, repo, repo.third, "v1.0.0");
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /the push of v1\.0\.0 was refused, and nothing was changed/);
+  assert.deepEqual(originTags(repo), {});
+  assert.equal(git(repo.clone, "tag", "--list"), "");
+});

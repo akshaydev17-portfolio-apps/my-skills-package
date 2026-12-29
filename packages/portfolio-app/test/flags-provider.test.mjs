@@ -12,9 +12,9 @@ import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { CACHE_TTL_SECONDS, NOTES_KEY, STATE_KEY, createFlagsProvider, publicReleaseNotes, resolveFlags } from "../skills/portfolio-app/reader/flags-provider.mjs";
+import { CACHE_TTL_SECONDS, NOTES_KEY, STATE_KEY, VERSION, createFlagsProvider, longDate, publicReleaseNotes, releaseNoteBlocks, resolveFlags } from "../skills/portfolio-app/reader/flags-provider.mjs";
 import { nextNotes, nextState } from "../skills/portfolio-app/scripts/lib/flags.mjs";
-import { emptyRecord, goLive } from "../skills/portfolio-app/scripts/lib/release-record.mjs";
+import { VERSION as RECORD_VERSION, emptyRecord, goLive } from "../skills/portfolio-app/scripts/lib/release-record.mjs";
 import { parseFlagsFile } from "../skills/portfolio-app/scripts/lib/flags-file.mjs";
 import { DECLARED, flagsJson } from "./flags-helpers.mjs";
 
@@ -192,6 +192,73 @@ test("after a rollback to a build that still declares the switch, the switch dec
   assert.equal((await provider(store).releaseNotes()).entries.length, 1);
 });
 
+test("the blocks of a page: one for each version, highest first, headed \"vX.Y.Z · D Month YYYY\"; the old days among them; what came before versions last", () => {
+  const notes = { updated: "2027-02-02T09:00:00Z", entries: [
+    { version: "v1.9.0", date: "2027-01-14", note: "Nine." },
+    { date: "2027-01-20", note: "A day after 1.9.0 and before 1.10.0." },
+    { version: "v1.10.0", date: "2027-02-02", note: "Ten, first line." },
+    { date: "2026-12-05", note: "An old day." },
+    { version: "v1.10.0", date: "2027-02-02", note: "Ten, second line." },
+    { date: "2027-01-20", note: "The same day, second line." },
+    { version: "v1.0.0", date: "2026-12-30", note: "One." },
+  ], before: { version: "v1.0.0", notes: ["First of all.", "Then this."] } };
+  assert.deepEqual(releaseNoteBlocks(notes), [
+    { kind: "version", heading: "v1.10.0 · 2 February 2027", version: "v1.10.0", date: "2027-02-02", notes: ["Ten, first line.", "Ten, second line."] },
+    { kind: "date", heading: "20 January 2027", version: null, date: "2027-01-20", notes: ["A day after 1.9.0 and before 1.10.0.", "The same day, second line."] },
+    { kind: "version", heading: "v1.9.0 · 14 January 2027", version: "v1.9.0", date: "2027-01-14", notes: ["Nine."] },
+    { kind: "version", heading: "v1.0.0 · 30 December 2026", version: "v1.0.0", date: "2026-12-30", notes: ["One."] },
+    { kind: "date", heading: "5 December 2026", version: null, date: "2026-12-05", notes: ["An old day."] },
+    { kind: "before", heading: "Before v1.0.0", version: "v1.0.0", date: null, notes: ["First of all.", "Then this."] },
+  ]);
+  // The heading's separator is one middle dot with a space on each side, and the day has no leading zero.
+  assert.equal(releaseNoteBlocks({ entries: [{ version: "v2.0.0", date: "2027-03-05", note: "x" }] })[0].heading, "v2.0.0 \u00b7 5 March 2027");
+  assert.equal(longDate("2026-12-30"), "30 December 2026");
+  assert.equal(longDate("2026-13-30"), "2026-13-30", "a text that is not a day is left as it is");
+  // A version released on the same day as an old dated line comes first.
+  assert.deepEqual(releaseNoteBlocks({ entries: [{ date: "2026-12-30", note: "old" }, { version: "v1.0.0", date: "2026-12-30", note: "new" }] }).map((b) => b.heading), ["v1.0.0 · 30 December 2026", "30 December 2026"]);
+  // Nothing, and nothing readable, gives no block; a bad line is left out, never shown as something else.
+  for (const none of [null, undefined, "junk", {}, { entries: "x" }, { entries: [] }, { entries: [{ note: "", date: "2027-01-01" }, { note: "no date" }, null] }]) assert.deepEqual(releaseNoteBlocks(none), []);
+  assert.deepEqual(releaseNoteBlocks({ entries: [], before: { version: "1.0.0", notes: ["x"] } }), [], "a block before no true version has no heading, so it is not a block");
+  assert.deepEqual(releaseNoteBlocks({ entries: [], before: { version: "v1.0.0", notes: ["", 7, null] } }), []);
+  assert.deepEqual(releaseNoteBlocks({ entries: [{ version: "latest", date: "2027-01-01", note: "x" }] }), [{ kind: "date", heading: "1 January 2027", version: null, date: "2027-01-01", notes: ["x"] }], "a version that is not one is not a heading");
+});
+
+test("the provider serves a version's lines with that version and its day, the old lines with their own, and the lines from before versions only under a true version", async () => {
+  const state = stateOf("mp-attendance");
+  const doc = { version: 1, updated: "2027-01-14T09:00:00Z", entries: [
+    { date: "2027-01-20", kind: "feature", flag: "mp-attendance", note: "MP pages now show attendance figures.", version: "v1.1.0", released: "2027-01-14" },
+    { date: "2027-01-15", kind: "change", note: "A line added a day after the version.", commit: "b".repeat(40), version: "v1.1.0", released: "2027-01-14" },
+    { date: "2027-01-14", kind: "feature", flag: "bill-search", note: "Bill lists can be searched.", version: "v1.1.0", released: "2027-01-14" },
+    { date: "2026-12-30", kind: "change", note: "The first version.", commit: "a".repeat(40), version: "v1.0.0", released: "2026-12-30" },
+    { date: "2026-12-20", kind: "change", note: "From before versions, dated.", commit: "9".repeat(40) },
+  ], before: { version: "v1.0.0", notes: ["What came before."] } };
+  const store = fakeStore({ [STATE_KEY]: state, [NOTES_KEY]: doc });
+  const p = provider(store);
+  const notes = await p.releaseNotes();
+  assert.deepEqual(notes, { entries: [
+    { version: "v1.1.0", date: "2027-01-14", note: "MP pages now show attendance figures." },
+    { version: "v1.1.0", date: "2027-01-14", note: "A line added a day after the version." },
+    { version: "v1.0.0", date: "2026-12-30", note: "The first version." },
+    { date: "2026-12-20", note: "From before versions, dated." },
+  ], before: { version: "v1.0.0", notes: ["What came before."] }, updated: "2027-01-14T09:00:00Z" });
+  assert.ok(!JSON.stringify(notes).includes("Bill lists"), "a switch that is off has no line under a version either");
+  assert.deepEqual((await p.releaseNoteBlocks()).map((b) => [b.heading, b.notes.length]), [["v1.1.0 · 14 January 2027", 2], ["v1.0.0 · 30 December 2026", 1], ["20 December 2026", 1], ["Before v1.0.0", 1]]);
+  assert.deepEqual(await p.releaseNoteBlocks(), releaseNoteBlocks(notes), "the provider's blocks are the shared function's");
+
+  // A document changed by hand: no version, a version that is not one, or lines that are not text.
+  for (const before of [{ notes: ["What came before."] }, { version: null, notes: ["What came before."] }, { version: "v1", notes: ["What came before."] }, { version: "v1.0.0", notes: "What came before." }, { version: "v1.0.0", notes: [""] }, ["What came before."]]) {
+    store.values[NOTES_KEY] = { ...doc, before };
+    const served = await p.releaseNotes();
+    assert.equal("before" in served, false, JSON.stringify(before));
+    assert.ok(!JSON.stringify(await p.releaseNoteBlocks()).includes("What came before."));
+  }
+  // A line whose version is not one, or that lacks the version's day, is served under its own day.
+  store.values[NOTES_KEY] = { ...doc, entries: [{ date: "2027-01-15", kind: "change", note: "x", version: "next", released: "2027-01-14" }, { date: "2027-01-16", kind: "change", note: "y", version: "v1.1.0" }] };
+  assert.deepEqual((await p.releaseNotes()).entries, [{ date: "2027-01-15", note: "x" }, { date: "2027-01-16", note: "y" }]);
+  // The reader and the tool read a version the same way.
+  assert.equal(VERSION.source, RECORD_VERSION.source);
+});
+
 test("the reader works alone, with no import and nothing of Node, so an app can copy it as it is", () => {
   // Evaluated as a module in an empty global, where any import is refused.
   const script = `
@@ -204,11 +271,11 @@ test("the reader works alone, with no import and nothing of Node, so an app can 
     await module.evaluate();
     const values = { state: { flags: { x: { on: true } } }, "release-notes": { entries: [{ kind: "feature", flag: "x", date: "2027-01-20", note: "X is here." }] } };
     const provider = module.namespace.createFlagsProvider({ declared: { flags: { x: { depends_on: [] } } }, store: { get: async (key) => values[key] } });
-    console.log(JSON.stringify([(await provider.resolveBooleanEvaluation("x", false)).value, (await provider.releaseNotes()).entries]));`;
+    console.log(JSON.stringify([(await provider.resolveBooleanEvaluation("x", false)).value, (await provider.releaseNotes()).entries, (await provider.releaseNoteBlocks()).map((b) => b.heading)]));`;
   const reader = fileURLToPath(new URL("../skills/portfolio-app/reader/flags-provider.mjs", import.meta.url));
   const ran = spawnSync(process.execPath, ["--experimental-vm-modules", "--input-type=module", "-e", script, reader], { encoding: "utf8" });
   assert.equal(ran.status, 0, ran.stderr);
-  assert.deepEqual(JSON.parse(ran.stdout), [true, [{ date: "2027-01-20", note: "X is here." }]]);
+  assert.deepEqual(JSON.parse(ran.stdout), [true, [{ date: "2027-01-20", note: "X is here." }], ["20 January 2027"]]);
 });
 
 const sdkDir = process.env.OPENFEATURE_SDK_DIR;

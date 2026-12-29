@@ -15,7 +15,7 @@
 //     prints the report the owner is owed.
 //   - A rollback of a broken live release switches off, in the same command, every switch that
 //     was not on when the version it returns to was last live, and prints the same report.
-//   - Every flip, release, rollback, withdrawn note and recorded check writes one log entry that is never changed afterwards.
+//   - Every flip, release, rollback, recorded or withdrawn note and recorded check writes one log entry that is never changed afterwards.
 //   - The tool removes no switch. It lists the candidates; the owner decides.
 
 import { publicReleaseNotes, resolveFlags, retiredOn } from "../../reader/flags-provider.mjs";
@@ -25,7 +25,7 @@ import { bindingsOf } from "./configs.mjs";
 import { checkWith } from "./flags-checks.mjs";
 import { FLAGS_FILE, FLAG_NAME, dependantsOf, dependenciesOf, emptyDeclaration, parseFlagsFile } from "./flags-file.mjs";
 import { FLAGS_BINDING, LOG_PREFIX, NOTES_KEY, RELEASES_KEY, STATE_KEY, listKeys, listStores, permissionError, readKey, storeName, writeKeys } from "./flags-store.mjs";
-import { noteLines } from "./release-record.mjs";
+import { beforeLines, firstVersion, liveVersion, noteLines, servedVersions } from "./release-record.mjs";
 
 /** Days a switch has been on in live before it is listed as a candidate for removal; days off everywhere before the same. */
 export const SETTLED_ON_DAYS = 14;
@@ -130,7 +130,7 @@ export async function runningCommit(cf, workers) {
 
 /**
  * What a request to write must carry, by environment and by what it does: a list of problems.
- * `to` is "on" (a release too), "off", "rolled-back", "withdraw" or "check".
+ * `to` is "on" (a release too), "off", "rolled-back", "withdraw", "before" (lines from before versions) or "check".
  */
 export function flipRequestProblems({ environment, to, word, broken, seen, reason, checked, run, by }) {
   const undoes = to === "off" || to === "rolled-back";
@@ -151,6 +151,7 @@ export function flipRequestProblems({ environment, to, word, broken, seen, reaso
   if (to === "withdraw" && reason === undefined) problems.push(`say why the note is withdrawn: --reason "<why>"`);
   if (environment === PRODUCTION) {
     if (to === "on" && word === undefined) problems.push(`turning a switch on in live needs the owner's words for it: --word "<what the owner said>"`);
+    if (to === "before" && word === undefined) problems.push(`a line on live's release-notes page needs the owner's words for it: --word "<what the owner said>"`);
     if (undoes && word === undefined && broken === undefined) problems.push(`${to === "off" ? "switching off in live" : "recording a rollback of live"} needs the owner's words (--word "<what the owner said>"), or, if it is broken, --broken "<what broke>" --seen <what showed it>`);
   }
   return problems;
@@ -254,7 +255,14 @@ export function nextState(state, changes, { at, entry }) {
  *   - a switch the running commit does not know (after a rollback) keeps its line while it is
  *     stored as on. It is not served meanwhile: see publicReleaseNotes;
  *   - the approved notes for changes that have no switch are the ones the release record
- *     serves: a withdrawn one is not in the document at all.
+ *     serves: a withdrawn one is not in the document at all;
+ *   - the lines from before versions, under `before`, once the record holds a first version to
+ *     head them with. Until then they are in the record and not in this document.
+ * A line is placed under a version by `version` and `released`, the day that version was
+ * recorded. A release's notes are under its version. A feature's line is under the version of
+ * the release recorded as live when the line was written: when its switch was turned on, or
+ * when a release brought it on. It moves to the version now live when the one it was under is
+ * rolled back past. A line with no version is shown under its own date.
  * `declaration` is the flags.json of the commit the environment runs, or null when that could
  * not be read or is not sound: then, of the features, only the lines of switches that are off go.
  * `refresh` re-reads each feature line's words from the declaration (a release does that).
@@ -266,6 +274,7 @@ export function nextNotes(notes, { declaration, state, changes = [], record, at,
   const scratched = new Set((declaration?.retired ?? []).filter((r) => r.settled === "scratched").map((r) => r.name));
   const resolved = resolveFlags(flags, state.flags);
   const changedNames = new Set(changes.filter((c) => !c.by_release).map((c) => c.name));
+  const broughtOn = new Set(changes.filter((c) => c.to === "on").map((c) => c.name));
   const keepsLine = (name) => {
     if (changedNames.has(name) || scratched.has(name)) return false;
     if (resolved.has(name)) return resolved.get(name).on;
@@ -274,18 +283,25 @@ export function nextNotes(notes, { declaration, state, changes = [], record, at,
   const stored = (isObject(notes) && Array.isArray(notes.entries) ? notes.entries : [])
     .filter((e) => isObject(e) && typeof e.note === "string" && typeof e.date === "string" && (e.kind === "change" || (e.kind === "feature" && typeof e.flag === "string")));
 
+  const served = servedVersions(record);
+  const current = liveVersion(record) ?? undefined;
+  /** `line` under `version`, or under its own date when there is none. */
+  const under = ({ version: _was, released: _then, ...line }, version) => (served.has(version) ? { ...line, version, released: served.get(version) } : line);
   const lines = stored.filter((e) => e.kind === "feature" && keepsLine(e.flag))
-    .map((e) => (refresh && flags[e.flag] ? { ...e, note: flags[e.flag].release_note } : e));
+    .map((e) => (refresh && flags[e.flag] ? { ...e, note: flags[e.flag].release_note } : e))
+    .map((e) => under(e, broughtOn.has(e.flag) || (e.version !== undefined && !served.has(e.version)) ? current : e.version));
   const listed = new Set(lines.map((e) => e.flag));
   const features = [...resolved].filter(([name, flag]) => flag.on && !listed.has(name))
-    .map(([name]) => ({ date: typeof state.flags[name].since === "string" ? state.flags[name].since.slice(0, 10) : date, kind: "feature", flag: name, note: flags[name].release_note }));
+    .map(([name]) => under({ date: typeof state.flags[name].since === "string" ? state.flags[name].since.slice(0, 10) : date, kind: "feature", flag: name, note: flags[name].release_note }, current));
   // Newest first; lines of one day keep the order they were written in.
   const entries = [...noteLines(record), ...features, ...lines].map((e, i) => [e, i]).sort(([a, i], [b, j]) => b.date.localeCompare(a.date) || i - j).map(([e]) => e);
-  const changed = !isObject(notes) || JSON.stringify(entries) !== JSON.stringify(stored);
-  return { doc: { version: 1, updated: changed ? at : notes.updated ?? at, entries }, changed };
+  const first = firstVersion(record);
+  const before = first && beforeLines(record).length > 0 ? { version: first, notes: beforeLines(record) } : null;
+  const changed = !isObject(notes) || JSON.stringify([entries, before]) !== JSON.stringify([stored, notes.before ?? null]);
+  return { doc: { version: 1, updated: changed ? at : notes.updated ?? at, entries, ...(before ? { before } : {}) }, changed };
 }
 
-/** What a release-notes page serves from `notes`: `{ entries: [{ date, note }], updated }`, with no switch named. */
+/** What a release-notes page serves from `notes`: `{ entries: [{ version, date, note }], before, updated }`, with no switch named. */
 export function servedNotes(notes, { declaration, state }) {
   const flags = declaration?.flags ?? {};
   return publicReleaseNotes(notes, resolveFlags(flags, state.flags), retiredOn(declaration));
@@ -320,8 +336,9 @@ export const describeChange = (c) => `${c.name}: ${c.from} → ${c.to}${c.becaus
 export function formatEntry(entry) {
   if (entry.unreadable) return [`${entry.id}  (this entry could not be read)`];
   const lines = [`${entry.id}  ${entry.kind}  by ${entry.by}`];
-  if (entry.kind === "release") lines.push(`    released ${entry.released}`);
-  if (entry.kind === "rollback") lines.push(`    rolled back to ${entry.released}${entry.rolled_back_from ? ` from ${entry.rolled_back_from}` : ""}`);
+  const as = entry.release_version ? ` (${entry.release_version})` : "";
+  if (entry.kind === "release") lines.push(`    released ${entry.released}${as}`);
+  if (entry.kind === "rollback") lines.push(`    rolled back to ${entry.released}${as}${entry.rolled_back_from ? ` from ${entry.rolled_back_from}` : ""}`);
   if (entry.kind === "check") {
     lines.push(`    checked ${entry.commit}: "${entry.checked}"${entry.run ? ` (${entry.run})` : ""}`);
     lines.push(`    switches on in pre-prod then: ${(entry.on_after ?? []).join(", ") || "none"}`);
@@ -329,6 +346,7 @@ export function formatEntry(entry) {
   for (const change of entry.changes ?? []) lines.push(`    ${describeChange(change)}`);
   for (const check of entry.checks ?? []) lines.push(`    ${check.flag}: relied on the pre-prod check ${check.entry}`);
   for (const note of entry.notes ?? []) lines.push(`    note: ${note}`);
+  for (const note of entry.before ?? []) lines.push(`    from before the first version: ${note}`);
   for (const note of entry.withdrawn ?? []) lines.push(`    withdrawn note: ${note}`);
   for (const note of entry.restored ?? []) lines.push(`    note served again: ${note}`);
   if (entry.reason) lines.push(`    reason: ${entry.reason}`);
@@ -429,7 +447,7 @@ export function rollbackSwitchOffs(state, then, shown = new Set()) {
  * record and the release notes, in one request. Returns `{ entry, state }`. `declaration` is the
  * running commit's, or null when it could not be read or is not sound. `nextRecord`, given when
  * and by which entry, returns the record after this entry and the notes it withdrew and restored
- * (goLive, withdrawNote). `logged` is what else the entry holds. `owed` marks a rollback whose
+ * (goLive, withdrawNote, addBefore). `logged` is what else the entry holds. `owed` marks a rollback whose
  * report the owner is owed. `also`, given the finished entry, returns further `{ key, value }`
  * pairs for the same request. `withNotes: false` leaves the release notes unread and unwritten
  * (a recorded check changes nothing a page serves).

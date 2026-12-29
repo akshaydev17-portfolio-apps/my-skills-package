@@ -1,0 +1,49 @@
+# `portfolio-app release-tag --apply`, run from this repository's own copy of the tool: no npm install.
+# Inputs reach the tool as environment variables, never as text in the shell line.
+# The job needs Node 20 or newer on its PATH, `contents: write` on its token, and a checkout of
+# the app that holds the released commit, main and the tags (actions/checkout with fetch-depth: 0).
+# It is the last step of the app's release job, after the deploy is verified: it creates one tag
+# and pushes it without force. It never moves or deletes a tag.
+name: portfolio-app release-tag
+description: "Create the tag vX.Y.Z on the app's repository at the released commit, after the release succeeded. Refuses unless live runs the commit, the commit is on main and a release record of the app holds the commit under that version. A tag of that name on another commit is refused, never moved."
+inputs:
+  sha:
+    description: "The full commit sha that was released. Live must be running it."
+    required: true
+  version:
+    description: "The release's version, as vX.Y.Z: the one recorded for this commit with flags release --version."
+    required: true
+  repo:
+    description: "owner/name of the app's repo, which names its switch stores."
+    required: false
+    default: "${{ github.repository }}"
+  clone:
+    description: "The checkout of the app's repo."
+    required: false
+    default: "."
+  wrangler:
+    description: "Worker config paths inside the checkout, one per line. Default: every tracked wrangler.jsonc."
+    required: false
+  cloudflare-api-token:
+    description: "The narrow deploy token (the environment's CLOUDFLARE_API_TOKEN secret). Never the setup token."
+    required: true
+  cloudflare-account-id:
+    description: "The Cloudflare account id (the environment's CLOUDFLARE_ACCOUNT_ID secret)."
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: portfolio-app release-tag
+      shell: bash
+      env:
+        INPUT_SHA: ${{ inputs.sha }}
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_APPLY: "true"
+        INPUT_REPO: ${{ inputs.repo }}
+        INPUT_CLONE: ${{ inputs.clone }}
+        INPUT_WRANGLER: ${{ inputs.wrangler }}
+        CLOUDFLARE_API_TOKEN: ${{ inputs.cloudflare-api-token }}
+        CLOUDFLARE_ACCOUNT_ID: ${{ inputs.cloudflare-account-id }}
+        GIT_COMMITTER_NAME: "github-actions[bot]"
+        GIT_COMMITTER_EMAIL: "41898282+github-actions[bot]@users.noreply.github.com"
+      run: node "$GITHUB_ACTION_PATH/../../packages/portfolio-app/skills/portfolio-app/scripts/portfolio-app.mjs" action release-tag
