@@ -64,8 +64,7 @@ function originTags(repo) {
   return out;
 }
 
-const linear = { head: "c3", isAncestor: (a, b) => Number(a.slice(1)) <= Number(b.slice(1)), onMain: () => true };
-const plan = (over) => planActionsTag({ tags: [], bump: "patch", version: "", commit: "", ...linear, ...over });
+const plan = (over) => planActionsTag({ tags: [], bump: "patch", version: "", commit: "", head: "c3", onMain: () => true, ...over });
 
 test("a fixed tag is v and three numbers; the moving tag and the package tags are not one", () => {
   assert.deepEqual(parseFixed("v2.0.0"), [2, 0, 0]);
@@ -86,7 +85,7 @@ test("the next version is counted from the highest fixed tag, by number, and fro
   assert.equal(plan({ tags, bump: "patch" }).tag, "v1.10.1");
   assert.equal(plan({ tags, bump: "minor" }).tag, "v1.11.0");
   assert.deepEqual(plan({ tags, bump: "major" }), { version: "2.0.0", tag: "v2.0.0", sha: "c3", previous: "v1.10.0" });
-  assert.throws(() => plan({ tags, bump: "" }), /bump must be patch, minor or major/);
+  assert.throws(() => plan({ tags, bump: "" }), /bad bump: ""/);
 });
 
 test("an explicit version overrides the bump, and must be three plain numbers", () => {
@@ -105,25 +104,17 @@ test("the first release names its version: with no fixed tag there is nothing to
 test("a tag that exists is refused, whatever commit was asked for", () => {
   const tags = [{ name: "v2.0.0", sha: "c2" }];
   assert.throws(() => plan({ tags, version: "2.0.0" }), /v2\.0\.0 already exists, at c2\. A fixed tag is never moved/);
-  assert.throws(() => planActionsTag({ tags, bump: "", version: "2.0.0", commit: "a".repeat(40), head: "c3", isAncestor: () => true, onMain: () => true }), /already exists/);
+  assert.throws(() => planActionsTag({ tags, bump: "", version: "2.0.0", commit: "a".repeat(40), head: "c3", onMain: () => true }), /already exists/);
 });
 
 test("a commit is tagged only with a version, by its full sha, and only when it is on main", () => {
   const sha = "a".repeat(40);
-  const base = { tags: [], bump: "patch", head: "c3", isAncestor: () => true, onMain: () => true };
+  const base = { tags: [], bump: "patch", head: "c3", onMain: () => true };
   assert.throws(() => planActionsTag({ ...base, version: "", commit: sha }), /only with an explicit version/);
   assert.throws(() => planActionsTag({ ...base, version: "1.0.0", commit: "39c475e" }), /full 40-character sha/);
   assert.throws(() => planActionsTag({ ...base, version: "1.0.0", commit: "main" }), /full 40-character sha/);
   assert.throws(() => planActionsTag({ ...base, version: "1.0.0", commit: sha, onMain: () => false }), /is not a commit of main/);
   assert.equal(planActionsTag({ ...base, version: "1.0.0", commit: sha }).sha, sha);
-});
-
-test("versions rise along main: a higher version is not put on an older commit, nor a lower one on a newer", () => {
-  const tags = [{ name: "v2.0.0", sha: "c2" }];
-  assert.throws(() => plan({ tags, version: "3.0.0", head: "c1" }), /v3\.0\.0 at c1 would come before the lower v2\.0\.0 at c2/);
-  assert.throws(() => plan({ tags, version: "1.0.0", head: "c3" }), /v1\.0\.0 at c3 would come after the higher v2\.0\.0 at c2/);
-  assert.equal(plan({ tags, version: "1.0.0", head: "c1" }).tag, "v1.0.0");
-  assert.equal(plan({ tags, version: "2.0.1", head: "c2" }).tag, "v2.0.1", "two versions may name one commit");
 });
 
 test("without --push the script prints its plan and changes nothing", () => {
@@ -186,15 +177,11 @@ test("a tag that exists is refused before anything changes, also when only the r
   assert.deepEqual(originTags(repo), before);
 });
 
-test("a commit off main, a short sha and an out-of-order version are refused by the script too", () => {
+test("a commit off main, a short sha and a commit without a version are refused by the script too", () => {
   const repo = repository();
   const before = originTags(repo);
   assert.match(cut(repo, "--version", "1.0.0", "--commit", repo.side, "--push").stderr, /is not a commit of main/);
   assert.match(cut(repo, "--version", "1.0.0", "--commit", repo.second.slice(0, 7), "--push").stderr, /full 40-character sha/);
   assert.match(cut(repo, "--bump", "patch", "--commit", repo.second, "--push").stderr, /only with an explicit version/);
   assert.deepEqual(originTags(repo), before);
-
-  assert.equal(cut(repo, "--version", "2.0.0", "--push").code, 0);
-  assert.match(cut(repo, "--version", "3.0.0", "--commit", repo.second, "--push").stderr, /would come before the lower v2\.0\.0/);
-  assert.deepEqual(Object.keys(originTags(repo)).filter((name) => parseFixed(name)), ["v2.0.0"]);
 });

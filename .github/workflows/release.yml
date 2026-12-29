@@ -207,7 +207,11 @@ jobs:
         run: |
           set -euo pipefail
           conclusion=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$SHA&event=push&branch=main&per_page=1" --jq '.workflow_runs[0].conclusion // "none"')
-          [ "$conclusion" = "success" ] || { echo "::error title=no tag was created::ci for $SHA on main: $conclusion. $TAG is not created."; exit 1; }
+          hint=""
+          if [ "$conclusion" = "none" ]; then
+            hint=" No ci run has finished for this commit. If one is running, wait for it and dispatch again. A chore(release) commit, pushed by this workflow, never gets one: dispatch with version set, and commit set to the full sha of the last commit of main that passed ci."
+          fi
+          [ "$conclusion" = "success" ] || { echo "::error title=no tag was created::ci for $SHA on main: $conclusion. $TAG is not created.$hint"; exit 1; }
           echo "ci passed for $SHA"
 
       - name: Tag

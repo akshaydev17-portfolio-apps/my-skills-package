@@ -114,7 +114,7 @@ The package choice `@akshaydev17/portfolio-app` is unchanged and still releases 
 alone, once its first publish is done.
 
 `version` sets the version instead of counting it, and `commit` (a full sha, with `version`)
-tags a commit of `main` other than its head. Two releases need them:
+tags a commit of `main` other than its head. The first two releases need them:
 
 | What | `package` | `bump` | `version` | `commit` |
 |---|---|---|---|---|
@@ -124,16 +124,30 @@ tags a commit of `main` other than its head. Two releases need them:
 They can be run in either order. While no `vX.Y.Z` tag exists there is nothing to count from,
 so a dispatch with a bump alone is refused: the first one names its version.
 
+**Unverified risk for these two.** GitHub can reject a push made with the workflow's own token
+when it brings in workflow files the token may not write ("refusing to allow a GitHub App to
+create or update workflow without `workflows` permission"). Both commits hold versions of
+`ci.yml` and `release.yml` that differ from those on `main`. Whether GitHub applies this to a
+tag on a commit it already has is not known; no source was found that says. The same workflow
+files are also on the branches `fm/pf-flags-tool` (for `ee6cdf3`) and
+`fm/pf-preprod-tool-seedorder` (for `39c475e`), which may satisfy the check, so cut both
+versions before deleting those branches. A rejected push creates no tag on GitHub.
+
 The workflow refuses, before it creates anything:
 
 - a tag that already exists, on GitHub or in the job's clone, whatever commit was asked for;
 - a `version` that is not three plain numbers (`2.0.0`; not `v2.0.0`, not `2.0.0-rc.1`);
 - a `commit` without a `version`, a `commit` that is not a full sha, and a commit that is not on
   `main`;
-- a version that would put the tags out of order along `main`: a higher version on an older
-  commit, or a lower one on a newer;
-- a commit whose newest `ci` run for its push to `main` did not end in success;
+- a commit whose newest `ci` run for its push to `main` did not end in success, or that has no
+  finished run;
 - a dispatch from a branch other than `main`.
+
+**Right after a package release, a bump alone is refused.** The head of `main` is then the
+`chore(release): …` commit that the `release` job pushed with the workflow's own token, and
+GitHub starts no `ci` run for such a push, so running it again does not help. Dispatch with
+`version` set to the next version, and `commit` set to the full sha of the last commit of `main`
+that passed `ci`.
 
 The push that follows is without force, so if the same tag appeared in between, git refuses it.
 `scripts/actions-tag.mjs` holds these rules and `scripts/test/actions-tag.test.mjs` runs them in

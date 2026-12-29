@@ -37,8 +37,7 @@ That rule had three faults.
 2. **The release workflow cuts it.** A dispatch of `release.yml` with the choice
    `portfolio-app-actions` and `patch`, `minor` or `major` counts the next version from the
    highest existing fixed tag and tags the head of `main`. It refuses a tag that exists, a
-   commit off `main`, a commit `ci` did not pass, and a version out of order. Nobody tags by
-   hand.
+   commit off `main`, and a commit `ci` did not pass. Nobody tags by hand.
 3. **Every app pins the exact version** on every `uses:` line. No app uses a moving tag. A
    moving `v<major>` tag may exist for convenience; the workflow neither creates nor moves one.
 4. **Dependabot proposes upgrades.** Each app repo turns on the `github-actions` updater. A new
