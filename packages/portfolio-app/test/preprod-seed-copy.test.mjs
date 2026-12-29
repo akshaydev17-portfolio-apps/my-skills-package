@@ -1,26 +1,21 @@
 // seed and migrate against a real SQL engine: is the copy the tool loads the database that was
 // exported?
 //
-// wrangler is a stub here too, but one that keeps the pre-prod database in SQLite (node:sqlite,
-// foreign keys enforced, as D1 enforces them) and hands out, as the export of the live
-// database, a dump that wrangler 4.152.0 really wrote for a local database
-// (fixtures/wrangler-d1-dumps.json, which also records what each source database held). So the
-// SQL the tool imports runs for real, and the result is compared with the source.
+// wrangler is a stub here too, but one that keeps the pre-prod database in SQLite
+// (sqlite-wrangler.mjs) and hands out, as the export of the live database, a dump that wrangler
+// 4.152.0 really wrote for a local database (fixtures/wrangler-d1-dumps.json, which also
+// records what each source database held). So the SQL the tool imports runs for real, and the
+// result is compared with the source.
 //
-// What this does not show: that a remote D1 import behaves as SQLite does here. The stub runs
-// the imported file either in one transaction, as wrangler does for a local database, or
-// statement by statement, where the export's `PRAGMA defer_foreign_keys` holds for nothing:
-// the least a remote import could give. How a remote import really runs a file was not
-// observed.
+// What this does not show: that a remote D1 import behaves as SQLite does here; see
+// sqlite-wrangler.mjs.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync, readdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { main } from "../skills/portfolio-app/scripts/portfolio-app.mjs";
 import { ACCOUNT, DEPLOY_TOKEN } from "./helpers.mjs";
-import { cloneWith, fixtureText, preprodFetch, preprodRun, preprodWorld } from "./preprod-helpers.mjs";
+import { cloneWith, fixtureText, noContactColumns, preprodFetch, preprodRun, preprodWorld } from "./preprod-helpers.mjs";
+import { rows, sqliteWrangler } from "./sqlite-wrangler.mjs";
 
 const dumps = JSON.parse(fixtureText("wrangler-d1-dumps.json"));
 const T2 = fixtureText("t2.wrangler.jsonc");
@@ -28,90 +23,13 @@ const LIVE_ID = "11111111-1111-1111-1111-111111111111";
 const TWIN_ID = "22222222-2222-2222-2222-222222222222";
 const APP_OBJECTS = "substr(name, 1, 7) <> 'sqlite_' AND substr(name, 1, 4) <> '_cf_'";
 
-/**
- * wrangler's d1 commands over one SQLite database, the twin. The live database exists only as
- * `dump`, the text its export writes; any other command on it is refused. `afterImport(twin)`
- * runs once the file has loaded, to stand in for an import that reports success and is wrong.
- */
-function sqliteWrangler({ dump, oneTransaction = true, afterImport = null }) {
-  const twin = new DatabaseSync(":memory:");
-  twin.exec("PRAGMA foreign_keys = ON");
-  const ran = [];
-  const imported = [];
-  const failed = (err) => `✘ [ERROR] ${err.message}: SQLITE_ERROR\n`;
-  const inTransaction = (work) => {
-    twin.exec("BEGIN");
-    try {
-      const result = work();
-      twin.exec("COMMIT");
-      return result;
-    } catch (err) {
-      twin.exec("ROLLBACK");
-      throw err;
-    }
-  };
-  const wrangler = (args, opts) => {
-    ran.push({ args, env: opts.env });
-    const flag = (name) => args[args.indexOf(name) + 1];
-    const onTwin = args.includes("--env") && flag("--env") === "preprod";
-    if (args[0] === "d1" && args[1] === "export" && args[2] === "demo" && !onTwin) {
-      writeFileSync(flag("--output"), dump);
-      return { code: 0, stdout: "Done!\n", stderr: "" };
-    }
-    const database = args[1] === "migrations" ? args[3] : args[2];
-    if (database !== "demo-preprod" || !onTwin) return { code: 1, stdout: "", stderr: `the live database is only ever exported; refused: ${args.join(" ")}` };
-    if (args[1] === "migrations" && args[2] === "apply") {
-      const dir = join(opts.cwd, "migrations");
-      twin.exec('CREATE TABLE IF NOT EXISTS "d1_migrations"(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE, applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL)');
-      const applied = twin.prepare('SELECT name FROM "d1_migrations"').all().map((r) => r.name);
-      try {
-        for (const file of readdirSync(dir).filter((f) => f.endsWith(".sql") && !applied.includes(f)).sort()) {
-          inTransaction(() => {
-            twin.exec(readFileSync(join(dir, file), "utf8"));
-            twin.prepare('INSERT INTO "d1_migrations" (name) VALUES (?)').run(file);
-          });
-        }
-      } catch (err) {
-        return { code: 1, stdout: "", stderr: failed(err) };
-      }
-      return { code: 0, stdout: "applied\n", stderr: "" };
-    }
-    if (args[1] === "execute" && args.includes("--file")) {
-      const sql = readFileSync(flag("--file"), "utf8");
-      try {
-        if (oneTransaction) inTransaction(() => twin.exec(sql));
-        else twin.exec(sql);
-      } catch (err) {
-        return { code: 1, stdout: "", stderr: failed(err) };
-      }
-      if (flag("--file").endsWith("dump.sql")) {
-        imported.push(sql);
-        afterImport?.(twin);
-      }
-      return { code: 0, stdout: "executed\n", stderr: "" };
-    }
-    if (args[1] === "execute") {
-      // The tool joins its own statements with "; "; a table name may hold one too.
-      const statements = flag("--command").split(/; (?=SELECT |DROP |PRAGMA )/);
-      try {
-        const sets = inTransaction(() => statements.map((statement) => ({ results: twin.prepare(statement).all().map((row) => ({ ...row })), success: true, meta: { duration: 0 } })));
-        return { code: 0, stdout: `${JSON.stringify(sets, null, 2)}\n`, stderr: "" };
-      } catch (err) {
-        return { code: 1, stdout: `\n${JSON.stringify({ error: { text: `${err.message}: SQLITE_ERROR` } }, null, 2)}\n`, stderr: "" };
-      }
-    }
-    return { code: 1, stdout: "", stderr: `unexpected wrangler call: ${args.join(" ")}` };
-  };
-  return { wrangler, twin, ran, imported };
-}
-
 /** A repo with T2's config and the fixture's migration files; the twin starts empty. */
 function scene(fixture, { stub = {}, extraFiles = {} } = {}) {
   const world = preprodWorld();
   world.site.d1 = [{ uuid: LIVE_ID, name: "demo" }, { uuid: TWIN_ID, name: "demo-preprod" }];
   const s = sqliteWrangler({ dump: fixture.dump, ...stub });
   world.local.wrangler = s.wrangler;
-  const cloneDir = cloneWith({ "wrangler.jsonc": T2, ...Object.fromEntries(Object.entries(fixture.migrations).map(([f, sql]) => [`migrations/${f}`, sql])), ...extraFiles });
+  const cloneDir = cloneWith({ "wrangler.jsonc": T2, ...noContactColumns("demo"), ...Object.fromEntries(Object.entries(fixture.migrations).map(([f, sql]) => [`migrations/${f}`, sql])), ...extraFiles });
   return { world, cloneDir, ...s };
 }
 
@@ -124,7 +42,6 @@ async function cli(sc, argv) {
   return { code, out: out.join("\n") };
 }
 
-const rows = (twin, sql) => twin.prepare(sql).all().map((row) => ({ ...row }));
 const appTables = (twin) => rows(twin, `SELECT name FROM sqlite_master WHERE type = 'table' AND ${APP_OBJECTS} ORDER BY name`).map((r) => r.name);
 
 /** The twin holds what the source held: tables, rows per table, schema text, sqlite_sequence, and no foreign-key violation. */

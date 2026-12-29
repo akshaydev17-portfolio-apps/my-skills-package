@@ -13,7 +13,9 @@
 //   R2        finds or creates `<bucket>-preprod`
 //   GitHub    the `preprod` environment, the two deploy credentials, and the service token's
 //             two values when the keychain holds them; with --access-vars, ACCESS_AUD (the
-//             whole-host app's) and ACCESS_TEAM_DOMAIN, in `preprod` only
+//             whole-host app's) and ACCESS_TEAM_DOMAIN, in `preprod` only; for an app that
+//             declares contact columns, PREPROD_OWNER_EMAIL, the one address a seed leaves as
+//             it is (contacts.mjs), taken from the config and never printed
 //   secrets   the Worker secrets the app lists in `preprod/secrets.json`
 //
 // Every name is derived from the live one (see env.mjs) and the plan prints only the
@@ -41,6 +43,7 @@ import {
 } from "./cloudflare.mjs";
 import { inspectHostAccess } from "./check-access.mjs";
 import { loadWorkerConfigs } from "./configs.mjs";
+import { CONTACTS_FILE, OWNER_EMAIL_SECRET, coverageProblems, declaresColumns, liveDatabases, ownerAddress, readContactColumns } from "./contacts.mjs";
 import { PREPROD, SERVICE_TOKEN_KEYCHAIN, SERVICE_TOKEN_NAME, SERVICE_TOKEN_SECRETS, preprodHost, twinName } from "./env.mjs";
 import {
   DEPLOY_TOKEN_ACCOUNT,
@@ -141,7 +144,23 @@ async function planR2({ cf }, { file, config }, known) {
   return actions;
 }
 
-function planGithub({ run }, { repo, accessVars, config }, accessActions) {
+/**
+ * The secret a seed reads the owner's address from. Planned for an app that declares contact
+ * columns; the plan says where the value comes from and never the value. A repo with a database
+ * and no declaration is told that `check-env` and `seed` refuse it, which is theirs to enforce.
+ */
+function planOwnerEmail({ present, cloneDir, configs, config }, line) {
+  const listed = readContactColumns(cloneDir);
+  const problems = coverageProblems(listed, liveDatabases(configs));
+  if (problems.length > 0) return problems.map((problem) => line("gh-secret", "warn", `${problem}. check-env, seed and migrate --env ${PREPROD} refuse until it is there`));
+  if (!declaresColumns(listed)) return [];
+  if (present.includes(OWNER_EMAIL_SECRET)) return [line("gh-secret", "ok", `secret ${OWNER_EMAIL_SECRET} is set`, { name: OWNER_EMAIL_SECRET })];
+  const owner = ownerAddress(config);
+  if (owner.problem) return [line("gh-secret", "conflict", `${OWNER_EMAIL_SECRET} cannot be set (${CONTACTS_FILE} declares contact columns, so a seed needs the owner's address): ${owner.problem}`)];
+  return [line("gh-secret", "create", `set secret ${OWNER_EMAIL_SECRET} from ${owner.source}: the one address a seed leaves as it is`, { name: OWNER_EMAIL_SECRET, ownerEmail: true })];
+}
+
+function planGithub({ run }, { repo, accessVars, config, cloneDir }, accessActions, configs) {
   const line = (kind, state, summary, extra = {}) => ({ step: "github", kind, state, summary, ...extra });
   const actions = [];
   const envExists = ghEnvironmentExists(run, repo, PREPROD);
@@ -162,6 +181,7 @@ function planGithub({ run }, { repo, accessVars, config }, accessActions) {
   } else {
     actions.push(line("gh-secret", "info", `the keychain holds no service token "${SERVICE_TOKEN_NAME}" (bootstrap-site --env ${PREPROD} makes it), so ${SERVICE_TOKEN_SECRETS.id} and ${SERVICE_TOKEN_SECRETS.secret} are not set: the repo's hosted checks of pre-prod are skipped until they are`));
   }
+  if (configs) actions.push(...planOwnerEmail({ present, cloneDir, configs, config }, line));
   if (accessVars) {
     const app = accessActions.find((a) => a.kind === "app");
     const vars = envExists ? ghVariables(run, repo, PREPROD) : {};
@@ -235,6 +255,8 @@ export async function planPreprodBootstrap(deps, opts) {
   const d1 = [];
   const r2 = [];
   let secrets = [];
+  // The Worker configs of the clone, once it is known to be a clone of this repo and they load.
+  let readable = null;
   if (cloned?.toLowerCase() !== repo.toLowerCase()) {
     d1.push({ step: "d1", kind: "d1", state: "conflict", summary: `${cloneDir} is a clone of ${cloned ?? "nothing GitHub knows"}, not ${repo}; pass --clone <path to a clone of ${repo}>` });
   } else {
@@ -256,9 +278,10 @@ export async function planPreprodBootstrap(deps, opts) {
     }
     if (d1.length === 0) d1.push({ step: "d1", kind: "d1", state: "info", summary: "no d1_databases binding — nothing to do" });
     if (r2.length === 0) r2.push({ step: "r2", kind: "r2-bucket", state: "info", summary: "no r2_buckets binding — nothing to do" });
-    secrets = await planSecrets(deps, opts, configs.filter((c) => c.config));
+    readable = configs.filter((c) => c.config);
+    secrets = await planSecrets(deps, opts, readable);
   }
-  return [...access, ...d1, ...r2, ...planGithub(deps, opts, access), ...secrets];
+  return [...access, ...d1, ...r2, ...planGithub(deps, opts, access, readable), ...secrets];
 }
 
 const MARK = { ok: "✓", create: "+", warn: "!", conflict: "✗", info: "·" };
@@ -307,7 +330,7 @@ export async function applyPreprodBootstrap({ cf, deployCf, run, randomBytes, lo
       ghCreateEnvironment(run, repo, PREPROD);
       log(`  + created environment ${PREPROD} on ${repo}`);
     } else if (action.kind === "gh-secret") {
-      const value = action.keychainAccount ? keychainRead(run, action.keychainAccount) : config.accountId;
+      const value = action.ownerEmail ? ownerAddress(config).value : action.keychainAccount ? keychainRead(run, action.keychainAccount) : config.accountId;
       ghSetSecret(run, repo, action.name, value, PREPROD);
       log(`  + set secret ${action.name} on ${repo}/${PREPROD}`);
     } else if (action.kind === "gh-variable") {

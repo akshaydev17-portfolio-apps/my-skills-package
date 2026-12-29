@@ -2,7 +2,7 @@
 # Inputs reach the tool as environment variables, never as text in the shell line.
 # The job needs Node 20 or newer on its PATH.
 name: portfolio-app check-env
-description: "Refuse a Worker config whose pre-prod environment could touch a live resource, and a repo whose GitHub environments preprod and production take jobs from any branch but main. Needs no Cloudflare token."
+description: "Refuse a Worker config whose pre-prod environment could touch a live resource, a repo with a database and no preprod/contact-columns.json entry for it, and a repo whose GitHub environments preprod and production take jobs from any branch but main. Needs no Cloudflare token."
 inputs:
   domain:
     description: "The live site's hostname; the pre-prod one is derived from it."
@@ -32,7 +32,7 @@ inputs:
     required: false
     default: "${{ github.token }}"
   files-only:
-    description: "true to read the Worker configs alone and no GitHub setting."
+    description: "true to read the files of the checkout alone and no GitHub setting."
     required: false
     default: "false"
 runs:

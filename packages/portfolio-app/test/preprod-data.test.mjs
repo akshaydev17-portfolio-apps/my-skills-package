@@ -15,7 +15,7 @@ import { countSql, parseWranglerJson, seedPair } from "../skills/portfolio-app/s
 import { parseJsonc } from "../skills/portfolio-app/scripts/lib/wrangler-config.mjs";
 import { main } from "../skills/portfolio-app/scripts/portfolio-app.mjs";
 import { ACCOUNT, DEPLOY_TOKEN } from "./helpers.mjs";
-import { cloneWith, fixtureText, preprodFetch, preprodRun, preprodWorld, recorded, remoteD1Error } from "./preprod-helpers.mjs";
+import { cloneWith, fixtureText, noContactColumns, preprodFetch, preprodRun, preprodWorld, recorded, remoteD1Error } from "./preprod-helpers.mjs";
 
 const lab = JSON.parse(fixtureText("wrangler-d1-lab.json"));
 const T2 = fixtureText("t2.wrangler.jsonc");
@@ -124,7 +124,7 @@ function scene({ files = ["0001_init.sql", "0002_notes.sql"], prodMigrations = [
   const dbs = { demo: { tables: { people: 3, d1_migrations: prodMigrations.length }, views: ["people_names"], migrations: [...prodMigrations] }, "demo-preprod": twin };
   const s = wranglerStub(dbs, { files, ...stub });
   world.local.wrangler = s.wrangler;
-  const cloneDir = cloneWith({ "wrangler.jsonc": T2, ...Object.fromEntries(files.map((f) => [`migrations/${f}`, "-- sql\n"])), ...extraFiles });
+  const cloneDir = cloneWith({ "wrangler.jsonc": T2, ...noContactColumns("demo"), ...Object.fromEntries(files.map((f) => [`migrations/${f}`, "-- sql\n"])), ...extraFiles });
   return { world, dbs, ran: s.ran, cloneDir };
 }
 
@@ -276,6 +276,7 @@ test("a config with two databases: refreshing the second does not undo the first
   config.d1_databases.push({ binding: "B", database_name: "more", database_id: "33333333-3333-3333-3333-333333333333", migrations_dir: "migrations" });
   config.env.preprod.d1_databases.push({ binding: "B", database_name: "more-preprod", database_id: "44444444-4444-4444-4444-444444444444", migrations_dir: "migrations" });
   writeFileSync(join(sc.cloneDir, "wrangler.jsonc"), JSON.stringify(config));
+  writeFileSync(join(sc.cloneDir, "preprod/contact-columns.json"), noContactColumns("demo", "more")["preprod/contact-columns.json"]);
   sc.world.site.d1.push({ uuid: "44444444-4444-4444-4444-444444444444", name: "more-preprod" });
   sc.dbs.more = { tables: { items: 1, d1_migrations: 1 }, views: [], migrations: ["0001_init.sql"] };
   sc.dbs["more-preprod"] = { tables: {}, views: [], migrations: null };
@@ -386,7 +387,7 @@ test("seed refuses a target that is not the derived twin with an id of its own",
 
 test("migrate --env preprod on a config whose live database has no twin fails, instead of reporting nothing to do", async () => {
   const sc = scene();
-  sc.cloneDir = cloneWith({ "wrangler.jsonc": fixtureText("election-atlas.wrangler.jsonc"), "migrations/0001_init.sql": "-- sql\n" });
+  sc.cloneDir = cloneWith({ "wrangler.jsonc": fixtureText("election-atlas.wrangler.jsonc"), ...noContactColumns("election-atlas"), "migrations/0001_init.sql": "-- sql\n" });
   const r = await cli(sc, ["migrate", "--env", "preprod"]);
   assert.equal(r.code, 1);
   assert.match(r.out, /env\.preprod has no database "election-atlas-preprod"/);

@@ -253,6 +253,12 @@ export function cloneWith(files) {
   return dir;
 }
 
+/**
+ * The declaration every repo with a database needs before it is seeded, for apps that store no
+ * address: `preprod/contact-columns.json` with an empty list for each live database named.
+ */
+export const noContactColumns = (...databases) => ({ "preprod/contact-columns.json": JSON.stringify(Object.fromEntries(databases.map((name) => [name, []]))) });
+
 /** Every write a pre-prod command could make, for "plan mode wrote nothing". */
 export const isWrite = {
   http: (c) => c.method !== "GET",

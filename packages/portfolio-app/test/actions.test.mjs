@@ -14,7 +14,7 @@ import { readdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { ACTION_COMMANDS } from "../skills/portfolio-app/scripts/portfolio-app.mjs";
 import { evaluate, loadAction, parseActionYaml, runAction } from "./action-runner.mjs";
-import { SHA_A, cloneWith, fixtureText } from "./preprod-helpers.mjs";
+import { SHA_A, cloneWith, fixtureText, noContactColumns } from "./preprod-helpers.mjs";
 
 const ACTIONS = new URL("../../../actions/", import.meta.url);
 const FIXTURES = fileURLToPath(new URL("./fixtures/", import.meta.url));
@@ -52,7 +52,7 @@ test("actions/check-env passes the config that states everything and refuses the
 
 test("actions/check-env: a repeatable input takes one value per line, and a value cannot become a flag", () => {
   const twoCrons = fixtureText("t2.wrangler.jsonc").replace('"crons": ["* * * * *"]', '"crons": ["* * * * *", "0 3 * * *"]').replace('"crons": []', '"crons": ["* * * * *", "0 3 * * *"]');
-  const clone = cloneWith({ "wrangler.jsonc": twoCrons });
+  const clone = cloneWith({ "wrangler.jsonc": twoCrons, ...noContactColumns("demo") });
   const given = { domain: "example.com", clone, wrangler: "wrangler.jsonc", "files-only": "true" };
   assert.equal(run("check-env", given).code, 1, "two crons on in pre-prod, none allowed");
   assert.equal(run("check-env", { ...given, "allow-cron": "* * * * *" }).code, 1, "one allowed is not both");
@@ -112,6 +112,32 @@ test("actions/flags-record-check is pre-prod only without being told, and says w
   assert.throws(() => run("flags-record-check", { sha: SHA_A, ...CREDENTIALS }), /input checked is required/);
   // A plain rollback through the action is given no --broken, so it is the rollback it always was.
   assert.equal(run("rollback", { env: "preprod", to: SHA_A, ...CREDENTIALS }).inputs.broken, "");
+});
+
+test("the owner's address is an input of the two actions that need it, and reaches the tool as PREPROD_OWNER_EMAIL", () => {
+  for (const name of ACTION_COMMANDS) {
+    const loaded = action(name);
+    const takes = ["seed", "migrate"].includes(name);
+    assert.equal("preprod-owner-email" in loaded.inputs, takes, name);
+    assert.equal(loaded.runs.steps[0].env.PREPROD_OWNER_EMAIL, takes ? "${{ inputs.preprod-owner-email }}" : undefined, name);
+    if (takes) assert.equal(loaded.inputs["preprod-owner-email"].required, false, `${name}: an app that declares no column gives none`);
+  }
+  // A home with no config in it: a run that lacks the input must not find the real config of this machine.
+  const home = cloneWith({});
+  const clone = cloneWith({ "wrangler.jsonc": fixtureText("t2.wrangler.jsonc"), "preprod/contact-columns.json": '{ "demo": [{ "table": "users", "column": "email", "id": "id" }] }' });
+  for (const [name, given] of [["seed", {}], ["migrate", { env: "preprod" }]]) {
+    const without = run(name, { clone, wrangler: "wrangler.jsonc", ...given, ...CREDENTIALS }, { baseEnv: { HOME: home } });
+    assert.equal(without.code, 1, name);
+    assert.match(without.stderr, /the owner's address did not reach this run \(PREPROD_OWNER_EMAIL is empty\)/, name);
+    // With it the command goes on, as far as its first request, which the stand-in stops.
+    const withIt = run(name, { clone, wrangler: "wrangler.jsonc", ...given, ...CREDENTIALS, "preprod-owner-email": "owner@example.com" }, { baseEnv: { HOME: home } });
+    assert.match(withIt.stderr, /network is off in tests/, name);
+    assert.doesNotMatch(withIt.stdout + withIt.stderr, /owner@example\.com/, name);
+  }
+  // In production the address is not read, so a release job needs neither the secret nor the declaration.
+  const production = run("migrate", { clone: cloneWith({ "wrangler.jsonc": fixtureText("t2.wrangler.jsonc") }), wrangler: "wrangler.jsonc", env: "production", ...CREDENTIALS }, { baseEnv: { HOME: home } });
+  assert.equal(production.code, 0, production.stdout + production.stderr);
+  assert.match(production.stdout, /production: 0 migration\(s\) applied/, "the fixture has no migration files, so nothing is asked of any database");
 });
 
 test("credentials are required inputs and reach the tool under the names a job's environment uses", () => {
