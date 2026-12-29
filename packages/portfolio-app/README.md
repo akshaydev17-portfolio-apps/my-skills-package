@@ -633,7 +633,7 @@ each, plans:
   `CLOUDFLARE_ACCOUNT_ID`; `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET` when the keychain
   holds the service token. With `--access-vars`, `ACCESS_AUD` (the whole-host app's) and
   `ACCESS_TEAM_DOMAIN`, in `preprod` only. For an app whose `preprod/contact-columns.json`
-  declares a column, `PREPROD_OWNER_EMAIL`: the one address a seed leaves as it is
+  declares a contact column or a free-text column, `PREPROD_OWNER_EMAIL`: the one address a seed leaves as it is
   ([Contact columns](#contact-columns-no-address-but-the-owners-in-the-copy)). Its value comes
   from the config file: `ownerEmail` when the file has it, else `allowedEmails` when that list
   holds exactly one address. With several addresses and no `ownerEmail` the plan is a conflict
@@ -1031,7 +1031,7 @@ pre-prod never keeps a copy whose stored keys and addresses were not cleared; th
 or `seed` fills it.
 
 Before either command copies anything in pre-prod it reads `preprod/contact-columns.json` and
-refuses a repo with a database and no entry for it, and, when a column is declared, a run the
+refuses a repo with a database and no entry for it, and, when a contact column or a free-text column is declared, a run the
 owner's address did not reach. `migrate --env preprod` refuses then whether or not a migration
 is pending, so the refusal does not wait for the day one is. `migrate --env production` reads
 neither.
@@ -1092,7 +1092,7 @@ comparison is made, once for each database copied, by `seed` and by the seed ins
 prints no such line: nothing was compared.
 
 **What else they print**: names (databases, tables, columns, migration files), yes/no lines for
-the contact columns and the scan, and the Time Travel bookmark. No line counts anything, the
+the contact columns, the columns declared as not an address and the scan, and the Time Travel bookmark. No line counts anything, the
 migrations included: `migrate` says `migrations pending`, names the files it applies, and ends with
 `preprod: migrations applied` or `preprod: no migration to apply`. A foreign-key violation is reported
 with the tables it is in, not with how many rows. After a migration, `migrate` prints
@@ -1330,7 +1330,7 @@ follows from that rule:
 | what | how the scan treats it |
 |---|---|
 | a table `WITHOUT ROWID` | scanned like any other; the scan uses no rowid |
-| a generated column | scanned: it is a column, and one that joins two other columns around an `@` holds an address neither of them does. It cannot be changed, so it cannot be declared either: an entry of either kind that names one fails the seed before anything is replaced, and so does one whose column a migration makes a generated one. When it holds an address, the message says to change the columns it is computed from in `preprod/after-seed.sql`, which runs before the scan. Declaring those columns helps only when one of them holds the whole address by itself: a column that holds half of one (a name or a host, no `@`) has nothing a free-text entry can find, and a contact-column entry for one half leaves the other half in the generated value |
+| a generated column | scanned: it is a column, and one that joins two other columns around an `@` holds an address neither of them does. It cannot be changed, so it cannot be declared a contact column or free text: such an entry that names one fails the seed before anything is replaced, and so does one whose column a migration makes a generated one. When it holds an address, the message says to change the columns it is computed from in `preprod/after-seed.sql`, which runs before the scan. Declaring those columns helps only when one of them holds the whole address by itself: a column that holds half of one (a name or a host, no `@`) has nothing a free-text entry can find, and a contact-column entry for one half leaves the other half in the generated value |
 | a value stored as a `BLOB` | not looked at, whatever its bytes spell: it is not text |
 | a view | not scanned: it stores nothing, and what it shows is in a table that is |
 | a virtual table (FTS5) | scanned where its text is stored: in the ordinary tables it keeps beside it, under their own names (`notes_fts_content.c0`). A seed never meets one, since D1 refuses to export a database that has one; a migration can make one |
@@ -1358,11 +1358,11 @@ that lacks a table, a part or a column fails the seed: no answer is never read a
 
 *When it runs.* At the end of every seed, the redaction directly before it; and after the migrations in `migrate --env preprod`,
 with the two proofs below, so a migration that writes an address into a column nobody declared
-fails the run. When a declared column is still to come with a pending migration, the seed's own
+fails the run. When a declared contact column is still to come with a pending migration, the seed's own
 scan waits for that migration too, because until then the addresses are in the copy under a name
 the file does not have; `migrate` prints `the other columns are scanned after the migration`.
 
-*The owner's address in the scan.* A run that declares no column, of either kind, does not need the
+*The owner's address in the scan.* A run that declares no contact column and no free-text column does not need the
 owner's address, and bootstrap sets no secret for it. If the address reaches the run all the
 same, the scan uses it. If it does not, the owner's own address counts as anyone's, and the
 message says so. A column that holds an address, even if only the owner's today, is a contact
@@ -1566,7 +1566,7 @@ written where a later step could upload or cache it. The secret exists in `prepr
 `environment: production` is not given it and is refused.
 
 **A column prod does not have yet.** A seed copies prod's schema, and the declaration is the
-repo's, so a declared column can be missing from the copy: a pending migration adds it, a pending
+repo's, so a declared contact column can be missing from the copy: a pending migration adds it, a pending
 migration renames the old column to it, or the declaration is misspelt. In the last two the copy
 holds real addresses under another name, and the tool cannot tell the three apart. So:
 
@@ -1577,7 +1577,7 @@ holds real addresses under another name, and the tool cannot tell the three apar
   same change; the first pre-prod deploy prints `…: prod does not have it yet; migrate replaces
   and proves it once the pending migration has added it`, and after the migrations `migrate`
   replaces that column and proves it strictly, as a seed does. While a
-  declared column is still to come, the scan of the other columns waits for the migration as
+  declared contact column is still to come, the scan of the other columns waits for the migration as
   well, anything that fails before that proof (a query, the
   migration, a check) empties the twin, and no Time Travel bookmark is printed: restoring to it
   would bring the unreplaced addresses back. Fix the migration and run `migrate` again, which
@@ -1683,7 +1683,7 @@ GitHub makes such a record for any job that declares an environment, whatever th
   `rollback` job there would add a newer `success` that hides a failed deploy or smoke check.
   Run those from the owner's machine, or in a job that declares `environment: production`, which
   holds the same narrow deploy token. It does not hold `PREPROD_OWNER_EMAIL`: a `seed` of an app
-  that declares a column runs from the owner's machine, or as a step of the pre-prod
+  that declares a contact column or a free-text column runs from the owner's machine, or as a step of the pre-prod
   deploy job itself.
 
 **A release needs the owner's word; the gate is not enough.** Since 2026-12-29 a release to

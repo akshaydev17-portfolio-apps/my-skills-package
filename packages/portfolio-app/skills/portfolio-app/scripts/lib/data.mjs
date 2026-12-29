@@ -337,7 +337,7 @@ function readColumns(ctx, configPath, database, entries) {
   };
 }
 
-/** Throws when an entry declared for `source`, of either kind, names a generated column of the pre-prod database: no UPDATE can clean it. */
+/** Throws when an entry declared for `source`, a contact column or free text, names a generated column of the pre-prod database: no UPDATE can clean it. */
 function refuseGenerated(ctx, configPath, database, source) {
   const entries = [...entriesFor(ctx.contacts.listed, source), ...freeTextFor(ctx.contacts.listed, source)];
   const { generated } = readColumns(ctx, configPath, database, entries);
