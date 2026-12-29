@@ -39,7 +39,7 @@ export const versionOf = (record, sha) => record.releases.find((r) => r.sha === 
 export const holderOf = (record, version) => record.releases.find((r) => r.version === version)?.sha ?? null;
 /** The highest version the record holds, live or rolled back, or null. */
 export const lastVersion = (record) => versionsOf(record).at(-1) ?? null;
-/** The first version this environment ever recorded, or null while it has none. The lines from before versions are headed with it. */
+/** The lowest version the record holds, or null while it has none. In live that is the first one it recorded, and the lines from before versions are headed with it; nextNotes has the rule for pre-prod. */
 export const firstVersion = (record) => versionsOf(record)[0] ?? null;
 
 /** Why `sha` cannot be recorded as live by a release, or by a rollback, or null when it can. */
@@ -136,8 +136,8 @@ export function addBefore(record, { notes, at }) {
 const day = (iso) => iso.slice(0, 10);
 
 /**
- * The versions a line may be placed under: a Map of version to the day this environment first
- * recorded it, for the release recorded as live and those before it. A release that was rolled
+ * The versions a line may be placed under: a Map of version to the day of its `version_at`
+ * (see the top of this file), for the release recorded as live and those before it. A release that was rolled
  * back past is not among them.
  */
 export function servedVersions(record) {
