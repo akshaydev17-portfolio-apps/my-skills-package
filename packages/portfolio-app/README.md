@@ -1684,7 +1684,8 @@ deploy job runs, so an app's workflow needs no npm install:
 ```
 
 `actions/` holds `check-env`, `check-access`, `check-workers`, `migrate`, `seed`,
-`verify-deploy`, `status`, `release-gate`, `rollback`, `flags-check` and `flags-record-check`.
+`verify-deploy`, `status`, `release-gate`, `release-tag`, `rollback`, `flags-check` and
+`flags-record-check`.
 `check-workers` goes before `migrate`, and before any step of the app's own that migrates
 ([Workers exist before their first deploy](#workers-exist-before-their-first-deploy)). Each
 runs this package's script from the action's own checkout
@@ -1703,6 +1704,11 @@ reads the repo's two environments with the job's token unless `files-only` is `"
 broken live release (all empty: the plain rollback). `flags-record-check` needs a checkout that
 holds the commit pre-prod runs, and is a step of the pre-prod deploy job
 itself, after its smoke check ([The recorded check](#the-recorded-check-before-a-switch-goes-on-in-live)).
+`release-tag` is the last step of the release job, after `verify-deploy`: it pushes the
+release's tag to the app's repository, so the job's token needs `contents: write` and the
+checkout is made with `fetch-depth: 0` (the released commit, `origin/main` and the tags). It
+takes `sha` and `version` and always applies
+([A release's version and its tag](#a-releases-version-and-its-tag)).
 There is no action for `bootstrap`
 or `bootstrap-site`, which need the setup token, none for `verify`, and none for the commands
 that turn a switch, which must not run in a job that declares `preprod` or `production`. The one
@@ -1937,6 +1943,40 @@ An app must not pass `--strict` to `wrangler deploy` or `pywrangler deploy` on a
 over a placeholder; none does today
 ([what no run has shown yet](#workers-exist-before-their-first-deploy)).
 
+#### Moving an app from version 6 to the next major version
+
+A release's version, the block from before versions and `release-tag` come with the first
+version cut after `v6.0.0`
+([The release record and the release-notes page](#the-release-record-and-the-release-notes-page)).
+By RELEASING.md's rule that is a major version, because a command refuses what it did not refuse
+before: once an environment has recorded a release with a version, `flags release` there refuses
+a commit that has no version when no `--version` is given, and on live it refuses a version
+that pre-prod does not hold that commit under. The new action (`release-tag`), the new command
+(`flags before-notes`) and the new flag (`--version`) would by themselves be a minor. The
+version's number is set when it is cut: `v7.0.0` if no other major change is cut before it.
+
+The refusals start only when an environment records its first version, which is a step the
+operator takes on the owner's word. Until then nothing refuses or needs anything it did not
+before: `flags release` without `--version` records as on `v6.0.0`, the notes are served as the
+same document, and no action input is removed or renamed. An app that only changes its `uses:`
+lines behaves exactly as on `v6.0.0`.
+
+What an app adds to show its notes by version, in one pull request:
+
+1. **The new provider file**, copied over its own as it is, and the new sha256 wherever the app
+   holds the old one (election-atlas: in `backend/src/flags.test.mjs`). The file changed with
+   this version, so the hash did.
+2. **A page drawn from `provider.releaseNoteBlocks()`**: each block's `heading`, then its
+   `notes`, in the order given. The app works out no heading itself.
+3. **The `release-tag` step**, last in its release job, with a `version` input on the release
+   workflow, `contents: write` on the job and `fetch-depth: 0` on its checkout
+   ([the step](#a-releases-version-and-its-tag)).
+
+Then the first versioned release, command by command:
+[A first versioned release](#a-first-versioned-release-with-a-block-from-before-versions).
+An app that takes the new version and not the new provider file still works: its page shows a
+version's lines under the day each was recorded, and shows no line from before versions.
+
 ## Feature switches
 
 Code for an unfinished feature is merged to `main` behind a switch that is off, so `main` stays
@@ -2082,9 +2122,9 @@ What a store holds:
 | key | what | who reads it |
 |---|---|---|
 | `state` | `{ "version": 1, "flags": { "<name>": { "on": true, "since": "<time>", "entry": "<log id>" } }, "updated": "<time>" }` | the Workers, through the reader; the tool |
-| `release-notes` | the document behind the release-notes page | the Workers, through the reader; the tool |
-| `releases` | the release record: every release in the order it was first recorded, its notes (a withdrawn one with when and why), and which release is live | the tool |
-| `log/<time>-<id>` | one entry for each flip, recorded check, release, rollback and withdrawn note, written once | the tool |
+| `release-notes` | the document behind the release-notes page: each line with its day and, for a release that has a version, that version and its day; once there is a first version, that version and the lines from before versions | the Workers, through the reader; the tool |
+| `releases` | the release record: every release in the order it was first recorded, its version if it has one, its notes (a withdrawn one with when and why), which release is live, and the lines from before versions | the tool |
+| `log/<time>-<id>` | one entry for each flip, recorded check, release, rollback, withdrawn note and set of lines from before versions, written once | the tool |
 | `checks/<commit>` | pre-prod's store only: the checks recorded for that commit, each with when, by whom, which checks, the run's address and the switches that were on | the tool, before a switch goes on in live and in `flags report` |
 
 The store is not the app's database and not part of a Worker version. A database restore, a
@@ -2100,7 +2140,12 @@ App code asks whether a switch is on through the [OpenFeature](https://openfeatu
 interface, and never reads the store itself, so a managed provider can replace this one later
 without a change to the app. The provider is one file with no imports,
 [`skills/portfolio-app/reader/flags-provider.mjs`](skills/portfolio-app/reader/flags-provider.mjs):
-copy it into the app as it is.
+copy it into the app as it is. An app holds the sha256 of its copy in a test of its own
+(election-atlas does, in `backend/src/flags.test.mjs`), so a copy that was edited fails the
+app's CI; no command here copies the file or compares a copy. The same file serves the app's
+release-notes page, through `releaseNotes()` and `releaseNoteBlocks()`
+([What the page serves](#what-the-page-serves)), so an app that takes a new version of it takes
+both, and changes the hash it holds in the same pull request.
 
 ```js
 import { OpenFeature } from "@openfeature/server-sdk";
@@ -2457,10 +2502,11 @@ After `release.yml` has finished and live runs the commit:
 
 ```sh
 portfolio-app flags release --env production --sha <commit> --by <name> --word "<the owner's words>" \
-    [--note "<one approved line for a change that has no switch>"…] [--flag <name>…]
+    [--version vX.Y.Z] [--note "<one approved line for a change that has no switch>"…] [--flag <name>…]
 ```
 
 It refuses unless every live Worker runs that commit. It records, in one log entry, the commit,
+its version if one is given ([below](#a-releases-version-and-its-tag)),
 the approved notes and the switches turned on with the release (each named, each under the
 rules of `flags on`), and updates the release notes. What was served under the release recorded
 before it is compared with what is served now, so a feature that the release itself turned on in
@@ -2497,7 +2543,164 @@ portfolio-app flags withdraw-note --env <env> --note "<the note, word for word>"
 
 It stays in the record and does not come back when its release is recorded again. Its replacement
 is a new `--note` on `flags release` for the commit that is live, approved like any other. A
-feature's line is not such a note: it comes from `flags.json` and goes with its switch.
+feature's line is not such a note: it comes from `flags.json` and goes with its switch. A line
+from [before versions](#what-came-before-versions) is withdrawn the same way.
+
+#### A release's version and its tag
+
+`--version` gives the release its version: `v`, three plain numbers and two dots, as in
+`v1.0.0`. Nothing before or after it, no leading zero, no `-rc.1`. The owner's word for the
+release fixes the number; the tool never picks one and never raises one. The release record
+keeps it on the release, and the page heads that release's notes with the version and the day
+that environment recorded it: `v1.0.0 · 30 December 2026`.
+
+**The rule.** Live's record is the only authority on versions; a version on pre-prod is a preview
+label. On live: strict, a commit gets one version once, each higher than the last, never moved.
+On pre-prod: a recording is accepted whenever its version is higher than live's highest (or is
+exactly the version live already holds for that same commit); pre-prod's own earlier labels never
+block it, so a preview may move to a newer commit and a commit may be given a different number,
+and the newest recording wins for what the page shows. The tag step and the production recording
+key on live only, with one cross-check: pre-prod must be showing that commit under that version
+at release time, so the owner released what he read.
+
+`flags release` refuses these, and writes nothing:
+
+| refused | on | why |
+|---|---|---|
+| a `--version` that is not `vX.Y.Z` (exit 2, before anything is read) | both | one form, so a version, its tag and its heading are the same text |
+| a version that is not higher than every version live has recorded, the versions of releases that were rolled back included, unless live holds it for this same commit | both | a version is given once, and its tag cannot be moved |
+| another version for a commit live has recorded under one | both | a release keeps the version it was recorded with. Recorded again on live, with the same `--version` or with none, it is that version still |
+| a version pre-prod's record does not hold this commit under now | live | the owner released what he read. Record it on pre-prod first |
+| a commit that has no version in that environment's record and no `--version`, with notes or without, once that environment has recorded a version | both | a release also brings features' lines, so every release after the first version has one of its own to put them under |
+| a version, when live's record cannot be read; on live, also when pre-prod's cannot | both | the check is the rule. The message names the record. A store that does not exist, and that no Worker config binds, holds no versions |
+
+Until an environment records its first version, none of this applies: a release is recorded
+without `--version` as before, and its notes are shown under the day they were recorded.
+
+The two environments keep separate records, so **pre-prod records a version before live does**:
+`flags release --env preprod --sha <commit> --version v1.0.0 --note "…"`, when pre-prod runs the
+commit, puts the block on pre-prod's page for the owner to read before the release. Each
+environment heads the block with the day it recorded the version itself, so pre-prod's page shows
+the day of the preview and live's the day the release was recorded.
+
+<a id="a-preview-that-moves"></a>
+**A preview that changes.** Until live has recorded the release, pre-prod's label is whatever was
+recorded last, with the same command: `flags release --env preprod --sha <commit> --version
+vX.Y.Z --note "…"`.
+
+- **A fix: the same version on a new commit.** The label moves. The older commit keeps its place
+  in pre-prod's record without a version, and the notes recorded on it under a version are
+  withdrawn in the same write and printed. **Give again, with `--note`, every line that still
+  holds**: the new commit starts with none.
+- **Another number for the same commit**, higher or lower, when the owner's word names one: the
+  commit is shown under the new number, its notes go with it, and the old number is gone.
+- **The label's day** is the day of its newest recording, a note added later included.
+- **A new commit under a new number** leaves the older preview on the page, under its own label.
+  Take its lines off with `flags withdraw-note --env preprod`, one by one; a label with no line
+  left has no block. The command withdraws a line wherever it stands, so if the new preview has
+  the same line, give it again afterwards with `--note`.
+
+Pre-prod sees only what live has *recorded*: once a release has run, record it on live before
+pre-prod records another commit.
+
+**The tag.** The app's release workflow creates the tag `vX.Y.Z` on the app's repository, at the
+released commit, as its last step:
+
+```sh
+portfolio-app release-tag --sha <commit> --version vX.Y.Z [--repo <owner/name>] [--clone <dir>] [--apply]
+```
+
+```yaml
+release:
+  environment: production
+  permissions:
+    contents: write          # to push the tag, with whatever the job already needs
+  steps:
+    - uses: actions/checkout@<a full commit sha>
+      with:
+        fetch-depth: 0       # the released commit, origin/main and the tags
+    # … the deploy, then verify-deploy …
+    - uses: akshaydev17-portfolio-apps/my-skills-package/actions/release-tag@<the new version>
+      with:
+        sha: ${{ inputs.sha }}
+        version: ${{ inputs.version }}
+        cloudflare-api-token: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        cloudflare-account-id: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+```
+
+It makes one annotated tag and pushes that one ref, without force. It refuses, and makes no tag,
+unless all of these hold:
+
+- every live Worker runs the commit: a release is tagged after it has finished;
+- live's release record holds the commit under exactly that version, or could take it: it does not
+  hold the commit under another version, and the version is higher than every version live
+  recorded;
+- pre-prod's release record holds the commit under that version now;
+- both records can be read;
+- the commit is a commit of `origin/main`;
+- the remote has no tag of that name on another commit, and the clone has none that the remote
+  lacks.
+
+A tag of that name that already names the same commit is left as it is, and the step passes: a
+job run again, or the same commit released again after a rollback, does not fail on its own tag.
+In that one point it differs from this repository's `scripts/actions-tag.mjs`, whose approach it
+otherwise takes (the remote is asked for its tags, the commit must be on `main`, the tag is
+annotated, one ref is pushed without force, and a refused push leaves no tag in the clone):
+that script cuts a new version on every run and refuses an existing tag whatever it names. The
+step never moves a tag, never deletes one on the remote and never forces a push, so it works in
+a repository whose ruleset refuses updates and deletions of tags; creating a tag must be allowed
+there. It creates and changes no ruleset: whether an app's repository has one is set outside
+this tool. Without `--apply` the command prints what it would do; the action always applies.
+
+**A rollback and versions.** `flags rolled-back` and `rollback --broken` take no version, and
+`--version` on `flags rolled-back` is a usage error: a rollback releases nothing new.
+
+- The release that is live again keeps the version it was recorded with, and its block is shown.
+- The notes of every later release are withdrawn, as before versions. A version with no line
+  left has no block.
+- The release that went away keeps its version in the record, and its tag stays where it is: the
+  version is taken. In live the fix is a new commit and needs a higher version; `v1.1.0` rolled back is
+  followed by `v1.1.1` or `v1.2.0`, never by `v1.1.0` on another commit. If the same commit is
+  released again, `flags release` records it as live again under its own version, with or
+  without `--version`, and its notes are served again.
+
+**A withdrawn note and versions.** `flags withdraw-note` takes one line away. It never changes a
+version and never frees one: a version whose every line was withdrawn has no block, and on live
+it is still taken.
+
+#### What came before versions
+
+```sh
+portfolio-app flags before-notes --env <env> --note "<one line>"… --by <name> [--word "<the owner's words>"]
+```
+
+Lines for what changed before the app had versions. They belong to no release and to no day. The
+page shows them as one block, last, headed `Before vX.Y.Z`, where `vX.Y.Z` is the first version
+that environment recorded. The heading is worked out from the record and never typed, so it
+cannot name a version that did not exist, and it stays the same when later versions are recorded
+and when a rollback goes back to or past the first one. On pre-prod, where a version is a preview
+label, it is the lowest one the page has a line under, or the one of the commit recorded last, so
+an abandoned number does not name the block.
+
+- **In live it needs `--word`**, the owner's words for these lines, like a release's notes. In
+  pre-prod it needs none.
+- The lines are shown in the order given. A later run adds its lines after the ones already
+  there, and a line that is already recorded is skipped.
+- After them, in the same block, come the lines the environment holds with no version, by
+  themselves: the notes of releases recorded before the first version, and the line of a feature
+  that is under no version. They are newest first, and a text that is already in the block is
+  not shown twice.
+- It takes no `--sha`, `--version`, `--to` or `--flag`: the lines are tied to no commit.
+- Each environment has its own: lines recorded on pre-prod are not on live's page.
+- `flags log` lists the entry, and `flags withdraw-note` takes one line back, with a reason.
+
+**Before any version is recorded, the lines are recorded and not shown.** There is no true
+heading for them yet. They are in the release record and in the log only: the public document
+does not hold them, and the provider serves none of them. `flags notes` then lists them on stderr,
+each on a `!` line, so the operator sees what is waiting. They appear in the same write as the
+first `flags release --version` of that environment.
+
+#### What the page serves
 
 ```sh
 portfolio-app flags notes --env <env>     # what the page serves
@@ -2509,12 +2712,19 @@ page may then differ.
 ```json
 {
   "entries": [
-    { "date": "2027-01-20", "note": "MP pages open for every seat." },
-    { "date": "2027-01-20", "note": "MP pages now show attendance figures." }
+    { "version": "v1.1.0", "date": "2027-01-14", "note": "MP pages now show attendance figures." },
+    { "version": "v1.0.0", "date": "2026-12-30", "note": "Added a release notes page." }
   ],
-  "updated": "2027-01-20T12:00:00Z"
+  "before": { "version": "v1.0.0", "notes": ["Every state's bills are listed.", "MP pages open for every seat."] },
+  "updated": "2027-01-14T09:00:00Z"
 }
 ```
+
+A line of a release that has a version carries `version`, and its `date` is the day that
+environment recorded the version, whenever the line itself was added. Every line that has no
+version is in `before`, which is there only when a first version exists and there are lines for
+it. While the environment has no version, every line is in `entries` as `{ "date", "note" }`,
+with the day it was recorded.
 
 What is in it, and what never is:
 
@@ -2533,16 +2743,110 @@ What is in it, and what never is:
   that still declares the switch, the switch decides again. `retired` holds no `release_note`,
   so a feature that had no line when its switch was removed gets one only as a `--note`.
 
+**Which version a feature's line is under.** The version of the release that is recorded as live
+when its switch goes on: the release that turned it on, or, for a switch turned on between
+releases, the one live then. The line stays there through later releases. After a rollback past
+that version, a feature that is still on is shown under the version that is live now. When the
+release recorded as live has no version (a rollback to one from before versions), the line has none
+either, and is in the block `Before vX.Y.Z`. One limit: on pre-prod
+the recorded release can be older than the commit pre-prod runs, so a switch turned on there
+before `flags release --env preprod` is shown under the older version until that release is
+recorded and brings it on.
+
 It is filtered twice: when the tool writes the document, and again when it is served, where a
 feature's line is shown only while its switch reads as on in that running copy, or that build
 lists it as retired with the feature kept. So a state
-changed outside the tool cannot leave a line behind.
+changed outside the tool cannot leave a line behind. The lines from before versions are filtered
+the same way: the tool writes them only once a first version exists, and the provider serves
+them only under a version of the right form.
 
 **The page an app adds.** One route under the app's own path, for example
 `/elections/release-notes/`, public like the rest of a public app, served by the app's Worker
-from `await provider.releaseNotes()` (the provider object `createFlagsProvider` returned). It
+from the provider object `createFlagsProvider` returned. It
 never reads the log. No site-wide route is added, and the page in pre-prod shows pre-prod's
 notes behind pre-prod's sign-in. The page itself is the app's to write; election atlas is first.
+
+Every app draws its page from the same blocks, so the grouping and the headings are the same
+everywhere:
+
+```js
+const blocks = await provider.releaseNoteBlocks();
+// [ { kind: "version", heading: "v1.1.0 · 14 January 2027", version: "v1.1.0", date: "2027-01-14", notes: ["…"] },
+//   { kind: "version", heading: "v1.0.0 · 30 December 2026", version: "v1.0.0", date: "2026-12-30", notes: ["…"] },
+//   { kind: "before",  heading: "Before v1.0.0",             version: "v1.0.0", date: null,         notes: ["…"] } ]
+```
+
+The page writes each `heading` and each note as text, in that order, and works out nothing
+itself. A version's heading is the version, a space, a middle dot (U+00B7), a space, and the day
+as `D Month YYYY`. Versions come highest first, and the block from before versions is last. An
+environment that has no version yet has one block for each day instead, newest first
+(`kind: "date"`, headed `20 December 2026`), and never both kinds. `releaseNoteBlocks` is in the provider file, exported, and also a method of the
+provider; `releaseNotes()` still returns the document above, for a page that shows `updated`.
+An app takes both by copying the provider file, as it does the reader
+([The reader](#the-reader-an-openfeature-provider)).
+
+**A store from before versions.** Until the environment records its first version, its notes are
+served exactly as they were, each as `{ "date", "note" }`, and drawn under their own day. When
+the first version is recorded, those lines move into the block `Before vX.Y.Z` by themselves:
+nothing is migrated and nothing is recorded again. To put some of them first, in an order of
+your own, record them with `flags before-notes`, word for word: each is still shown once. An app that still has the provider file of an earlier
+version reads the new document without error: a version's lines are shown under the day each was
+recorded, and the lines from before versions are not shown (tried under Node on 2026-12-30 with
+the file as tagged `v6.0.0`).
+
+#### A first versioned release, with a block from before versions
+
+`<commit>` is the commit pre-prod runs and the owner is about to release; it holds the new
+provider file, a page drawn from `releaseNoteBlocks()`, and the `release-tag` step. The lines are
+the ones the owner approved.
+
+On pre-prod, before the release, with no word:
+
+```sh
+portfolio-app flags before-notes --env preprod --by <name> \
+    --note "<the first line from before versions>" --note "<the second>"
+portfolio-app flags release --env preprod --sha <commit> --version v1.0.0 --by <name> \
+    --note "Added a release notes page."
+portfolio-app flags notes --env preprod
+```
+
+The owner reads pre-prod's page: `v1.0.0 · <today>` with its line, then `Before v1.0.0` with the
+others. If the owner wants a fix first, run the second command again for the new commit pre-prod
+runs, with the same version and every line that still holds; `before-notes` is not run again. If
+the owner's word names another version, run it again for the same commit with that `--version`
+([a preview that changes](#a-preview-that-moves)). On the owner's word for the release, with the
+version pre-prod now shows for that commit:
+
+```sh
+gh workflow run release.yml -f sha=<commit> -f version=v1.0.0     # the app's release workflow; the input names are the app's
+```
+
+Its last step, `release-tag`, creates the tag `v1.0.0` at `<commit>`. Then live's record, with
+the owner's words:
+
+```sh
+portfolio-app flags before-notes --env production --by <name> --word "<the owner's words>" \
+    --note "<the first line from before versions>" --note "<the second>"
+portfolio-app flags release --env production --sha <commit> --version v1.0.0 --by <name> \
+    --word "<the owner's words>" --note "Added a release notes page."
+portfolio-app flags notes --env production
+```
+
+`before-notes` goes first so that live's page gets both blocks in one write. Every later release
+is the two `flags release` lines and the workflow, with the next version.
+
+If pre-prod's record did not hold the commit under that version, the tag step refuses and the
+release itself has still run. Live's `flags release` refuses for the same reason. Record it on
+pre-prod first, which needs pre-prod to still run that commit: `flags release --env preprod --sha
+<commit> --version vX.Y.Z …`. Then make the tag, by running the job again or from the fleet's
+machine with `portfolio-app release-tag --sha <commit> --version vX.Y.Z --repo <owner/name>
+--clone <dir>` (read the plan, then `--apply`), and record the release on live.
+
+If pre-prod has moved on to another commit, two things are left. Put pre-prod back on the released
+commit (`rollback --env preprod --to <commit> --apply`, while Cloudflare still has that version),
+and do the above. Or leave that release without a version: it stays live with no tag and no entry
+in live's record, and its notes go with the next release, which is previewed under its version
+first. No command records a version on live that pre-prod does not hold.
 
 ### What is not built yet
 
@@ -2561,6 +2865,36 @@ Parts of the approved design that this version leaves out, so nobody relies on t
   checks an app's copy against this one.
 - **A check of the `Flag:` line at merge.** `flags report` reads the line from commit messages
   and sorts by it; nothing refuses a pull request that has none, and none is required.
+- **A release-notes page for a new app, and the page of each existing app.** The tool gives the
+  blocks; each app's page, its new provider file and its `release-tag` step are changes in that
+  app's repository, and no app has them yet.
+- **A check that a recorded version has its tag.** `release-tag` refuses a tag that does not
+  match a record. Nothing looks the other way: `flags release --version` on live does not ask
+  whether the tag exists.
+- **A tag ruleset on an app's repository.** `release-tag` never moves or deletes a tag itself.
+  Only a ruleset stops a person or another tool from doing so, and this tool creates none.
+
+**What only a real release of a real app can show** about versions and tags, because nothing
+here reached GitHub or Cloudflare:
+
+- that the job's own token, with `contents: write`, in a job that declares `production`, may
+  push a new tag, and that an app's tag ruleset lets a tag be created while it refuses a move.
+  The tests push to a bare repository in a temporary directory whose hook refuses a changed or
+  deleted tag, as a stand-in;
+- that GitHub runs `actions/release-tag` from a `uses:` line at a version tag, with the
+  checkout `actions/checkout` leaves (the remote named `origin`, its credentials kept for the
+  push, `origin/main` present with `fetch-depth: 0`). The tests run the action's one step
+  through a stand-in runner with the network off;
+- whether a tag pushed with the job's token starts any workflow of the app that listens for
+  tags. GitHub documents that an event made with that token starts no workflow run; that was
+  not read again for this change, and not tried;
+- the stores as Cloudflare keeps them, and a deployed Worker serving the new document: the
+  tests use the suite's in-memory store, and the provider under Node and behind the OpenFeature
+  SDK;
+- an app's page drawing the blocks, and the hash an app holds for its copy of the provider;
+- a deployed Worker with an earlier provider file reading a document this version wrote. Under
+  Node, with the file as tagged `v6.0.0`, it served a version's lines under their own days and
+  none of the lines from before versions.
 
 ## One-time machine setup
 

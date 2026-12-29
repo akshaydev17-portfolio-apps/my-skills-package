@@ -1,13 +1,24 @@
 // The release record of one environment: every release in the order it was first recorded,
-// the plain notes approved with each, and which release is live. The public release-notes
-// document takes its plain notes from here. The record is not public, and nothing leaves it: a
-// note that is no longer served stays, marked withdrawn with when and why.
+// its version, the plain notes approved with each, and which release is live. The public
+// release-notes document takes its plain notes from here. The record is not public, and nothing
+// leaves it: a note that is no longer served stays, marked withdrawn with when and why.
 //
-//   { version: 1, live: "<commit>", releases: [{ sha, at, notes: [{ note, at, withdrawn }] }] }
+//   { version: 1, live: "<commit>",
+//     releases: [{ sha, at, version, version_at, notes: [{ note, at, withdrawn, versioned }] }],
+//     before: [{ note, at, withdrawn }] }
 //   withdrawn: null, or { at, why, entry, with: "rollback" | "note" }
+//
+// The first `version` is the document's format. A release's `version` is its own, "v1.0.0", with
+// `version_at`, when it was recorded under it. In live that happens once. In pre-prod a version
+// is a preview label: `version_at` is its newest recording, and a release whose label went to
+// another commit has neither, like one recorded before the app had versions. `versioned` marks a
+// note that was recorded while its release had a version.
+// `before` holds the lines that belong to no release and no date: what changed before the first
+// version. It is absent until one is recorded.
 //
 // "Earlier" and "later" are this list's order, never git's.
 
+import { compareVersions, isVersion } from "../../reader/flags-provider.mjs";
 import { RELEASES_KEY, readKey } from "./flags-store.mjs";
 
 export const emptyRecord = () => ({ version: 1, live: null, releases: [] });
@@ -15,11 +26,21 @@ export const emptyRecord = () => ({ version: 1, live: null, releases: [] });
 export async function readRecord(cf, storeId) {
   const value = await readKey(cf, storeId, RELEASES_KEY);
   if (value === null) return emptyRecord();
-  if (!Array.isArray(value.releases)) throw new Error(`the store's "${RELEASES_KEY}" is not a release record; it was changed outside this tool`);
+  if (!Array.isArray(value.releases) || (value.before !== undefined && !Array.isArray(value.before))) throw new Error(`the store's "${RELEASES_KEY}" is not a release record; it was changed outside this tool`);
   return value;
 }
 
 const positionOf = (record, sha) => record.releases.findIndex((r) => r.sha === sha);
+const versionsOf = (record) => record.releases.map((r) => r.version).filter(isVersion).sort(compareVersions);
+
+/** The version `sha` was recorded with, or null. */
+export const versionOf = (record, sha) => record.releases.find((r) => r.sha === sha)?.version ?? null;
+/** The commit recorded with `version`, or null. */
+export const holderOf = (record, version) => record.releases.find((r) => r.version === version)?.sha ?? null;
+/** The highest version the record holds, live or rolled back, or null. */
+export const lastVersion = (record) => versionsOf(record).at(-1) ?? null;
+/** The lowest version the record holds, or null while it has none. In live that is the first one it recorded, and the lines from before versions are headed with it; nextNotes has the rule for pre-prod. */
+export const firstVersion = (record) => versionsOf(record)[0] ?? null;
 
 /** Why `sha` cannot be recorded as live by a release, or by a rollback, or null when it can. */
 export function recordProblem(record, { sha, rollback, where }) {
@@ -32,14 +53,42 @@ export function recordProblem(record, { sha, rollback, where }) {
 }
 
 /**
+ * Why live's record could not hold `sha` as `version`, or null when it does or could. Live's
+ * record is the only authority on versions: a release keeps the version it was recorded with,
+ * and a new one is higher than every version live recorded, the rolled-back ones included.
+ */
+export function versionProblem(live, { sha, version }) {
+  const own = versionOf(live, sha);
+  if (own) return own === version ? null : `${sha} is recorded in live as ${own}, and a release keeps the version it was recorded with`;
+  const last = lastVersion(live);
+  return last && compareVersions(version, last) <= 0 ? `${version} is not higher than ${last}, the last version recorded in live: a version is given once, and its tag cannot be moved` : null;
+}
+
+/**
+ * `release` without its version. The notes recorded while it had one are withdrawn for good,
+ * those a rollback had withdrawn included; its notes from before versions stay. Each note that
+ * was served until now is added to `withdrawn`.
+ */
+function withoutVersion({ version: _version, version_at: _at, ...release }, { withdrawn, ...how }) {
+  return { ...release, notes: release.notes.map((n) => {
+    if (!n.versioned || n.withdrawn?.with === "note") return n;
+    if (!n.withdrawn) withdrawn.push(n.note);
+    return { ...n, withdrawn: { ...how, with: "note" } };
+  }) };
+}
+
+/**
  * The record once `sha` is live: `{ record, withdrawn, restored }`, the last two the notes that
  * stop and start being served. The notes of every later release are withdrawn. `sha`'s own notes
- * are served again if a rollback had withdrawn them, and `notes` are added to them.
+ * are served again if a rollback had withdrawn them, and `notes` are added to them. `version` is
+ * the one it is recorded under now, from this moment on: it takes the place of the one `sha` had
+ * and is taken from any other release that held it. Without it `sha` keeps what it has.
  */
-export function goLive(record, { sha, notes = [], why, at, entry }) {
+export function goLive(record, { sha, notes = [], version, why, at, entry }) {
   const withdrawn = [];
   const restored = [];
-  const releases = positionOf(record, sha) === -1 ? [...record.releases, { sha, at, notes: [] }] : record.releases;
+  const held = record.releases.map((r) => (version && r.version === version && r.sha !== sha ? withoutVersion(r, { withdrawn, at, why: `${version} moved to ${sha}`, entry }) : r));
+  const releases = positionOf(record, sha) === -1 ? [...held, { sha, at, notes: [] }] : held;
   const position = releases.findIndex((r) => r.sha === sha);
   const next = releases.map((release, i) => {
     if (i < position) return release;
@@ -56,23 +105,54 @@ export function goLive(record, { sha, notes = [], why, at, entry }) {
       return { ...n, withdrawn: null };
     });
     const fresh = notes.filter((note) => !own.some((n) => n.note === note && !n.withdrawn));
-    return { ...release, notes: [...fresh.map((note) => ({ note, at, withdrawn: null })), ...own] };
+    const { notes: _held, ...rest } = release;
+    return { ...rest, ...(version ? { version, version_at: at } : {}), notes: [...fresh.map((note) => ({ note, at, withdrawn: null, ...(version || release.version ? { versioned: true } : {}) })), ...own] };
   });
-  return { record: { version: 1, live: sha, releases: next }, withdrawn, restored };
+  return { record: { version: 1, live: sha, releases: next, ...(record.before ? { before: record.before } : {}) }, withdrawn, restored };
 }
 
 const isWithdrawable = (n, note) => n.note === note && n.withdrawn?.with !== "note";
 
-/** Whether the record holds `note` and it was not withdrawn by itself already. */
-export const holdsNote = (record, note) => record.releases.some((r) => r.notes.some((n) => isWithdrawable(n, note)));
+/** Whether the record holds `note`, under a release or among the lines from before versions, and it was not withdrawn by itself already. */
+export const holdsNote = (record, note) => [...record.releases.flatMap((r) => r.notes), ...(record.before ?? [])].some((n) => isWithdrawable(n, note));
 
 /** The record without `note` among what is served: `{ record, withdrawn, restored }`. Recording its release again does not bring it back. */
 export function withdrawNote(record, { note, why, at, entry }) {
-  const releases = record.releases.map((release) => ({ ...release,
-    notes: release.notes.map((n) => (isWithdrawable(n, note) ? { ...n, withdrawn: { at, why, entry, with: "note" } } : n)) }));
-  return { record: { ...record, releases }, withdrawn: [note], restored: [] };
+  const without = (notes) => notes.map((n) => (isWithdrawable(n, note) ? { ...n, withdrawn: { at, why, entry, with: "note" } } : n));
+  const releases = record.releases.map((release) => ({ ...release, notes: without(release.notes) }));
+  return { record: { ...record, releases, ...(record.before ? { before: without(record.before) } : {}) }, withdrawn: [note], restored: [] };
 }
 
-/** The plain-change lines of the public document, newest release first. */
+/** The lines from before versions that are served, in the order they were recorded. */
+export const beforeLines = (record) => (record.before ?? []).filter((n) => !n.withdrawn).map((n) => n.note);
+
+/** The record with `notes` added after the lines from before versions it already serves: `{ record, withdrawn, restored }`. */
+export function addBefore(record, { notes, at }) {
+  const served = beforeLines(record);
+  const fresh = [...new Set(notes)].filter((note) => !served.includes(note));
+  return { record: { ...record, before: [...(record.before ?? []), ...fresh.map((note) => ({ note, at, withdrawn: null }))] }, withdrawn: [], restored: [] };
+}
+
+const day = (iso) => iso.slice(0, 10);
+
+/**
+ * The versions a line may be placed under: a Map of version to the day of its `version_at`
+ * (see the top of this file), for the release recorded as live and those before it. A release that was rolled
+ * back past is not among them.
+ */
+export function servedVersions(record) {
+  const live = positionOf(record, record.live);
+  return new Map(record.releases.slice(0, live + 1).filter((r) => isVersion(r.version)).map((r) => [r.version, day(r.version_at ?? r.at)]));
+}
+
+/** The version of the release recorded as live, or null. */
+export const liveVersion = (record) => (record.live ? versionOf(record, record.live) : null);
+
+/**
+ * The plain-change lines of the public document, newest release first. A line of a release that
+ * has a version carries it, with `released`, the day the version was recorded; `date` is always
+ * the day the line itself was recorded.
+ */
 export const noteLines = (record) => [...record.releases].reverse().flatMap((release) => release.notes
-  .filter((n) => !n.withdrawn).map((n) => ({ date: n.at.slice(0, 10), kind: "change", note: n.note, commit: release.sha })));
+  .filter((n) => !n.withdrawn).map((n) => ({ date: day(n.at), kind: "change", note: n.note, commit: release.sha,
+    ...(isVersion(release.version) ? { version: release.version, released: day(release.version_at ?? release.at) } : {}) })));

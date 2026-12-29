@@ -7,11 +7,11 @@
 // and, for the pre-prod copy of the site (`--env preprod`):
 //
 //   portfolio-app bootstrap-site | bootstrap --env preprod | check-env | check-access | check-workers
-//                 | migrate | seed | verify-deploy | status | release-gate | rollback | verify --env preprod
+//                 | migrate | seed | verify-deploy | status | release-gate | release-tag | rollback | verify --env preprod
 //
 // and, for feature switches (one key-value store for each app and environment):
 //
-//   portfolio-app flags check | status | on | off | record-check | report | release | rolled-back | withdraw-note | notes | log
+//   portfolio-app flags check | status | on | off | record-check | report | release | rolled-back | before-notes | withdraw-note | notes | log
 //   portfolio-app bootstrap [--env preprod] --flags-only
 //
 // This file only wires the real world (fetch, child processes, the filesystem) into the
@@ -46,7 +46,9 @@ import {
   shownBy, sinceLastRelease, storedOn, writeEntry,
 } from "./lib/flags.mjs";
 import { checksKey, readChecks, requiredChecks, withCheck } from "./lib/flags-checks.mjs";
-import { goLive, holdsNote, readRecord, recordProblem, withdrawNote } from "./lib/release-record.mjs";
+import { addBefore, beforeLines, emptyRecord, firstVersion, goLive, holderOf, holdsNote, lastVersion, readRecord, recordProblem, versionOf, versionProblem, withdrawNote } from "./lib/release-record.mjs";
+import { applyReleaseTag, planReleaseTag } from "./lib/release-tag.mjs";
+import { isVersion } from "../reader/flags-provider.mjs";
 import { applyFlagStore, formatFlagStorePlan, planFlagStore, usesFlags } from "./lib/flags-bootstrap.mjs";
 import { FLAGS_FILE, emptyDeclaration, isScanned, lineProblem, parseFlagsFile, scanReads, usageFindings } from "./lib/flags-file.mjs";
 import { NOTES_KEY, readKey } from "./lib/flags-store.mjs";
@@ -166,6 +168,14 @@ pre-prod (preprod.<domain>, every app behind one sign-in app; the README has the
   portfolio-app release-gate --repo <owner/name> --sha <commit> [--clone <dir>] [--wrangler <path>…]
       Exits 0 only when the commit is on the default branch, GitHub's newest preprod
       deployment of it succeeded, and every pre-prod Worker is running it now.
+  portfolio-app release-tag --sha <commit> --version vX.Y.Z [--repo <owner/name>] [--clone <dir>]
+                          [--wrangler <path>…] [--apply]
+      For the last step of an app's release job. Plans (default) or creates (--apply) the tag
+      vX.Y.Z on the app's repository at the released commit, and pushes that one tag without
+      force. Refuses unless live runs the commit, the commit is on main, live's release record
+      holds the commit under that version or can take it, and pre-prod's holds it under that
+      version now. A tag of that name on another commit is refused and never moved;
+      one that already names the commit is left as it is.
   portfolio-app rollback --env <env> --to <commit> [--clone <dir>] [--wrangler <path>…] [--apply]
       Plans (default) or applies a rollback of each Worker, in the order of --wrangler,
       to the version deployed from that commit.
@@ -220,23 +230,38 @@ feature switches (one key-value store for each app and environment; the README h
       or "Flag: none (<why>)" in each commit message; no such line counts as not behind one),
       each feature, its state in both places, what stays off, which features have no recorded
       check, the candidates for removal. Reads only.
-  portfolio-app flags release --env <env> --sha <commit> --by <name> [--word "<the owner's words>"]
-                          [--note "<one line>"…] [--flag <name>…]
-      Records a release after it ran: the commit, the approved one-line notes for changes
-      that have no switch, and the switches turned on with it (each named). In production
-      it needs --word. A switch that the release itself turns on is named like any other.
+  portfolio-app flags release --env <env> --sha <commit> --by <name> [--version vX.Y.Z]
+                          [--word "<the owner's words>"] [--note "<one line>"…] [--flag <name>…]
+      Records a release after it ran: the commit, its version, the approved one-line notes
+      for changes that have no switch, and the switches turned on with it (each named). In
+      production it needs --word. A switch that the release itself turns on is named like any
+      other. The release-notes page shows the notes under the version. Live's record is the
+      only authority on versions. In production a commit gets one version once, higher than
+      every version live recorded, and pre-prod must hold the commit under it: record it
+      there first. On pre-prod a version is a preview label: it is refused only when it is not
+      higher than live's highest, unless live holds it for this same commit. There a label may
+      move to another commit (the notes recorded under it on the one it leaves are withdrawn,
+      so give them again) and a commit may take another label (its notes go with it). Once an
+      environment has a version, a commit that has none is refused without --version.
   portfolio-app flags rolled-back --env <env> --to <commit> --by <name>
                           [--word "<the owner's words>" | --broken "<what broke>" --seen <what showed it>]
                           [--flag <name>…]
       Records that a rollback has put an earlier recorded release back: the notes recorded for
       the releases after it are withdrawn from the release-notes page. It rolls nothing back.
-      In production it needs --word, or --broken and --seen; --flag needs --word.
+      In production it needs --word, or --broken and --seen; --flag needs --word. It takes no
+      --version: every release keeps the one it was recorded with.
+  portfolio-app flags before-notes --env <env> --note "<one line>"… --by <name> [--word "<the owner's words>"]
+      Records lines for what changed before the app had versions: they belong to no release
+      and no date. The page shows them last, under "Before vX.Y.Z", the first version that
+      environment recorded, and not at all until it has recorded one. Lines that were recorded
+      with no version follow them in that block by themselves. In production it needs --word.
   portfolio-app flags withdraw-note --env <env> --note "<the note, word for word>" --reason "<why>" --by <name>
-      Takes one recorded note off the release-notes page. The record keeps it, with the reason.
+      Takes one recorded note off the release-notes page, a line from before versions included.
+      The record keeps it, with the reason.
   portfolio-app flags notes --env <env>
       Prints what the app's release-notes page serves: released features and approved notes.
   portfolio-app flags log --env <env> [--entry <id>]
-      The newest flips, recorded checks, releases, rollbacks and withdrawn notes; with --entry, one of them (and its after-report).
+      The newest flips, recorded checks, releases, rollbacks, recorded and withdrawn notes; with --entry, one of them (and its after-report).
   The flags commands other than check read the deploy token, as status does.
 
 exit codes: 0 ok · 1 verify failed or a step failed · 2 usage error or plan conflict`;
@@ -534,8 +559,48 @@ async function releaseGateCommand(values, deps) {
   return ok ? 0 : 1;
 }
 
+/**
+ * `release-tag`: the tag vX.Y.Z of a release, on the app's repository, at the released commit.
+ * It reads Cloudflare (what live runs, the two release records) and the repository's tags, and
+ * with --apply creates the one tag and pushes it without force.
+ */
+async function releaseTagCommand(values, deps) {
+  const sha = shaArg(values.sha, "--sha");
+  if (values.version === undefined) throw new UsageError(`release-tag needs --version vX.Y.Z, the version this release was recorded under`);
+  const version = versionArg(values.version);
+  const { cloneDir, configs } = workerConfigs(values, deps.run);
+  const repo = flagsRepo(values, deps.run, cloneDir, "release-tag");
+  const cf = deployCf(values, deps);
+  deps.log(`portfolio-app release-tag --sha ${sha} --version ${version} — ${repo} — ${values.apply ? "applying" : "plan only; nothing changes without --apply"}`);
+  const refuse = (problems) => {
+    for (const problem of problems) deps.log(`  ✗ ${problem}`);
+    deps.log("no tag was created — refusing");
+    return 1;
+  };
+
+  const running = await runningCommit(cf, workersOf(configs, PRODUCTION).map((w) => w.worker));
+  if (running.sha !== sha) return refuse([`live is not running ${sha}: ${running.sha ? `it is running ${running.sha}` : running.problem}. A release is tagged after it has finished.`]);
+  deps.log(`  ✓ live is running ${sha}`);
+
+  const problems = await versionProblems({ cf, repo, configs }, { sha, version, released: true });
+  if (problems.length > 0) return refuse(problems);
+  deps.log(`  ✓ recorded as ${version} in pre-prod, and live's record holds it so or can take it`);
+
+  const plan = planReleaseTag(deps.run, cloneDir, { tag: version, sha });
+  deps.log(`  ${{ ok: "✓", create: "+", conflict: "✗" }[plan.state]} ${plan.summary}`);
+  if (plan.state === "conflict") {
+    deps.log("no tag was created — refusing");
+    return 1;
+  }
+  if (!values.apply || plan.state === "ok") return 0;
+  applyReleaseTag(deps.run, cloneDir, { tag: version, sha, message: `${repo.split("/").pop()} ${version}` });
+  deps.log(`created the tag ${version} at ${sha}`);
+  return 0;
+}
+
 async function rollbackCommand(values, deps) {
   if (values.env === undefined) throw new UsageError(`rollback needs --env ${PREPROD} or --env ${PRODUCTION}`);
+  if (values.version !== undefined) throw new UsageError(`rollback takes no --version: a rollback releases nothing new, and the release it returns to keeps the version it was recorded with`);
   const environment = environmentArg(values);
   const sha = shaArg(values.to, "--to");
   // A broken live release: the same rollback, and with it the switches and the report.
@@ -672,7 +737,7 @@ async function brokenRollbackCommand(values, deps, { environment, sha }) {
   let written;
   try {
     written = await writeEntry(writer(ctx, deps), { store: found.store, environment, kind: "rollback", state: found.state, declaration: running.sound, changes: found.changes, request, commit: running.commit, owed: true,
-      logged: { ...logged, ...(found.then.entry ? { on_then: found.then.on, on_then_entry: found.then.entry } : { switches_note: `live's log has no entry from when ${sha.slice(0, 7)} was live, so every switch that was stored as on went off` }) },
+      logged: { ...logged, ...(versionOf(found.record, sha) ? { release_version: versionOf(found.record, sha) } : {}), ...(found.then.entry ? { on_then: found.then.on, on_then_entry: found.then.entry } : { switches_note: `live's log has no entry from when ${sha.slice(0, 7)} was live, so every switch that was stored as on went off` }) },
       record: found.record, notes: found.notes, nextRecord: moves ? (stamp) => goLive(found.record, { sha, notes: [], why, ...stamp }) : null });
   } catch (err) {
     // The Workers are back; the store is not written. Say exactly what is left, and still give the report.
@@ -937,6 +1002,8 @@ async function flagsLiveCommand(values, deps, { rollback }) {
   const notes = values.note ?? [];
   const names = values.flag ?? [];
   if (rollback && notes.length > 0) throw new UsageError(`flags rolled-back takes no --note: a rollback releases nothing new`);
+  if (rollback && values.version !== undefined) throw new UsageError(`flags rolled-back takes no --version: a rollback releases nothing new, and the release it returns to keeps the version it was recorded with`);
+  const version = values.version === undefined ? undefined : versionArg(values.version);
   if (names.length > 0 && request.broken !== undefined) throw new UsageError(`--flag needs the owner's words (--word): nothing is turned on by --broken and --seen`);
   for (const note of notes) {
     const problem = lineProblem(note);
@@ -951,8 +1018,12 @@ async function flagsLiveCommand(values, deps, { rollback }) {
   const problems = [];
   if (running.commit.sha !== sha) problems.push(`${where} is not running ${sha}: ${running.commit.sha ? `it is running ${running.commit.sha}` : running.commit.problem}. Record a ${rollback ? "rollback" : "release"} after it has finished.`);
   else if (running.doubt) problems.push(running.doubt);
-  const misplaced = recordProblem(record, { sha, rollback, where });
+  const misplaced = rollback || ctx.environment === PRODUCTION ? recordProblem(record, { sha, rollback, where }) : null;
   if (misplaced) problems.push(misplaced);
+  const own = versionOf(record, sha);
+  const recordedAs = version ?? own;
+  if (!rollback && recordedAs) problems.push(...await versionProblems(ctx, { sha, version: recordedAs, released: ctx.environment === PRODUCTION }));
+  else if (!rollback && lastVersion(record)) problems.push(`${where} records its releases by version, and ${sha} has none: give it one with --version vX.Y.Z`);
   if (rollback && record.live === sha && names.length > 0) problems.push(`${sha} is already the release recorded as live in ${where}, so there is no rollback to record: turn the switch on with flags on --env ${ctx.environment} ${names.map((n) => `--flag ${n}`).join(" ")}`);
   let before;
   if (problems.length === 0 && record.live && record.live !== sha) {
@@ -977,6 +1048,11 @@ async function flagsLiveCommand(values, deps, { rollback }) {
     deps.log(`${sha} is already the release recorded as live in ${where}; nothing was written`);
     return 0;
   }
+  if (recordedAs) {
+    const holder = holderOf(record, recordedAs);
+    deps.log(`  version: ${recordedAs}${own === recordedAs ? " (as it was recorded)" : own ? ` (it was ${own})` : ""}`);
+    if (holder && holder !== sha) deps.log(`    moved from ${holder}, whose notes under it are withdrawn: give again, with --note, the ones that still hold`);
+  }
   for (const note of notes) deps.log(`  note: ${note}`);
   for (const name of plan.already) deps.log(`  = ${name}: already on`);
   for (const change of plan.changes) deps.log(`  ${change.to === "on" ? "+" : "-"} ${describeChange(change)}`);
@@ -985,11 +1061,85 @@ async function flagsLiveCommand(values, deps, { rollback }) {
   const written = await writeEntry(writer(ctx, deps), {
     store: ctx.store, environment: ctx.environment, kind: rollback ? "rollback" : "release", state, record, declaration: running.sound, changes: plan.changes, request, commit: running.commit,
     notes: await readKey(ctx.cf, ctx.store.id, NOTES_KEY),
-    nextRecord: (stamp) => goLive(record, { sha, notes, why, ...stamp }),
-    logged: { released: sha, notes, ...(checks.length > 0 ? { checks: checks.map(({ flag, entry, at }) => ({ flag, entry, at })) } : {}) },
+    nextRecord: (stamp) => goLive(record, { sha, notes, version: rollback || (own && ctx.environment === PRODUCTION) ? null : recordedAs, why, ...stamp }),
+    logged: { released: sha, ...(recordedAs ? { release_version: recordedAs } : {}), notes, ...(checks.length > 0 ? { checks: checks.map(({ flag, entry, at }) => ({ flag, entry, at })) } : {}) },
   });
   const code = await reportWrite(ctx, deps, written);
-  deps.log(code === 0 ? `the ${rollback ? "rollback" : "release"} of ${rollback ? `${where} to ${sha}` : `${sha} to ${where}`} is recorded` : "written, but not confirmed");
+  deps.log(code === 0 ? `the ${rollback ? "rollback" : "release"} of ${rollback ? `${where} to ${sha}` : `${sha} to ${where}`} is recorded${recordedAs ? `${rollback ? ", which is" : " as"} ${recordedAs}` : ""}` : "written, but not confirmed");
+  return code;
+}
+
+/** `--version`, or a usage error saying what one looks like. */
+function versionArg(raw) {
+  if (!isVersion(raw)) throw new UsageError(`--version must be v and three numbers, as in v1.0.0, with nothing before or after: got ${JSON.stringify(raw)}`);
+  return raw;
+}
+
+/**
+ * Why `sha` cannot be recorded, or tagged, as `version`: a list of problems. Live's record is the
+ * only authority on versions: it must hold `sha` as `version` or be able to take it. For what is
+ * `released` (a recording on live, a tag) pre-prod must also hold it as that now, so that what
+ * was read there is what is released. A record that cannot be read is a problem.
+ */
+async function versionProblems({ cf, repo, configs }, { sha, version, released }) {
+  const problems = [];
+  const read = async (environment) => {
+    try {
+      const store = await lookupStore(cf, { repo, environment, configs });
+      return store ? await readRecord(cf, store.id) : emptyRecord();
+    } catch (err) {
+      problems.push(`${envName(environment)}'s release record could not be read, so whether ${sha} may be ${version} is not known: ${withoutAccount(err.message)}`);
+      return null;
+    }
+  };
+  const live = await read(PRODUCTION);
+  const problem = live && versionProblem(live, { sha, version });
+  if (problem) problems.push(problem);
+  if (!released || problem) return problems;
+  const preprod = await read(PREPROD);
+  const label = preprod && versionOf(preprod, sha);
+  if (preprod && label !== version) {
+    problems.push(`pre-prod's release record ${label ? `holds ${sha} as ${label}, not ${version}` : `does not hold ${sha} as ${version}`}. Record it on pre-prod first, while pre-prod runs that commit, so that what is released is what was read there: portfolio-app flags release --env ${PREPROD} --sha ${sha} --version ${version} --by <name> [--note "<one line>"…]`);
+  }
+  return problems;
+}
+
+/** `flags before-notes`: lines for what changed before the app had versions. They belong to no release. */
+async function flagsBeforeNotesCommand(values, deps) {
+  if (values.env === undefined) throw new UsageError(`flags before-notes needs --env ${PREPROD} or --env ${PRODUCTION}`);
+  const request = flipRequest(values, deps, environmentArg(values), "before");
+  const notes = [...new Set(values.note ?? [])];
+  if (notes.length === 0) throw new UsageError(`flags before-notes needs --note "<one line>" (repeat it for more than one; they are shown in the order given)`);
+  for (const given of ["sha", "to", "version", "flag"]) {
+    if (values[given] !== undefined && values[given].length !== 0) throw new UsageError(`flags before-notes takes no --${given}: these lines belong to no release, and their heading is worked out from the first version recorded`);
+  }
+  for (const note of notes) {
+    const problem = lineProblem(note);
+    if (problem) throw new UsageError(`--note "${note}" ${problem}`);
+  }
+  const ctx = await flagsContext(values, deps, "before-notes");
+  const where = envName(ctx.environment);
+  const record = await readRecord(ctx.cf, ctx.store.id);
+  deps.log(`portfolio-app flags before-notes --env ${ctx.environment} — ${ctx.repo} (store "${ctx.store.title}")`);
+  const fresh = notes.filter((note) => !beforeLines(record).includes(note));
+  for (const note of notes.filter((n) => !fresh.includes(n))) deps.log(`  = already recorded: ${note}`);
+  if (fresh.length === 0) {
+    deps.log("nothing to record; nothing was written");
+    return 0;
+  }
+  for (const note of fresh) deps.log(`  + ${note}`);
+  const running = await runningDeclaration(ctx, deps.run);
+  const written = await writeEntry(writer(ctx, deps), {
+    store: ctx.store, environment: ctx.environment, kind: "before-notes", state: await readState(ctx.cf, ctx.store.id), record, declaration: running.sound, request, commit: running.commit,
+    notes: await readKey(ctx.cf, ctx.store.id, NOTES_KEY),
+    nextRecord: (stamp) => addBefore(record, { notes: fresh, ...stamp }),
+    logged: { before: fresh },
+  });
+  const code = await reportWrite(ctx, deps, written);
+  const first = written.notes.before?.version;
+  deps.log(first ? `  ${where}'s release-notes page shows them last, under "Before ${first}"`
+    : `  not shown yet: ${where} has recorded no version, so there is no true heading for them. They appear, under "Before vX.Y.Z", with the first release recorded with --version`);
+  deps.log(code === 0 ? "done" : "written, but not confirmed");
   return code;
 }
 
@@ -1002,7 +1152,7 @@ async function flagsWithdrawNoteCommand(values, deps) {
   const record = await readRecord(ctx.cf, ctx.store.id);
   deps.log(`portfolio-app flags withdraw-note --env ${ctx.environment} — ${ctx.repo} (store "${ctx.store.title}")`);
   if (!holdsNote(record, note)) {
-    deps.log(`✗ no release of ${envName(ctx.environment)} has the note "${note}", or it was withdrawn already. A feature's line is not a note: it comes from ${FLAGS_FILE} and goes with its switch.`);
+    deps.log(`✗ no release of ${envName(ctx.environment)} has the note "${note}", nor is it one of its lines from before versions, or it was withdrawn already. A feature's line is not a note: it comes from ${FLAGS_FILE} and goes with its switch.`);
     deps.log("nothing was changed — refusing");
     return 1;
   }
@@ -1024,6 +1174,18 @@ async function flagsNotesCommand(values, deps) {
   const state = await readState(ctx.cf, ctx.store.id);
   const served = servedNotes(await readKey(ctx.cf, ctx.store.id, NOTES_KEY), { declaration: running.declaration, state });
   if (running.doubt) deps.error(`! ${running.doubt}. The page may serve other lines than these.`);
+  // What the page serves is printed whatever the record holds: the record only says what is waiting.
+  let waiting = [];
+  try {
+    const record = await readRecord(ctx.cf, ctx.store.id);
+    if (!firstVersion(record)) waiting = beforeLines(record);
+  } catch (err) {
+    deps.error(`! the release record could not be read (${withoutAccount(err.message)}), so whether lines from before versions are waiting is not known`);
+  }
+  if (waiting.length > 0) {
+    deps.error(`! not shown: the lines from before versions. ${envName(ctx.environment)} has recorded no version to head them with ("Before vX.Y.Z"). They are:`);
+    for (const line of waiting) deps.error(`!   ${line}`);
+  }
   deps.log(JSON.stringify(served, null, 2));
   return 0;
 }
@@ -1104,6 +1266,7 @@ const FLAGS_COMMANDS = {
   report: flagsReportCommand,
   release: (values, deps) => flagsLiveCommand(values, deps, { rollback: false }),
   "rolled-back": (values, deps) => flagsLiveCommand(values, deps, { rollback: true }),
+  "before-notes": flagsBeforeNotesCommand,
   "withdraw-note": flagsWithdrawNoteCommand,
   notes: flagsNotesCommand,
   log: flagsLogCommand,
@@ -1334,6 +1497,7 @@ export const OPTIONS = {
   "allowed-destination": { type: "string", multiple: true },
   "protected-path": { type: "string", multiple: true },
   sha: { type: "string" },
+  version: { type: "string" },
   to: { type: "string" },
   flag: { type: "string", multiple: true },
   by: { type: "string" },
@@ -1366,6 +1530,7 @@ const COMMANDS = {
   "verify-deploy": verifyDeployCommand,
   status: statusCommand,
   "release-gate": releaseGateCommand,
+  "release-tag": releaseTagCommand,
   rollback: rollbackCommand,
 };
 
@@ -1375,7 +1540,7 @@ const COMMANDS = {
  * verify: it requests pages signed out, and Cloudflare has answered GitHub's runners with a
  * bare 403 there, so from CI the question goes to the API instead (check-access).
  */
-export const ACTION_COMMANDS = ["check-env", "check-access", "check-workers", "migrate", "seed", "verify-deploy", "status", "release-gate", "rollback", "flags-check", "flags-record-check"];
+export const ACTION_COMMANDS = ["check-env", "check-access", "check-workers", "migrate", "seed", "verify-deploy", "status", "release-gate", "release-tag", "rollback", "flags-check", "flags-record-check"];
 /** An action whose command is two words on the command line. */
 const ACTION_ARGV = { "flags-check": ["flags", "check"], "flags-record-check": ["flags", "record-check"] };
 

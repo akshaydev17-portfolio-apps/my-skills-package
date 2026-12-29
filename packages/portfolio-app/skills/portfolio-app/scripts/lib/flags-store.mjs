@@ -15,8 +15,8 @@
 // What is in a store:
 //   state            the one document Workers read: `{ version, flags: { <name>: { on, since, entry } }, updated }`
 //   release-notes    what the app's release-notes page serves: released features and approved notes only
-//   releases         the release record: every release in order, its notes, which one is live (release-record.mjs)
-//   log/<when>-<id>  one entry for each flip, release, rollback, withdrawn note and recorded check; written once and never changed
+//   releases         the release record: every release in order, its version and notes, which one is live, and the lines from before versions (release-record.mjs)
+//   log/<when>-<id>  one entry for each flip, release, rollback, recorded or withdrawn note and recorded check; written once and never changed
 //   checks/<commit>  pre-prod's store only: the checks recorded for that commit, and which switches were on (flags-checks.mjs)
 //
 // The store is not the app's database and not part of a Worker version, so neither a

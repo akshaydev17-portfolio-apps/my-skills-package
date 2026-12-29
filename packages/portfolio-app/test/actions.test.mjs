@@ -75,6 +75,9 @@ test("each action hands its inputs to the command of its name: a bad value is re
     ["status", { env: "staging", ...CREDENTIALS }, /--env must be production or preprod, not "staging"/],
     ["release-gate", { sha: "abc1234", ...CREDENTIALS }, /--sha: "abc1234" is not a full 40-character commit sha/],
     ["release-gate", { sha: SHA_A, repo: "not a repo", ...CREDENTIALS }, /release-gate needs --repo <owner\/name>/],
+    ["release-tag", { sha: "abc1234", version: "v1.0.0", ...CREDENTIALS }, /--sha: "abc1234" is not a full 40-character commit sha/],
+    ["release-tag", { sha: SHA_A, version: "1.0.0", ...CREDENTIALS }, /--version must be v and three numbers, as in v1\.0\.0, with nothing before or after: got "1\.0\.0"/],
+    ["release-tag", { sha: SHA_A, version: "v1.0.0", repo: "not a repo", wrangler: "t2.wrangler.jsonc", ...CREDENTIALS }, /release-tag needs --repo <owner\/name>/],
     ["rollback", { env: "preprod", to: "abc1234", apply: "true", ...CREDENTIALS }, /--to: "abc1234" is not a full 40-character commit sha/],
     ["rollback", { env: "preprod", to: SHA_A, apply: "yes", ...CREDENTIALS }, /input apply must be true or false, not "yes"/],
     ["rollback", { env: "preprod", to: SHA_A, broken: "blank pages", seen: "smoke.py", by: "first-mate", ...CREDENTIALS }, /--broken and --seen are for a broken live release \(rollback --env production\)/],
@@ -114,6 +117,21 @@ test("actions/flags-record-check is pre-prod only without being told, and says w
   assert.throws(() => run("flags-record-check", { sha: SHA_A, ...CREDENTIALS }), /input checked is required/);
   // A plain rollback through the action is given no --broken, so it is the rollback it always was.
   assert.equal(run("rollback", { env: "preprod", to: SHA_A, ...CREDENTIALS }).inputs.broken, "");
+});
+
+test("actions/release-tag always applies, takes the repo from the job, and tags as the job's own bot", () => {
+  const loaded = action("release-tag");
+  assert.ok(!("apply" in loaded.inputs), "a step that is there to tag cannot be left as a plan by a forgotten input");
+  const env = loaded.runs.steps[0].env;
+  assert.equal(env.INPUT_APPLY, "true");
+  assert.deepEqual([env.GIT_COMMITTER_NAME, env.GIT_COMMITTER_EMAIL], ["github-actions[bot]", "41898282+github-actions[bot]@users.noreply.github.com"]);
+  assert.throws(() => run("release-tag", { sha: SHA_A, ...CREDENTIALS }), /input version is required/);
+  assert.throws(() => run("release-tag", { version: "v1.0.0", ...CREDENTIALS }), /input sha is required/);
+  // With a sha and a version it gets as far as asking Cloudflare what live runs, which the stand-in stops.
+  const r = run("release-tag", { sha: SHA_A, version: "v1.0.0", wrangler: "t2.wrangler.jsonc", ...CREDENTIALS });
+  assert.equal(r.inputs.repo, "owner/demo");
+  assert.match(r.stdout, /portfolio-app release-tag --sha a{40} --version v1\.0\.0 — owner\/demo — applying/);
+  assert.match(r.stderr, /network is off in tests/);
 });
 
 test("the owner's address is an input of the two actions that need it, and reaches the tool as PREPROD_OWNER_EMAIL", () => {

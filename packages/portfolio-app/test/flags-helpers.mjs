@@ -180,14 +180,18 @@ export function writeConfig() {
 // Each write draws its own "random" bytes, as the real ones would differ: two flips in one second get two log entries.
 let draws = 0;
 
-/** Runs the tool. Returns `{ code, out, http, proc, world }`; `out` is everything it printed, to either stream. */
-export async function cli(main, world, argv, { env = {}, now = NOW } = {}) {
+/**
+ * Runs the tool. Returns `{ code, out, http, proc, world }`; `out` is everything it printed, to either stream.
+ * `wrapRun` is given the stub that answers for child processes and returns the one the tool gets:
+ * a test that needs a real git for some commands passes those through there.
+ */
+export async function cli(main, world, argv, { env = {}, now = NOW, wrapRun = (run) => run } = {}) {
   const http = flagsFetch(world.site);
   const proc = flagsRun(world.local);
   const out = [];
   let tick = 0;
   const code = await main(argv, {
-    fetch: http.fetch, run: proc.run, log: (l) => out.push(l), error: (l) => out.push(l), env, sleep: async () => {},
+    fetch: http.fetch, run: wrapRun(proc.run), log: (l) => out.push(l), error: (l) => out.push(l), env, sleep: async () => {},
     now: () => now + 1000 * tick++, randomBytes: (n) => Buffer.alloc(n, (draws += 1) % 256),
   });
   return { code, out: out.join("\n"), http, proc, world };
