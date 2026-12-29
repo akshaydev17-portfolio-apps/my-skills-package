@@ -76,18 +76,19 @@ export function storedFlags(value) {
   return isObject(value) && isObject(value.flags) ? value.flags : null;
 }
 
-/** The names a flags.json lists as retired with the feature kept (`"settled": "on"`). */
+/** The names a flags.json lists as retired with the feature kept (`"settled": "on"`), and does not declare as switches. */
 export function retiredOn(declared) {
   const retired = isObject(declared) && Array.isArray(declared.retired) ? declared.retired : [];
-  return new Set(retired.filter((r) => isObject(r) && r.settled === "on" && typeof r.name === "string").map((r) => r.name));
+  return new Set(retired.filter((r) => isObject(r) && r.settled === "on" && typeof r.name === "string" && !own(declared.flags, r.name)).map((r) => r.name));
 }
 
 /**
  * The public release notes: `{ entries: [{ date, note }], updated }` from the stored
  * document. A plain change's line is always shown. A feature's line is shown only while its
- * switch reads as on (`flags` is what `resolveFlags` returned), or once the switch was
- * removed with the feature kept (the tool marked the line settled, or `kept` names it). The
- * name of a switch is never part of what is returned.
+ * switch reads as on (`flags` is what `resolveFlags` returned), or when this build removed
+ * the switch and kept the feature (`kept` is what `retiredOn` returned). Nothing in the
+ * stored document can stand in for either. The name of a switch is never part of what is
+ * returned.
  */
 export function publicReleaseNotes(doc, flags, kept = new Set()) {
   if (!isObject(doc) || !Array.isArray(doc.entries)) return { entries: [], updated: null };
@@ -95,7 +96,7 @@ export function publicReleaseNotes(doc, flags, kept = new Set()) {
   for (const entry of doc.entries) {
     if (!isObject(entry) || typeof entry.note !== "string" || entry.note === "" || typeof entry.date !== "string") continue;
     if (entry.kind === "feature") {
-      if (entry.settled !== true && !kept.has(entry.flag) && flags.get(entry.flag)?.on !== true) continue;
+      if (!kept.has(entry.flag) && flags.get(entry.flag)?.on !== true) continue;
     } else if (entry.kind !== "change") continue;
     entries.push({ date: entry.date, note: entry.note });
   }
@@ -182,25 +183,14 @@ export function createFlagsProvider({ declared, store, cacheTtl = CACHE_TTL_SECO
     resolveObjectEvaluation: wrongType("object"),
 
     /**
-     * Beyond the OpenFeature interface, for a page that lists what is on: the names of the
-     * switches that read as on, sorted. Never a name that is off.
-     */
-    async switchesOn() {
-      const { flags } = await snapshot();
-      return [...flags].filter(([, flag]) => flag.on).map(([name]) => name).sort();
-    },
-
-    /**
      * What the app's release-notes page shows: `{ entries: [{ date, note }], updated }`,
      * newest first. The document under "release-notes" is written by the tool and holds
      * released features and approved notes only. It is filtered once more here, the way a
      * switch is: a feature's line is served only while its switch reads as on in this
-     * running copy, or once its switch was removed with the feature kept (the tool marked the
-     * line settled, or this build's flags.json lists the name as retired with "settled": "on";
-     * pass the whole file as `declared` for that). So a line cannot outlive a switch-off made
-     * outside the tool. The names
-     * of switches are not part of what is returned. A store that cannot be read gives no
-     * entries.
+     * running copy, or when this build's flags.json lists the name as retired with
+     * "settled": "on" (pass the whole file as `declared` for that). So a line cannot outlive
+     * a switch-off made outside the tool. The names of switches are not part of what is
+     * returned. A store that cannot be read gives no entries.
      */
     async releaseNotes() {
       let doc = null;

@@ -300,13 +300,55 @@ test("flags report: a refused gate, an emergency since the last release, a switc
   assert.equal(r.code, 0, r.out);
   assert.match(r.out, /release gate: REFUSES \(.*\)\. This commit cannot be released yet\./);
   assert.match(r.out, /bill-search\s+A search box\.\s+ON\s+ON\s+OFF\s+WOULD GO OFF: it now needs mp-attendance, off in live/);
-  assert.match(r.out, /WARNING: this release would switch off bill-search in live, by a new dependency/);
+  assert.match(r.out, /WARNING: this release would switch off bill-search in live\. Turn on what it needs with the release/);
+  assert.match(r.out, /The release turns nothing on\./);
   assert.match(r.out, /Since the last release:\s+1 emergency switch-off \(mp-attendance on 2027-01-09\)/);
   assert.match(r.out, /- never-used: off in both places for 50 days: finish it or scratch it/);
 
   const candidates = removalCandidates({ declaration: parseFlagsFile(flagsJson(DECLARED)).declaration, now: NOW,
     live: { flags: { "bill-search": { on: true, since: "2027-01-01T00:00:00Z" }, "mp-attendance": { on: true, since: "2027-01-10T00:00:00Z" } } }, preprod: { flags: {} } });
   assert.deepEqual(candidates.map((c) => c.name), ["bill-search"], "on in live for 14 days is one; on for 10 days, or off for 21, is not yet");
+});
+
+const REMOVED = (name) => ({ name, settled: "on", removed: "2027-01-15", pr: "https://github.com/owner/demo/pull/7" });
+const without = (name) => Object.fromEntries(Object.entries(DECLARED).filter(([n]) => n !== name));
+
+test("flags report: a release that turns a feature on in live says so, and never says it turns nothing on", async () => {
+  const cases = {
+    "live was rolled back past the switch, which is still stored on": {
+      world: flagsWorld({ liveDeclared: without("bill-search"), on: { production: ["bill-search"] } }), name: "bill-search", row: /bill-search\s.*\s-\s+ON\s+WOULD GO ON: its switch is already on in live's store/ },
+    "the new commit drops the dependency that held it off": {
+      world: flagsWorld({ declared: { ...DECLARED, "mp-attendance-chart": flag() }, liveDeclared: DECLARED, on: { production: ["mp-attendance-chart"] } }), name: "mp-attendance-chart", row: /mp-attendance-chart\s.*\sOFF\s+ON\s+WOULD GO ON/ },
+    "the new commit removes a switch that is off in live and keeps the feature": {
+      world: flagsWorld({ declared: without("bill-search"), liveDeclared: DECLARED }), retired: "bill-search", name: "bill-search", row: /bill-search\s.*\sOFF\s+always on\s+WOULD GO ON: the switch is removed, the feature stays/ },
+    "the same, for a switch live never had": {
+      world: flagsWorld({ declared: without("bill-search"), liveDeclared: without("bill-search") }), retired: "bill-search", name: "bill-search", row: /bill-search\s+\(its switch was removed in https:\/\/github\.com\/owner\/demo\/pull\/7\)\s+-\s+-\s+always on\s+WOULD GO ON/ },
+  };
+  for (const [what, { world, name, row, retired }] of Object.entries(cases)) {
+    if (retired) world.local.commits[SHA_B] = flagsJson(without(retired), [REMOVED(retired)]);
+    const r = await run(world, ["flags", "report"]);
+    assert.equal(r.code, 0, r.out);
+    assert.match(r.out, row, what);
+    assert.ok(r.out.includes(`WARNING: this release would turn on ${name} in live`), what);
+    assert.doesNotMatch(r.out, /turns nothing on/, what);
+  }
+  // A feature that is on in live already, by its switch or without one, does not go on.
+  for (const live of [flagsJson(DECLARED), flagsJson(without("bill-search"), [REMOVED("bill-search")])]) {
+    const world = flagsWorld({ on: { production: ["bill-search"] } });
+    world.local.commits = { [SHA_A]: live, [SHA_B]: flagsJson(without("bill-search"), [REMOVED("bill-search")]) };
+    const r = await run(world, ["flags", "report"]);
+    assert.doesNotMatch(r.out, /WOULD GO ON/);
+    assert.match(r.out, /The release turns nothing on\./);
+  }
+});
+
+test("flags report describes no release when the clone does not have the commit live runs", async () => {
+  const world = flagsWorld();
+  delete world.local.commits[SHA_A];
+  const r = await run(world, ["flags", "report"]);
+  assert.match(r.out, /Live is running\s+unknown: .*does not have commit a{40} \(git fetch, then run again\)/);
+  assert.match(r.out, /A release cannot be described until both commits can be read\./);
+  assert.doesNotMatch(r.out, /turns nothing on/);
 });
 
 // --- the release record and the release notes ---------------------------------------------------
@@ -395,5 +437,71 @@ test("release notes: a removed switch keeps its line when the feature stayed, an
   // The store still holds both as on: nothing is deleted from it, so a rollback finds them.
   const state = { flags: { kept: { on: true }, dropped: { on: true } } };
   const { doc } = nextNotes(notes, { declaration, state, at, refresh: true });
-  assert.deepEqual(doc.entries, [{ date: "2027-01-20", kind: "feature", flag: "kept", note: "Kept feature.", settled: true }, { date: "2027-01-19", kind: "change", note: "A fix." }]);
+  assert.deepEqual(doc.entries, [{ date: "2027-01-20", kind: "feature", flag: "kept", note: "Kept feature." }, { date: "2027-01-19", kind: "change", note: "A fix." }]);
+});
+
+/** Live's served notes, and a way to move live to a commit with another flags.json. */
+function liveNotes(world) {
+  return {
+    notes: async () => JSON.parse((await run(world, ["flags", "notes", "--env", "production"])).out).entries.map((e) => e.note).sort(),
+    runs: (flags, retired) => { world.local.commits[SHA_A] = flagsJson(flags, retired); },
+    record: async () => assert.equal((await run(world, ["flags", "release", "--env", "production", "--sha", SHA_A, "--by", "first-mate", "--word", WORD])).code, 0),
+  };
+}
+const BROKEN = ["--broken", "blank page", "--seen", "smoke.py"];
+const SEARCH = DECLARED["bill-search"].release_note;
+const ATTENDANCE = DECLARED["mp-attendance"].release_note;
+const CHART = DECLARED["mp-attendance-chart"].release_note;
+
+test("release notes: a feature whose switch was removed, then rolled back and switched off, loses its line", async () => {
+  const world = flagsWorld();
+  const live = liveNotes(world);
+  await on(world, "production", ["bill-search"], ["--word", WORD]);
+  live.runs(without("bill-search"), [REMOVED("bill-search")]);
+  await live.record();
+  assert.deepEqual(await live.notes(), [SEARCH], "the feature stayed, so its line does");
+  live.runs(DECLARED);
+  assert.equal((await off(world, "production", ["bill-search"], BROKEN)).code, 0);
+  assert.deepEqual(await live.notes(), []);
+  assert.deepEqual(stored(world, LIVE_STORE, "release-notes").entries, []);
+});
+
+test("release notes: a switch-off while the running commit cannot be read takes away its own line and no other", async () => {
+  const world = flagsWorld();
+  await on(world, "production", ["bill-search", "mp-attendance"], ["--word", WORD]);
+  const running = world.site.workers.demo;
+  world.site.workers.demo = worker([workerVersion("v-untagged", null)]);
+  // The clone's flags.json has moved on: bill-search is retired there and mp-attendance is not known.
+  const clone = cloneWith({ "wrangler.jsonc": wranglerText(), "flags.json": flagsJson({}, [REMOVED("bill-search")]) });
+  const done = await run(world, ["flags", "off", "--env", "production", "--flag", "bill-search", "--by", "first-mate", ...BROKEN], { clone });
+  assert.equal(done.code, 0, done.out);
+  world.site.workers.demo = running;
+  assert.deepEqual(await liveNotes(world).notes(), [ATTENDANCE]);
+});
+
+test("release notes: a feature that is on again has its line again, from the day it was turned on", async () => {
+  // Held off by a new dependency, then let on by it.
+  const held = flagsWorld({ on: { production: ["bill-search"] } });
+  const live = liveNotes(held);
+  await live.record();
+  assert.deepEqual(await live.notes(), [SEARCH]);
+  live.runs({ ...DECLARED, "bill-search": flag({ release_note: SEARCH, depends_on: ["mp-attendance"] }) });
+  await live.record();
+  assert.deepEqual(await live.notes(), []);
+  assert.equal((await on(held, "production", ["mp-attendance"], ["--word", WORD])).code, 0);
+  assert.deepEqual(await live.notes(), [SEARCH, ATTENDANCE].sort());
+  assert.equal(stored(held, LIVE_STORE, "release-notes").entries.find((e) => e.flag === "bill-search").date, "2027-01-01");
+
+  // Rolled back past the switch, another switch turned meanwhile, then released again, with the switch or without it.
+  for (const again of [[DECLARED], [without("bill-search"), [REMOVED("bill-search")]]]) {
+    const world = flagsWorld({ on: { production: ["bill-search"] } });
+    const rolled = liveNotes(world);
+    await rolled.record();
+    rolled.runs(without("bill-search"));
+    assert.equal((await on(world, "production", ["mp-attendance", "mp-attendance-chart"], ["--word", WORD])).code, 0);
+    assert.deepEqual(await rolled.notes(), [ATTENDANCE, CHART].sort(), "the code live runs has no such feature");
+    rolled.runs(...again);
+    await rolled.record();
+    assert.deepEqual(await rolled.notes(), [ATTENDANCE, CHART, SEARCH].sort());
+  }
 });

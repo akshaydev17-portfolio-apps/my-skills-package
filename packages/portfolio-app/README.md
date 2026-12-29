@@ -811,9 +811,12 @@ commit *may* be released; it does not start a release, and nothing in this tool 
 workflows may release because the gate passed. The fleet reports "ready for release" with the
 view of [`flags report`](#flags-report-what-the-owner-reads-before-a-release), stops, and runs
 `release.yml` only when the owner says so. A release that is broken in live is the exception in
-the other direction: it is rolled back at once, to the version that was live before it, and
-reported to the owner after; "broken" is the two questions under [Turning a
-switch](#turning-a-switch). And the two GitHub environments that hold the deploy token,
+the other direction: it is rolled back at once to the last released version, with
+`rollback --env production --apply` and no approval first, and reported to the owner after;
+"broken" is the two questions under [Turning a switch](#turning-a-switch). That needs no word
+because it only ever returns to a version the owner already approved. Every other `--apply`
+needs the owner's approval of its plan, a rollback for any other reason or to any other version
+included. And the two GitHub environments that hold the deploy token,
 `preprod` and `production`, take jobs from the `main` branch only: `bootstrap --env preprod`
 sets that, `check-env --repo` fails when it is missing, and it was set by hand on
 `election-atlas` and `site-themes` on 2026-12-29 (read back that day: a custom branch policy
@@ -839,10 +842,10 @@ The shared steps are published from this repository as composite actions, one pe
 deploy job runs, so an app's workflow needs no npm install:
 
 ```yaml
-- uses: akshaydev17-portfolio-apps/my-skills-package/actions/check-env@v1
+- uses: akshaydev17-portfolio-apps/my-skills-package/actions/check-env@v2
   with:
     domain: <the site's hostname>
-- uses: akshaydev17-portfolio-apps/my-skills-package/actions/check-access@v1
+- uses: akshaydev17-portfolio-apps/my-skills-package/actions/check-access@v2
   with:
     env: ${{ inputs.environment }}
     domain: <the site's hostname>
@@ -862,9 +865,28 @@ reads the repo's two environments with the job's token unless `files-only` is `"
 or `bootstrap-site`, which need the setup token, none for `verify`, and none for the commands
 that turn a switch, which must not run in a job that declares `preprod` or `production`.
 
-`@v1` is a moving tag the repository owner creates and moves by hand (RELEASING.md); it does
+`@v2` is a moving tag the repository owner creates and moves by hand (RELEASING.md); it does
 not exist until the owner creates it. Until then, and for a workflow that must not move, use a
 full commit sha in its place.
+
+#### Moving an app from `@v1` to `@v2`
+
+Feature switches and the branch restriction go out under `@v2`. `@v1` stays where it is, so an
+app that still uses it sees no change until its own workflows name `@v2`. Before they do:
+
+- **The GitHub environments `preprod` and `production` both exist in the app's repo, and each
+  takes jobs from the `main` branch only.** `check-env` under `@v2` reads them and fails
+  otherwise. `bootstrap --env preprod --repo <owner/name> --apply` sets it. To move first and
+  restrict later, pass `files-only: "true"` to the `check-env` step.
+- **The `check-env` job can read those environments**: `gh` on its PATH (GitHub's own runners
+  have it), and a token that may read the repo's environments. The action passes the job's own
+  token and repository; `github-token` and `repo` replace them. With `files-only` neither is
+  needed.
+
+Nothing else refuses more or needs more than under `@v1`. On one point `check-env` refuses
+less: `@v1` refuses every key-value binding, and `@v2` accepts `FLAGS` under rule C9. So an app
+moves to `@v2` before it, or in the same pull request as, it binds a switch store.
+`flags-check` exists only under `@v2`; it needs a checkout and no token.
 
 ## Feature switches
 
@@ -930,11 +952,11 @@ without `<` or `>`.
 ### `flags check`: the merge check
 
 ```sh
-portfolio-app flags check [--clone <dir>] [--declaration-only] [--reader-call <function>…]
+portfolio-app flags check [--clone <dir>]
 ```
 
 ```yaml
-- uses: akshaydev17-portfolio-apps/my-skills-package/actions/flags-check@v1
+- uses: akshaydev17-portfolio-apps/my-skills-package/actions/flags-check@v2
 ```
 
 It needs no token. It exits 1 on:
@@ -951,18 +973,18 @@ tracked source files (`git ls-files`: `.js`, `.mjs`, `.cjs`, `.jsx`, `.ts`, `.ts
 `.vue`, `.svelte`, `.astro`; not tests, not `node_modules`, `dist`, `build`, and not the reader
 itself) for a call of the OpenFeature boolean evaluation whose first argument is a string
 literal: `getBooleanValue("name", …)`, `getBooleanDetails("name", …)`, and in Python
-`get_boolean_value("name", …)`, `get_boolean_details("name", …)`. `--reader-call isOn` adds an
-app's own wrapper, read by the first string literal among its arguments. It does not run or
-parse the code, so:
+`get_boolean_value("name", …)`, `get_boolean_details("name", …)`. It does not run or parse the
+code, so:
 
 - a call inside a comment or a string counts as a read;
-- a name built at run time cannot be seen. Such a call is listed with a `·` and does not fail
-  the check. Write switch names as literals;
-- a read through a wrapper is seen only when the wrapper is named with `--reader-call`;
+- a name built at run time (a variable, `` `mp-${kind}` ``, `"mp-" + kind`) cannot be seen. Such
+  a call is listed with a `·` and does not itself fail the check, but the switch it reads counts
+  as read by nothing. Write switch names as literals;
+- a read through an app's own wrapper is not seen: call the OpenFeature method where the switch
+  is read;
 - markup that depends on a switch is seen only through the code that reads the switch.
 
-`--declaration-only` checks the file alone. A repo with no `flags.json` passes, unless its code
-already reads a switch. The job must run in a checkout: when the tracked files cannot be
+A repo with no `flags.json` passes, unless its code already reads a switch. The job must run in a checkout: when the tracked files cannot be
 listed, the check fails instead of passing blind.
 
 ### The stores
@@ -1194,9 +1216,18 @@ Look here (pre-prod):
     mp-attendance: https://preprod.<domain>/elections/india/mp/
 ```
 
-"After this release" is live's own stored states read against the new commit's `flags.json`, so
-a release never turns anything on, and a switch that is on in live but gains a dependency that
-is off there is shown as `WOULD GO OFF`, with a warning. The merged changes are the first-parent
+"After this release" is live's own stored states read against the new commit's `flags.json`. A
+release flips no switch, but it can still change what is on, and the view says so with a warning:
+
+- `WOULD GO ON`: the feature is not on in live now and would be after the release. Its switch is
+  still stored as on there (live was rolled back past its code, or the new commit drops the
+  dependency that held it off), or the new commit removes the switch and keeps the feature. ON
+  in live needs the owner's word, so such a release runs only if the owner's words name the
+  feature. "The release turns nothing on" is printed only when there is no such row;
+- `WOULD GO OFF`: a switch that is on in live gains a dependency that is off there.
+
+When the clone does not have the commit an environment runs, the view says so and describes no
+release: `git fetch`, then run it again. The merged changes are the first-parent
 commit subjects between the two commits, from the clone.
 
 **Candidates for removal** are listed, never acted on: a switch on in live for 14 days without a
@@ -1235,16 +1266,23 @@ portfolio-app flags notes --env <env>     # exactly what the page serves
 What is in it, and what never is:
 
 - a release's approved `--note` lines, from the day they were recorded;
-- for each switch that is **on in live**, its `release_note`, from the day it was turned on;
+- for each switch that is **on in live**, its `release_note`, from the day it was turned on. The
+  lines are worked out again from the store and the running commit's `flags.json` at every flip
+  and every `flags release`, so a feature that was held off, or rolled back, and is on again has
+  its line again. When the running commit cannot be read, a switch-off takes away its own lines
+  and touches no other;
 - a switch that is off in live, or whose code is not yet released, does not appear: not its
   name, not its description, not its note. A switch that is switched off, for any reason, loses
   its line in the same write. `test/flags.test.mjs` and `test/flags-provider.test.mjs` hold this;
 - no switch is named in what is served, not even one that is on;
-- a retired switch keeps its line when the feature stayed (`"settled": "on"`) and loses it when
-  the feature was scratched.
+- a retired switch keeps its line while the running commit lists it with the feature kept
+  (`"settled": "on"`), and loses it when the feature was scratched. After a rollback to a commit
+  that still declares the switch, the switch decides again. `retired` holds no `release_note`,
+  so a feature that had no line when its switch was removed gets one only as a `--note`.
 
 It is filtered twice: when the tool writes the document, and again when it is served, where a
-feature's line is shown only while its switch reads as on in that running copy. So a state
+feature's line is shown only while its switch reads as on in that running copy, or that build
+lists it as retired with the feature kept. So a state
 changed outside the tool cannot leave a line behind.
 
 **The page an app adds.** One route under the app's own path, for example

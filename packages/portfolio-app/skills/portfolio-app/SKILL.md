@@ -89,7 +89,7 @@ and the top level names no `-preprod` resource (C8). A config key the check has 
 6. `verify-deploy`
 7. the app's smoke check, given a base URL; in `preprod` it sends the service token, and without one it is reported as skipped, never as passed
 
-Steps 2, 3, 4 and 6, the release gate, `seed`, `status` and `rollback` are actions in this repo, so a deploy job runs the tool with no install: `uses: akshaydev17-portfolio-apps/my-skills-package/actions/<command>@v1`. All but `check-env`, which needs no token, take the deploy token as an input (`cloudflare-api-token: ${{ secrets.CLOUDFLARE_API_TOKEN }}`), never from this machine.
+Steps 2, 3, 4 and 6, the release gate, `seed`, `status` and `rollback` are actions in this repo, so a deploy job runs the tool with no install: `uses: akshaydev17-portfolio-apps/my-skills-package/actions/<command>@v2` (`@v1` has no `flags-check` and refuses any `FLAGS` binding; what an app needs before it moves to `@v2` is in the README, "Moving an app from `@v1` to `@v2`"). All but `check-env`, which needs no token, take the deploy token as an input (`cloudflare-api-token: ${{ secrets.CLOUDFLARE_API_TOKEN }}`), never from this machine.
 
 **No job but `deploy.yml`'s declares `environment: preprod`.** GitHub records a deployment for every job that names an environment, and the release gate reads the newest `preprod` record of the commit. The gate job under `preprod` would read its own unfinished record and never pass; a `seed`, `status` or `rollback` job there would add a `success` that hides a failed deploy. The gate job uses `environment: production`; run the others from this machine, or in a job with `environment: production`.
 
@@ -133,7 +133,7 @@ All take `--env preprod` or `--env production` where both make sense. Only the f
 
 **A release to live runs only on the owner's explicit word for that release** (the rule since 2026-12-29). The gate passing means a commit may be released; it never starts one. When pre-prod's commit is ready, print `flags report`, send it as the ready-for-release message, and stop. Run `release.yml` with the commit only after the owner says so, then record it with `flags release` (below).
 
-**A release that is broken in live is rolled back at once and reported after.** Broken means one of two things: someone could do or see this correctly before the change and cannot now; or something has become visible or been sent that must not be. Then `rollback --env production --to <the commit that was live before>`, plan first, apply, and tell the owner what was seen and what was done. Unfinished-looking, slow or disliked is not broken and waits for the owner's word.
+**A release that is broken in live is rolled back at once and reported after.** Broken means one of two things: someone could do or see this correctly before the change and cannot now; or something has become visible or been sent that must not be. Then `rollback --env production --to <the last released commit before it>`: print the plan, apply it without waiting for approval, and tell the owner at once what was seen and what was done. It needs no word because it only ever returns to a version the owner already approved. A rollback for any other reason, or to any other version, waits for the approval of its plan. Unfinished-looking, slow or disliked is not broken and waits for the owner's word.
 
 The GitHub environments `preprod` and `production` take jobs from the `main` branch only. `bootstrap --env preprod` sets it and `check-env --repo` fails without it.
 
@@ -161,9 +161,9 @@ An unfinished feature is merged to `main` behind a switch that is off, so `main`
 
 **Releasing, and turning a switch on in live.**
 
-1. `flags report`. Send its text, word for word, and stop. *Done when the owner has answered.*
+1. `flags report`. Send its text, word for word, and stop. If it says `WOULD GO ON`, the release itself turns that feature on in live: run the release only if the owner's words name that feature. *Done when the owner has answered.*
 2. The owner's sentence may name the release and switches ("release it and turn on mp-attendance"). Run `release.yml` for the commit only if the sentence releases it. *Done when `verify-deploy --env production --sha <commit>` exits 0.*
-3. `flags release --env production --sha <commit> --by <name> --word "<the owner's sentence>" --note "<each approved line>" --flag <each switch the owner named>`. A switch the owner did not name is not passed. *Done when it prints "the release … is recorded" and `flags notes --env production` shows what the owner approved and nothing else.*
+3. `flags release --env production --sha <commit> --by <name> --word "<the owner's sentence>" --note "<each approved line>" --flag <each switch the owner named>`. A switch the owner did not name is not passed. A feature that went on because its switch was removed has no switch to pass: if the notes lack its line, give the approved line as a `--note`. *Done when it prints "the release … is recorded" and `flags notes --env production` shows what the owner approved and nothing else.*
 
 **Something a switch turned on is broken in live.** `flags off --env production --flag <name> --by <name> --broken "<what broke>" --seen <the address or check output>`. It switches off what depends on it too and prints the after-report: send that to the owner at once. *Done when `flags status --env production` shows it OFF and the owner has the report.*
 
@@ -181,7 +181,7 @@ To undo a release that is not broken, the owner decides; the command is `rollbac
 
 ### Never, on pre-prod
 
-- Never run `bootstrap-site --apply`, `bootstrap --env preprod --apply` or `rollback --apply` without the user's approval of the plan it will carry out.
+- Never run `bootstrap-site --apply`, `bootstrap --env preprod --apply` or `rollback --apply` without the user's approval of the plan it will carry out. The one exception: a release that is broken in live, by the two questions above, is rolled back at once to the last released version and reported after.
 - Never create an Access app on a path of the pre-prod hostname, and never add a Bypass policy to the whole-host app.
 - Never make `check-env` pass by pointing `env.preprod` at a live database, bucket, service or hostname, and never pass `--allow-cron` for a cron the user did not name.
 - Never copy a secret from prod, and never put the setup token or the service token's secret into a file, a log or the conversation.
@@ -190,7 +190,7 @@ To undo a release that is not broken, the owner decides; the command is `rollbac
 
 ## Never
 
-- Never run `--apply` without the user's approval of the plan it will carry out.
+- Never run `--apply` without the user's approval of the plan it will carry out. The one exception is `rollback --env production --apply` for a release that is broken in live, by the two questions under "Pre-prod", back to the last released version: at once, reported after.
 - Never print, log or echo a token. The script reads them from the keychain itself.
 - Never give GitHub the setup token; only the narrow deploy token goes into `CLOUDFLARE_API_TOKEN`.
 - Never widen an Access app beyond `<domain>/<prefix>` and `<domain>/<prefix>/*`, or a Worker route beyond `<domain>/<prefix>*`, whose Worker passes every path outside the prefix to the origin.

@@ -41,10 +41,10 @@ import { applyRollback, formatStatus, fullSha, planRollback, releaseGate, runnin
 import { PREPROD, PRODUCTION, SERVICE_TOKEN_NAME, parseEnvironment, preprodHost } from "./lib/env.mjs";
 import {
   declarationAt, envName, findStore, flipRequestProblems, formatAfterReport, formatEntry, formatReport, formatStatus as formatFlagStatus,
-  noteProblem, planFlip, readLog, readState, runningCommit, servedNotes, sinceLastRelease, storedOn, writeFlip,
+  planFlip, readLog, readState, runningCommit, servedNotes, sinceLastRelease, storedOn, writeFlip,
 } from "./lib/flags.mjs";
 import { applyFlagStore, formatFlagStorePlan, planFlagStore, usesFlags } from "./lib/flags-bootstrap.mjs";
-import { FLAGS_FILE, emptyDeclaration, isScanned, parseFlagsFile, scanReads, usageFindings } from "./lib/flags-file.mjs";
+import { FLAGS_FILE, emptyDeclaration, isScanned, lineProblem, parseFlagsFile, scanReads, usageFindings } from "./lib/flags-file.mjs";
 import { NOTES_KEY, readKey } from "./lib/flags-store.mjs";
 import { cloneRepo } from "./lib/local.mjs";
 import { RELEASE_BRANCH, applyBranchRestriction, checkBranchRestriction, planBranchRestriction } from "./lib/branch-policy.mjs";
@@ -138,7 +138,7 @@ pre-prod (preprod.<domain>, every app behind one sign-in app; the README has the
   not set. Only bootstrap and bootstrap-site read the setup token.
 
 feature switches (one key-value store for each app and environment; the README has the whole contract):
-  portfolio-app flags check [--clone <dir>] [--declaration-only] [--reader-call <function>…]
+  portfolio-app flags check [--clone <dir>]
       For an app's CI. Refuses a flags.json with a malformed entry, an unknown dependency, a
       dependency cycle or a name used before; a switch the code reads but the file does not
       declare; and a declared switch nothing reads. The code is searched as text, in the
@@ -453,27 +453,25 @@ async function flagsCheckCommand(values, { run, log }) {
   log(`portfolio-app flags check — ${found.missing ? `no ${FLAGS_FILE} in ${cloneDir}` : join(cloneDir, FLAGS_FILE)}`);
   const problems = [...found.problems];
   const notes = [];
-  let scanned = null;
-  if (!values["declaration-only"]) {
-    const listed = run("git", ["-C", cloneDir, "ls-files"]);
-    if (listed.code !== 0) problems.push(`the tracked files of ${cloneDir} could not be listed, so which switches the code reads is unknown (run it in a checkout, or pass --declaration-only)`);
-    else {
-      const files = [];
-      for (const file of listed.stdout.split("\n").filter((f) => f && isScanned(f))) {
-        const path = join(cloneDir, file);
-        if (existsSync(path) && statSync(path).isFile() && statSync(path).size <= 2 * 1024 * 1024) files.push({ path: file, text: readFileSync(path, "utf8") });
-      }
-      scanned = files.length;
-      const usage = usageFindings(found.declaration, scanReads(files, { readerCalls: values["reader-call"] ?? [] }));
-      problems.push(...usage.problems);
-      notes.push(...usage.notes);
+  let scanned = 0;
+  const listed = run("git", ["-C", cloneDir, "ls-files"]);
+  if (listed.code !== 0) problems.push(`the tracked files of ${cloneDir} could not be listed, so which switches the code reads is unknown (run it in a checkout)`);
+  else {
+    const files = [];
+    for (const file of listed.stdout.split("\n").filter((f) => f && isScanned(f))) {
+      const path = join(cloneDir, file);
+      if (existsSync(path) && statSync(path).isFile() && statSync(path).size <= 2 * 1024 * 1024) files.push({ path: file, text: readFileSync(path, "utf8") });
     }
+    scanned = files.length;
+    const usage = usageFindings(found.declaration, scanReads(files));
+    problems.push(...usage.problems);
+    notes.push(...usage.notes);
   }
   for (const problem of problems) log(`✗ ${problem}`);
   for (const note of notes) log(`· ${note}`);
   const count = Object.keys(found.declaration.flags).length;
   if (problems.length === 0) {
-    log(`✓ ${count} switch${count === 1 ? "" : "es"} declared, ${found.declaration.retired.length} retired${scanned === null ? "; the code was not searched" : `; every one is read and every read is declared (${scanned} source file${scanned === 1 ? "" : "s"} searched)`}`);
+    log(`✓ ${count} switch${count === 1 ? "" : "es"} declared, ${found.declaration.retired.length} retired; every one is read and every read is declared (${scanned} source file${scanned === 1 ? "" : "s"} searched)`);
   }
   log(problems.length === 0 ? "the switches are declared soundly" : "the switches are NOT declared soundly — refusing");
   return problems.length === 0 ? 0 : 1;
@@ -573,7 +571,7 @@ async function flagsFlipCommand(to, values, deps) {
     return 0;
   }
   const notes = await readKey(ctx.cf, ctx.store.id, NOTES_KEY);
-  const written = await writeFlip(writer(ctx, deps), { store: ctx.store, environment: ctx.environment, state, notes, declaration: running.declaration, changes: plan.changes, request, commit: running.commit });
+  const written = await writeFlip(writer(ctx, deps), { store: ctx.store, environment: ctx.environment, state, notes, declaration: running.from === "commit" ? running.declaration : null, changes: plan.changes, request, commit: running.commit });
   const code = await reportWrite(ctx, deps, written);
   if (emergency && ctx.environment === PRODUCTION) for (const line of ["", ...formatAfterReport(written.entry, { repo: ctx.repo })]) deps.log(line);
   deps.log(code === 0 ? "done" : "written, but not confirmed");
@@ -586,7 +584,7 @@ async function flagsReleaseCommand(values, deps) {
   const sha = shaArg(values.sha, "--sha");
   const notes = values.note ?? [];
   for (const note of notes) {
-    const problem = noteProblem(note);
+    const problem = lineProblem(note);
     if (problem) throw new UsageError(`--note "${note}" ${problem}`);
   }
   const ctx = await flagsContext(values, deps, "release");
@@ -654,7 +652,9 @@ async function flagsReportCommand(values, deps) {
   const side = async (environment) => {
     const ctx = { cf, configs, environment, cloneDir, store: await findStore(cf, { repo, environment, configs }) };
     const running = await runningDeclaration(ctx, deps.run);
-    return { store: ctx.store, commit: running.commit, declaration: running.declaration, state: await readState(cf, ctx.store.id) };
+    // A commit whose flags.json cannot be read is not described from the clone's own file.
+    const commit = running.from === "commit" ? running.commit : { ...running.commit, sha: null, problem: running.unread };
+    return { store: ctx.store, commit, declaration: running.declaration, state: await readState(cf, ctx.store.id) };
   };
   const preprod = await side(PREPROD);
   const live = await side(PRODUCTION);
@@ -885,8 +885,6 @@ export const OPTIONS = {
   "with-dependants": { type: "boolean", default: false },
   note: { type: "string", multiple: true },
   entry: { type: "string" },
-  "declaration-only": { type: "boolean", default: false },
-  "reader-call": { type: "string", multiple: true },
   "flags-only": { type: "boolean", default: false },
   "files-only": { type: "boolean", default: false },
 };

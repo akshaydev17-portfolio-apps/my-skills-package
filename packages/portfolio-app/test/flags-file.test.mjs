@@ -2,6 +2,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { cyclesOf, dependantsOf, dependenciesOf, isScanned, parseFlagsFile, scanReads, usageFindings } from "../skills/portfolio-app/scripts/lib/flags-file.mjs";
 import { main } from "../skills/portfolio-app/scripts/portfolio-app.mjs";
 import { loadAction, runAction } from "./action-runner.mjs";
@@ -61,12 +62,21 @@ test("the scan finds reads in JavaScript and Python by their literal name, and s
     { path: "api/main.py", text: `if client.get_boolean_value("three", False):\n    pass\nx = client.get_boolean_details('four', False)\n` },
     { path: "src/b.js", text: `const name = pick();\nawait client.getBooleanValue(name, false);\nawait client.getBooleanValue("five", true);\n` },
     { path: "src/provider.js", text: `async function getBooleanValue(flagKey, fallback) { return fallback; }\nclass C { getBooleanDetails(key) { return key; } }\n` },
-    { path: "src/wrapped.js", text: `if (await isOn(env, "six")) {}\n` },
-  ], { readerCalls: ["isOn"] });
-  assert.deepEqual([...scan.reads.keys()].sort(), ["five", "four", "one", "six", "three", "two"]);
+  ]);
+  assert.deepEqual([...scan.reads.keys()].sort(), ["five", "four", "one", "three", "two"]);
   assert.deepEqual(scan.reads.get("two"), ["src/a.ts:2"]);
   assert.deepEqual(scan.dynamic, ["src/b.js:2"], "a name built at run time is listed; a definition of the function is not a read");
   assert.deepEqual(scan.defaultsOn, [`src/b.js:3 ("five")`]);
+});
+
+test("a name put together at run time is listed as one the scan cannot read, never as a read of its first part", () => {
+  const scan = scanReads([{ path: "src/a.js", text: [
+    "getBooleanValue(`mp-${kind}`, false);", `getBooleanValue("mp-" + kind, false);`, `getBooleanValue('mp-'.concat(kind), false);`,
+    "getBooleanValue(`plain`, false);", `getBooleanValue("alone");`,
+  ].join("\n") }]);
+  assert.deepEqual([...scan.reads.keys()], ["plain", "alone"]);
+  assert.deepEqual(scan.dynamic, ["src/a.js:1", "src/a.js:2", "src/a.js:3"]);
+  assert.deepEqual(usageFindings(parseFlagsFile(flagsJson({ plain: flag(), alone: flag() })).declaration, scan).problems, []);
 });
 
 test("which files are searched: tracked source, not tests, not dependencies, not the reader itself", () => {
@@ -102,10 +112,8 @@ test("flags check passes a sound app and prints no token; it refuses each fault 
   const unread = await cli(main, flagsWorld(), ["flags", "check", "--clone", cloneOf({ ...DECLARED, extra: flag() })]);
   assert.equal(unread.code, 1);
   assert.match(unread.out, /✗ "extra" is declared but nothing reads it/);
-  const declarationOnly = await cli(main, flagsWorld(), ["flags", "check", "--clone", cloneOf({ ...DECLARED, extra: flag() }), "--declaration-only"]);
-  assert.equal(declarationOnly.code, 0, "--declaration-only does not search the code");
 
-  const cycle = await cli(main, flagsWorld(), ["flags", "check", "--clone", cloneOf({ a: flag({ depends_on: ["b"] }), b: flag({ depends_on: ["a"] }) }), "--declaration-only"]);
+  const cycle = await cli(main, flagsWorld(), ["flags", "check", "--clone", cloneOf({ a: flag({ depends_on: ["b"] }), b: flag({ depends_on: ["a"] }) })]);
   assert.equal(cycle.code, 1);
   assert.match(cycle.out, /✗ dependency cycle: a → b → a/);
 });
@@ -126,13 +134,18 @@ test("flags check on a repo with no flags.json passes, unless its code already r
 
 test("actions/flags-check runs the same check from a job, with no credential", () => {
   const action = loadAction(new URL("../../../actions/flags-check/action.yml", import.meta.url));
-  const sound = runAction(action, { with: { clone: cloneOf(), "declaration-only": "true" }, cwd: process.cwd() });
+  const checkout = (dir) => {
+    execFileSync("git", ["-C", dir, "init", "-q"]);
+    execFileSync("git", ["-C", dir, "add", "."]);
+    return dir;
+  };
+  const sound = runAction(action, { with: { clone: checkout(cloneOf()) }, cwd: process.cwd() });
   assert.equal(sound.code, 0, sound.stderr + sound.stdout);
   assert.match(sound.stdout, /the switches are declared soundly/);
-  const cyclic = runAction(action, { with: { clone: cloneOf({ a: flag({ depends_on: ["b"] }), b: flag({ depends_on: ["a"] }) }), "declaration-only": "true" }, cwd: process.cwd() });
+  const cyclic = runAction(action, { with: { clone: checkout(cloneOf({ a: flag({ depends_on: ["b"] }), b: flag({ depends_on: ["a"] }) })) }, cwd: process.cwd() });
   assert.equal(cyclic.code, 1);
   assert.match(cyclic.stdout, /dependency cycle/);
-  // Without --declaration-only the job must be in a checkout: a directory git does not know is refused, not passed.
+  // The job must be in a checkout: a directory git does not know is refused, not passed.
   const notACheckout = runAction(action, { with: { clone: cloneOf() }, cwd: process.cwd() });
   assert.equal(notACheckout.code, 1);
   assert.match(notACheckout.stdout, /tracked files .* could not be listed/);

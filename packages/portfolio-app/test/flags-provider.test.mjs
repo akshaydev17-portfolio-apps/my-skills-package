@@ -8,9 +8,10 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { CACHE_TTL_SECONDS, NOTES_KEY, STATE_KEY, createFlagsProvider, publicReleaseNotes, resolveFlags } from "../skills/portfolio-app/reader/flags-provider.mjs";
 import { nextNotes, nextState } from "../skills/portfolio-app/scripts/lib/flags.mjs";
 import { parseFlagsFile } from "../skills/portfolio-app/scripts/lib/flags-file.mjs";
@@ -75,14 +76,13 @@ test("read-time dependency enforcement: a switch stored as on reads as off while
   assert.deepEqual(held, { value: false, variant: "off", reason: "STATIC", flagMetadata: { source: "store", cause: "dependency", heldBy: "mp-attendance" } });
   store.values[STATE_KEY] = stateOf("mp-attendance-chart", "mp-attendance");
   assert.equal((await read(p, "mp-attendance-chart")).value, true);
-  assert.deepEqual(await p.switchesOn(), ["mp-attendance", "mp-attendance-chart"]);
 });
 
 test("a switch stored as on but not declared by this build reads as off: a store ahead of the code turns nothing on", async () => {
   const older = { version: 1, flags: { "mp-attendance": DECLARED["mp-attendance"] }, retired: [] };
   const p = createFlagsProvider({ declared: older, store: fakeStore({ [STATE_KEY]: stateOf("mp-attendance", "bill-search") }), memoMs: 0, log: quiet });
   assert.equal((await read(p, "bill-search", true)).value, false);
-  assert.deepEqual(await p.switchesOn(), ["mp-attendance"]);
+  assert.equal((await read(p, "mp-attendance")).value, true);
 });
 
 test("the store read: one key, as JSON, cached at the edge for the shortest time KV allows", async () => {
@@ -114,7 +114,6 @@ test("when the store cannot be reached: the last state this copy read, and all o
   store.fail = "KV GET failed: 503 Service Unavailable";
   const cold = await read(p, "bill-search", true);
   assert.deepEqual(cold, { value: false, variant: "off", reason: "DEFAULT", flagMetadata: { source: "none", cause: "off" } });
-  assert.deepEqual(await p.switchesOn(), []);
 
   // It comes back, is read, and goes down again: the last reading is served, marked stale.
   store.fail = null;
@@ -184,11 +183,31 @@ test("a removed switch's line stays once the build lists it as retired with the 
   assert.equal((await read(p, "mp-attendance", true)).value, false, "the retired name itself is no longer a switch");
 });
 
-test("the reader is one file with no imports, so an app can copy it as it is", () => {
-  const text = readFileSync(new URL("../skills/portfolio-app/reader/flags-provider.mjs", import.meta.url), "utf8");
-  assert.doesNotMatch(text, /^\s*import\s/m);
-  assert.doesNotMatch(text, /\brequire\(/);
-  assert.doesNotMatch(text, /\bprocess\./, "nothing of Node: it runs in a Worker");
+test("after a rollback to a build that still declares the switch, the switch decides, whatever the stored line says", async () => {
+  const doc = { version: 1, updated: "2027-01-20T12:00:00Z", entries: [{ date: "2027-01-20", kind: "feature", flag: "mp-attendance", note: "MP pages now show attendance figures.", settled: true }] };
+  const store = fakeStore({ [STATE_KEY]: stateOf(), [NOTES_KEY]: doc });
+  assert.deepEqual((await provider(store).releaseNotes()).entries, []);
+  store.values[STATE_KEY] = stateOf("mp-attendance");
+  assert.equal((await provider(store).releaseNotes()).entries.length, 1);
+});
+
+test("the reader works alone, with no import and nothing of Node, so an app can copy it as it is", () => {
+  // Evaluated as a module in an empty global, where any import is refused.
+  const script = `
+    import { readFileSync } from "node:fs";
+    import vm from "node:vm";
+    const module = new vm.SourceTextModule(readFileSync(process.argv[1], "utf8"), {
+      context: vm.createContext({}), importModuleDynamically: (name) => { throw new Error("imports " + name); },
+    });
+    await module.link((name) => { throw new Error("imports " + name); });
+    await module.evaluate();
+    const values = { state: { flags: { x: { on: true } } }, "release-notes": { entries: [{ kind: "feature", flag: "x", date: "2027-01-20", note: "X is here." }] } };
+    const provider = module.namespace.createFlagsProvider({ declared: { flags: { x: { depends_on: [] } } }, store: { get: async (key) => values[key] } });
+    console.log(JSON.stringify([(await provider.resolveBooleanEvaluation("x", false)).value, (await provider.releaseNotes()).entries]));`;
+  const reader = fileURLToPath(new URL("../skills/portfolio-app/reader/flags-provider.mjs", import.meta.url));
+  const ran = spawnSync(process.execPath, ["--experimental-vm-modules", "--input-type=module", "-e", script, reader], { encoding: "utf8" });
+  assert.equal(ran.status, 0, ran.stderr);
+  assert.deepEqual(JSON.parse(ran.stdout), [true, [{ date: "2027-01-20", note: "X is here." }]]);
 });
 
 const sdkDir = process.env.OPENFEATURE_SDK_DIR;

@@ -192,59 +192,53 @@ export function nextState(state, changes, { at, entry }) {
 // ------------------------------------------------------------------------------------------
 // The release notes.
 
-/** One line a visitor reads; the same test as a flags.json sentence. */
-export function noteProblem(note) {
-  if (typeof note !== "string" || note.trim() === "" || note !== note.trim()) return "must be a sentence, without a space at either end";
-  if (/[\u0000-\u001f\u007f]/.test(note)) return "must be one line";
-  if (/[<>]/.test(note)) return "must be plain words, without < or >";
-  if (note.length > 200) return "must be at most 200 characters";
-  return null;
-}
-
 /**
  * The release-notes document after a flip or a release. It holds released features and
  * approved notes only:
- *   - a switch turned on adds its feature's line (the `release_note` of flags.json);
- *   - a switch turned off, for any reason, takes its line away;
- *   - a switch the running commit lists as retired keeps its line for good when the feature
- *     stayed ("settled": "on") and loses it when the feature was scratched;
- *   - `changeNotes` (a release's approved lines for changes that have no switch) are added;
- *   - last, every feature line whose switch does not read as on is dropped, whatever put it
- *     there. So the document never names a switch that is off.
+ *   - every switch that reads as on has its feature's line (the `release_note` of
+ *     flags.json), dated by when it was turned on;
+ *   - a switch turned off, for any reason, loses its line;
+ *   - a switch the running commit lists as retired keeps its line when the feature stayed
+ *     ("settled": "on") and loses it when the feature was scratched;
+ *   - a switch the running commit does not know (after a rollback) keeps its line while it is
+ *     stored as on. It is not served meanwhile: see publicReleaseNotes;
+ *   - `changeNotes` (a release's approved lines for changes that have no switch) are added.
+ * `declaration` is the flags.json of the commit the environment runs, or null when that could
+ * not be read: then only the lines of switches that are off go.
  * `refresh` re-reads each feature line's words from the declaration (a release does that).
  */
 export function nextNotes(notes, { declaration, state, changes = [], changeNotes = [], commit = null, at, refresh = false }) {
   const date = at.slice(0, 10);
   const flags = declaration?.flags ?? {};
-  const kept = declaration ? retiredOn(declaration) : new Set();
+  const kept = retiredOn(declaration);
   const scratched = new Set((declaration?.retired ?? []).filter((r) => r.settled === "scratched").map((r) => r.name));
-  let entries = (isObject(notes) && Array.isArray(notes.entries) ? notes.entries : [])
-    .filter((e) => isObject(e) && typeof e.note === "string" && typeof e.date === "string" && (e.kind === "change" || (e.kind === "feature" && typeof e.flag === "string")))
-    .map((e) => ({ ...e }));
-  const before = JSON.stringify(entries);
+  const resolved = resolveFlags(flags, state.flags);
+  const changedNames = new Set(changes.map((c) => c.name));
+  const keepsLine = (name) => {
+    if (changedNames.has(name) || scratched.has(name)) return false;
+    if (resolved.has(name)) return resolved.get(name).on;
+    return kept.has(name) || isStoredOn(state, name);
+  };
+  const stored = (isObject(notes) && Array.isArray(notes.entries) ? notes.entries : [])
+    .filter((e) => isObject(e) && typeof e.note === "string" && typeof e.date === "string" && (e.kind === "change" || (e.kind === "feature" && typeof e.flag === "string")));
 
-  entries = entries.filter((e) => !(e.kind === "feature" && scratched.has(e.flag)));
-  for (const e of entries) if (e.kind === "feature" && kept.has(e.flag)) e.settled = true;
-  for (const change of changes) {
-    entries = entries.filter((e) => !(e.kind === "feature" && e.flag === change.name && e.settled !== true));
-    if (change.to === "on" && flags[change.name]) entries.unshift({ date, kind: "feature", flag: change.name, note: flags[change.name].release_note });
-  }
-  if (refresh) for (const e of entries) if (e.kind === "feature" && e.settled !== true && flags[e.flag]) e.note = flags[e.flag].release_note;
-  const fresh = changeNotes.filter((note) => !entries.some((e) => e.kind === "change" && e.note === note && e.commit === commit));
-  entries.unshift(...fresh.map((note) => ({ date, kind: "change", note, ...(commit ? { commit } : {}) })));
-
-  const resolved = declaration ? resolveFlags(flags, state.flags) : null;
-  entries = entries.filter((e) => e.kind !== "feature" || e.settled === true || (isStoredOn(state, e.flag) && (!resolved || resolved.get(e.flag)?.on === true)));
+  const lines = stored.filter((e) => e.kind === "change" || keepsLine(e.flag))
+    .map((e) => (refresh && e.kind === "feature" && flags[e.flag] ? { ...e, note: flags[e.flag].release_note } : e));
+  const listed = new Set(lines.filter((e) => e.kind === "feature").map((e) => e.flag));
+  const features = [...resolved].filter(([name, flag]) => flag.on && !listed.has(name))
+    .map(([name]) => ({ date: typeof state.flags[name].since === "string" ? state.flags[name].since.slice(0, 10) : date, kind: "feature", flag: name, note: flags[name].release_note }));
+  const fresh = changeNotes.filter((note) => !lines.some((e) => e.kind === "change" && e.note === note && e.commit === commit))
+    .map((note) => ({ date, kind: "change", note, ...(commit ? { commit } : {}) }));
   // Newest first; lines of one day keep the order they were written in.
-  entries = entries.map((e, i) => [e, i]).sort(([a, i], [b, j]) => b.date.localeCompare(a.date) || i - j).map(([e]) => e);
-  const changed = JSON.stringify(entries) !== before;
-  return { doc: { version: 1, updated: changed || !isObject(notes) ? at : notes.updated ?? at, entries }, changed: changed || !isObject(notes) };
+  const entries = [...fresh, ...features, ...lines].map((e, i) => [e, i]).sort(([a, i], [b, j]) => b.date.localeCompare(a.date) || i - j).map(([e]) => e);
+  const changed = !isObject(notes) || JSON.stringify(entries) !== JSON.stringify(stored);
+  return { doc: { version: 1, updated: changed ? at : notes.updated ?? at, entries }, changed };
 }
 
 /** What a release-notes page serves from `notes`: `{ entries: [{ date, note }], updated }`, with no switch named. */
 export function servedNotes(notes, { declaration, state }) {
   const flags = declaration?.flags ?? {};
-  return publicReleaseNotes(notes, resolveFlags(flags, state.flags), declaration ? retiredOn(declaration) : new Set());
+  return publicReleaseNotes(notes, resolveFlags(flags, state.flags), retiredOn(declaration));
 }
 
 // ------------------------------------------------------------------------------------------
@@ -306,7 +300,8 @@ export function formatAfterReport(entry, { repo }) {
 
 /**
  * Writes `changes` (and, for a release, its record) to the store: the log entry, the state
- * and the release notes go in one request. Returns `{ entry, state, notes }`.
+ * and the release notes go in one request. Returns `{ entry, state, notes }`. `declaration` is
+ * the running commit's, or null when it could not be read.
  */
 export async function writeFlip({ cf, randomBytes, now }, { store, environment, state, notes, declaration, changes, request, commit, release = null }) {
   const at = new Date(now()).toISOString().replace(/\.\d{3}Z$/, "Z");
@@ -428,13 +423,16 @@ export function formatReport({ repo, preprod, live, merged, gate, sinceRelease, 
   lines.push("");
 
   const next = preprod.declaration;
-  const names = [...new Set([...Object.keys(next.flags), ...Object.keys(live.declaration.flags)])].sort();
+  const liveKept = retiredOn(live.declaration);
+  const arrivesOn = [...retiredOn(next)].filter((name) => !liveKept.has(name));
+  const names = [...new Set([...Object.keys(next.flags), ...Object.keys(live.declaration.flags), ...arrivesOn])].sort();
   const inPreprod = resolveFlags(next.flags, preprod.state.flags);
   const liveNow = resolveFlags(live.declaration.flags, live.state.flags);
   const liveAfter = resolveFlags(next.flags, live.state.flags);
   const turnable = [];
   const notYet = [];
   const goesOff = [];
+  const goesOn = [];
   if (names.length === 0) lines.push(`Features behind a switch: none.`);
   else {
     const rows = [["Feature", "What a visitor will see", "Pre-prod", "Live now", "After this release", ""]];
@@ -442,19 +440,25 @@ export function formatReport({ repo, preprod, live, merged, gate, sinceRelease, 
       const flag = next.flags[name] ?? live.declaration.flags[name];
       const here = name in next.flags;
       const there = name in live.declaration.flags;
-      const now_ = there ? (liveNow.get(name).on ? "ON" : "OFF") : "-";
+      const isOn = there ? liveNow.get(name).on : liveKept.has(name);
+      const now_ = there ? (isOn ? "ON" : "OFF") : isOn ? "always on" : "-";
       let after = here ? (liveAfter.get(name).on ? "ON" : "OFF") : "-";
       let remark;
       const retired = next.retired.find((r) => r.name === name);
       if (!here) {
         after = retired?.settled === "on" ? "always on" : "gone";
         remark = retired ? (retired.settled === "on" ? "the switch is removed, the feature stays" : "scratched: the feature is removed") : "no longer declared";
-      } else if (now_ === "ON" && after === "OFF") {
-        remark = `WOULD GO OFF: it now needs ${liveAfter.get(name).heldBy.join(", ")}, off in live`;
+      } else if (isOn && after === "OFF") {
+        const { cause, heldBy } = liveAfter.get(name);
+        remark = `WOULD GO OFF: ${cause === "dependency" ? `it now needs ${heldBy.join(", ")}, off in live` : "its switch is off in live"}`;
         goesOff.push(name);
-      } else if (after === "ON") remark = "stays on";
+      } else if (after === "ON") remark = isOn ? "stays on" : "its switch is already on in live's store";
       else remark = there ? "code is already live, switched off" : "code arrives, stays off";
-      rows.push([name, flag.description, here ? (inPreprod.get(name).on ? "ON" : "OFF") : "-", now_, after, remark]);
+      if (!isOn && (after === "ON" || after === "always on")) {
+        remark = `WOULD GO ON: ${remark}`;
+        goesOn.push(name);
+      }
+      rows.push([name, flag?.description ?? `(its switch was removed in ${retired.pr})`, here ? (inPreprod.get(name).on ? "ON" : "OFF") : "-", now_, after, remark]);
       if (here && after === "OFF") {
         if (inPreprod.get(name).on) {
           const needs = dependenciesOf(next.flags, name).filter((d) => !liveAfter.get(d)?.on);
@@ -465,8 +469,11 @@ export function formatReport({ repo, preprod, live, merged, gate, sinceRelease, 
     lines.push(`Features behind a switch`, ...table(rows));
   }
   lines.push("");
-  if (goesOff.length > 0) lines.push(`WARNING: this release would switch off ${goesOff.join(", ")} in live, by a new dependency. Turn the dependency on with the release, or do not release.`);
-  lines.push(`The release turns nothing on. To turn a feature on in live, name it.`);
+  if (goesOff.length > 0) lines.push(`WARNING: this release would switch off ${goesOff.join(", ")} in live. Turn on what it needs with the release, or do not release.`);
+  if (goesOn.length > 0) {
+    lines.push(`WARNING: this release would turn on ${goesOn.join(", ")} in live, with no flip. The owner's word for the release must name ${goesOn.length > 1 ? "them" : "it"}; without that, do not release.`);
+    lines.push(`To turn any other feature on in live, name it.`);
+  } else lines.push(`The release turns nothing on. To turn a feature on in live, name it.`);
   lines.push(`  Can be turned on after this release:   ${turnable.length > 0 ? turnable.join("; ") : "none"}`);
   lines.push(`  Cannot be turned on yet:               ${notYet.length > 0 ? notYet.join("; ") : "none"}`);
   lines.push(`Since the last release:                  ${sinceRelease === null ? "live's log could not be read" : sinceRelease.emergencies.length === 0 ? "no emergency switch-off" : `${sinceRelease.emergencies.length} emergency switch-off${sinceRelease.emergencies.length === 1 ? "" : "s"} (${sinceRelease.emergencies.map((e) => `${e.changes.map((c) => c.name).join(", ")} on ${e.at.slice(0, 10)}`).join("; ")})`}`);

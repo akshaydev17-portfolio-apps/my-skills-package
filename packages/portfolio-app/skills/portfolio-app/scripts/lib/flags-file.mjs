@@ -33,7 +33,7 @@ const MAX_LINE = 200;
 const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 const isDate = (v) => typeof v === "string" && DATE.test(v) && !Number.isNaN(Date.parse(`${v}T00:00:00Z`)) && new Date(`${v}T00:00:00Z`).toISOString().startsWith(v);
 /** One line a person reads: not empty, no line break or control character, no markup, not too long. */
-function lineProblem(value) {
+export function lineProblem(value) {
   if (typeof value !== "string" || value.trim() === "") return "must be a sentence";
   if (value !== value.trim()) return "must not start or end with a space";
   if (/[\u0000-\u001f\u007f]/.test(value)) return "must be one line";
@@ -161,13 +161,12 @@ export function dependantsOf(flags, name) {
 // Which switches the code reads.
 //
 // Cheap on purpose: a text search of the tracked source files for a call of the OpenFeature
-// boolean evaluation whose first argument is a string literal. It finds
+// boolean evaluation whose first argument is a string literal and nothing more. It finds
 //     client.getBooleanValue("name", false)      getBooleanDetails("name", false)       JavaScript, TypeScript
 //     client.get_boolean_value("name", False)    get_boolean_details("name", False)     Python
-// and any function named with --reader-call, by the first string literal among its arguments.
 // It does not run or parse the code, so: a call inside a comment or a string counts as a
 // read; a name built at run time cannot be seen (such a call is listed, and does not fail
-// the check); a read through a wrapper is seen only when the wrapper is named.
+// the check); a read through an app's own wrapper is not seen by its name.
 
 const SOURCE = /\.(?:[cm]?[jt]sx?|py|vue|svelte|astro)$/;
 const SKIPPED = /(?:^|\/)(?:node_modules|vendor|dist|build|\.next|\.open-next|tests?|__tests__|fixtures)\/|(?:\.|_)(?:test|spec)\.[^/]+$|(?:^|\/)test_[^/]+\.py$|(?:^|\/)conftest\.py$|(?:^|\/)flags-provider\.mjs$/;
@@ -181,25 +180,19 @@ export const isScanned = (path) => SOURCE.test(path) && !SKIPPED.test(path);
  * switch name to the places that read it, `dynamic` lists calls whose name is not a literal,
  * `defaultsOn` lists reads whose default value is written as true.
  */
-export function scanReads(files, { readerCalls = [] } = {}) {
+export function scanReads(files) {
   const reads = new Map();
   const dynamic = [];
   const defaultsOn = [];
-  const escape = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const calls = new RegExp(`(?<![\\w$])(${[...STANDARD_CALLS, ...readerCalls].map(escape).join("|")})\\s*\\(`, "g");
-  const literal = /^\s*(["'`])([^"'`\n]*)\1/;
+  const calls = new RegExp(`(?<![\\w$])(?:${STANDARD_CALLS.join("|")})\\s*\\(`, "g");
+  // The whole argument, so neither `mp-${k}` nor "mp-" + k is taken for a name.
+  const literal = /^\s*(["'`])((?:(?!\$\{)[^"'`\n])*)\1(?=\s*[,)])/;
   for (const { path, text } of files) {
     for (const match of text.matchAll(calls)) {
       const line = text.slice(0, match.index).split("\n").length;
       const where = `${path}:${line}`;
       const rest = text.slice(match.index + match[0].length, match.index + match[0].length + 400);
-      let found = literal.exec(rest);
-      if (!found && !STANDARD_CALLS.includes(match[1])) {
-        // A wrapper may take the switch's name after other arguments: the first literal before the call closes.
-        const inside = rest.split(")")[0];
-        const later = /(["'`])([^"'`\n]*)\1/.exec(inside);
-        if (later) found = [later[0], later[1], later[2]];
-      }
+      const found = literal.exec(rest);
       if (!found) {
         // A definition is not a read: `function name(…`, `def name(…`, or a method `name(…) {`.
         const before = text.slice(Math.max(0, match.index - 12), match.index);
@@ -210,7 +203,7 @@ export function scanReads(files, { readerCalls = [] } = {}) {
       const name = found[2];
       if (!reads.has(name)) reads.set(name, []);
       reads.get(name).push(where);
-      if (STANDARD_CALLS.includes(match[1]) && /^\s*,\s*(?:true|True)\b/.test(rest.slice(found[0].length))) defaultsOn.push(`${where} ("${name}")`);
+      if (/^\s*,\s*(?:true|True)\b/.test(rest.slice(found[0].length))) defaultsOn.push(`${where} ("${name}")`);
     }
   }
   return { reads, dynamic, defaultsOn };

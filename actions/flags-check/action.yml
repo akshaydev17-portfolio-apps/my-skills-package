@@ -8,13 +8,6 @@ inputs:
     description: "The checkout of the app's repo."
     required: false
     default: "."
-  declaration-only:
-    description: "true to check flags.json alone and not search the code for reads."
-    required: false
-    default: "false"
-  reader-call:
-    description: "Names of the app's own functions that read a switch (the name is their first string argument), one per line. getBooleanValue and its kin are always searched for."
-    required: false
 runs:
   using: composite
   steps:
@@ -22,6 +15,4 @@ runs:
       shell: bash
       env:
         INPUT_CLONE: ${{ inputs.clone }}
-        INPUT_DECLARATION_ONLY: ${{ inputs.declaration-only }}
-        INPUT_READER_CALL: ${{ inputs.reader-call }}
       run: node "$GITHUB_ACTION_PATH/../../packages/portfolio-app/skills/portfolio-app/scripts/portfolio-app.mjs" action flags-check
