@@ -38,6 +38,9 @@ That rule had three faults.
    `portfolio-app-actions` and `patch`, `minor` or `major` counts the next version from the
    highest existing fixed tag and tags the head of `main`. It refuses a tag that exists, a
    commit off `main`, and a commit `ci` did not pass. Nobody tags by hand.
+   *Made plain on 2026-12-29: the workflow cuts nothing by itself. A version is cut by a
+   dispatch, and the dispatch waits for the owner's word for that version (RELEASING.md,
+   "Cutting a version").*
 3. **Every app pins the exact version** on every `uses:` line. No app uses a moving tag. A
    moving `v<major>` tag may exist for convenience; the workflow neither creates nor moves one.
 4. **Dependabot proposes upgrades.** Each app repo turns on the `github-actions` updater. A new
@@ -61,8 +64,8 @@ That rule had three faults.
   Its cost: it is one version line for the whole repository, so no second set of actions here
   could have versions of its own in this form.
 - **`<name>/vX.Y.Z`, for each action or for the set.** Dependabot supports it and treats each
-  prefix as its own line. Rejected because the nine actions are one tool run from one checkout:
-  nine lines would let an app mix versions of a tool that is tested as one. One prefix for the
+  prefix as its own line. Rejected because the actions are one tool run from one checkout:
+  a line for each would let an app mix versions of a tool that is tested as one. One prefix for the
   set would work and buys nothing until a second set exists; a pin would read
   `actions/check-env@portfolio-app-actions/v2.0.0`.
 - **`<package>@X.Y.Z`, the form of the npm package tags.** Rejected: Dependabot does not read a
@@ -109,6 +112,10 @@ That rule had three faults.
 - "Fixed" is held by the workflow, which refuses an existing tag and never forces a push. It is
   not held against a person with push access using git directly. A tag ruleset on `v*.*.*`
   that blocks updates and deletions would hold that too; none is set by this decision.
+  *Corrected on 2026-12-29: one is set now, with the owner's approval. The repository ruleset
+  "lock version tags" blocks every update and deletion of a `vX.Y.Z` tag and of a package tag,
+  for everyone. Creating a tag is not restricted, so the workflow cuts versions as before
+  (RELEASING.md, "Version tags cannot be moved or deleted").*
 - No tag of the bare form `X.Y.Z` may ever be created in this repository: Dependabot would read
   it as a version of the actions.
 - How Dependabot reads the tags was read in its source and documentation, not yet seen in a run

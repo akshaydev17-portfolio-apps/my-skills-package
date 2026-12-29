@@ -139,11 +139,21 @@ export async function planRollback(cf, workers, sha) {
   return actions;
 }
 
-/** Makes each planned version the one serving traffic, in the order planned. Bindings, data and secrets are not changed by a rollback. */
+/**
+ * Makes each planned version the one serving traffic, in the order planned. Bindings, data and
+ * secrets are not changed by a rollback. When a Worker refuses, the error names the ones that
+ * are back already and the ones that are not.
+ */
 export async function applyRollback({ cf, log }, actions, sha) {
   if (actions.some((a) => a.state === "conflict")) throw new Error("refusing to roll back: a Worker has no version for that commit, so the app would end up on two commits");
-  for (const action of actions.filter((a) => a.state === "create")) {
-    await deployWorkerVersion(cf, action.worker, action.versionId, `rollback to ${sha}`);
+  const planned = actions.filter((a) => a.state === "create");
+  for (const [i, action] of planned.entries()) {
+    try {
+      await deployWorkerVersion(cf, action.worker, action.versionId, `rollback to ${sha}`);
+    } catch (err) {
+      const names = (list) => list.map((a) => `"${a.worker}"`).join(", ") || "none";
+      throw new Error(`the rollback stopped at Worker "${action.worker}": ${err.message}. Rolled back so far: ${names(planned.slice(0, i))}. NOT rolled back: ${names(planned.slice(i))}. Run the same command again: it rolls back the ones that are left`);
+    }
     log(`  + Worker "${action.worker}" now serves version ${action.versionId} (${sha})`);
   }
 }

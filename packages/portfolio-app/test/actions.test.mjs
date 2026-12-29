@@ -75,6 +75,10 @@ test("each action hands its inputs to the command of its name: a bad value is re
     ["release-gate", { sha: SHA_A, repo: "not a repo", ...CREDENTIALS }, /release-gate needs --repo <owner\/name>/],
     ["rollback", { env: "preprod", to: "abc1234", apply: "true", ...CREDENTIALS }, /--to: "abc1234" is not a full 40-character commit sha/],
     ["rollback", { env: "preprod", to: SHA_A, apply: "yes", ...CREDENTIALS }, /input apply must be true or false, not "yes"/],
+    ["rollback", { env: "preprod", to: SHA_A, broken: "blank pages", seen: "smoke.py", by: "first-mate", ...CREDENTIALS }, /--broken and --seen are for a broken live release \(rollback --env production\)/],
+    ["rollback", { env: "production", to: SHA_A, broken: "blank pages", by: "first-mate", ...CREDENTIALS }, /a rollback of something broken needs both --broken "<what broke>" and --seen/],
+    ["flags-record-check", { sha: "abc1234", checked: "smoke.py", ...CREDENTIALS }, /--sha: "abc1234" is not a full 40-character commit sha/],
+    ["flags-record-check", { sha: SHA_A, checked: "smoke.py", by: "someone@example.com", ...CREDENTIALS }, /--by is a name on one line, not an email address/],
   ];
   for (const [name, given, message] of cases) {
     const r = run(name, given);
@@ -97,6 +101,17 @@ test("actions/seed is pre-prod only without being told, and release-gate takes t
   const gate = run("release-gate", { sha: "abc1234", ...CREDENTIALS });
   assert.equal(gate.inputs.repo, "owner/demo");
   assert.doesNotMatch(gate.stderr, /needs --repo/);
+});
+
+test("actions/flags-record-check is pre-prod only without being told, and says where the checks ran by default", () => {
+  assert.ok(!("env" in action("flags-record-check").inputs));
+  const github = { repository: "owner/demo", server_url: "https://github.com", run_id: "7", token: "gh-token-not-used" };
+  const r = run("flags-record-check", { sha: "abc1234", checked: "smoke.py", ...CREDENTIALS }, { github });
+  assert.doesNotMatch(r.stderr, /needs --env/);
+  assert.deepEqual({ repo: r.inputs.repo, run: r.inputs.run, by: r.inputs.by }, { repo: "owner/demo", run: "https://github.com/owner/demo/actions/runs/7", by: "pre-prod deploy job" });
+  assert.throws(() => run("flags-record-check", { sha: SHA_A, ...CREDENTIALS }), /input checked is required/);
+  // A plain rollback through the action is given no --broken, so it is the rollback it always was.
+  assert.equal(run("rollback", { env: "preprod", to: SHA_A, ...CREDENTIALS }).inputs.broken, "");
 });
 
 test("credentials are required inputs and reach the tool under the names a job's environment uses", () => {

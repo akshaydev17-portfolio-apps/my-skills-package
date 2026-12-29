@@ -82,10 +82,12 @@ export function checkBranchRestriction(run, repo) {
 /**
  * bootstrap's actions for the restriction: `[{ step: "branches", environment, state, summary, put?, post? }]`.
  * `creating` names the environments the same run creates before this step applies.
+ * `environments` are the ones this bootstrap answers for: both for `bootstrap --env preprod`,
+ * "production" alone for the live `bootstrap`, which must not need pre-prod to exist.
  */
-export function planBranchRestriction(run, repo, { creating = [] } = {}) {
+export function planBranchRestriction(run, repo, { creating = [], environments = RESTRICTED_ENVIRONMENTS } = {}) {
   const actions = [];
-  for (const environment of RESTRICTED_ENVIRONMENTS) {
+  for (const environment of environments) {
     const line = (state, summary, extra = {}) => actions.push({ step: "branches", environment, state, summary, ...extra });
     const found = readBranchRestriction(run, repo, environment);
     if (isRestricted(found)) line("ok", `environment "${environment}" accepts jobs from ${RELEASE_BRANCH} only`);

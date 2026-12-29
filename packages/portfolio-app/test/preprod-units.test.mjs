@@ -94,7 +94,7 @@ test("the action wrapper runs deploy-job commands only: never bootstrap or boots
     const err = [];
     const code = await main(["action", command].filter(Boolean), { fetch: null, run: () => { throw new Error("nothing runs"); }, log: () => {}, error: (l) => err.push(l), env: { INPUT_ENV: "preprod", INPUT_APPLY: "true" } });
     assert.equal(code, 2, String(command));
-    assert.match(err.join("\n"), /action needs one of: check-env, check-access, migrate, seed, verify-deploy, status, release-gate, rollback, flags-check$/m);
+    assert.match(err.join("\n"), /action needs one of: check-env, check-access, migrate, seed, verify-deploy, status, release-gate, rollback, flags-check, flags-record-check$/m);
   }
 });
 

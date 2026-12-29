@@ -2,7 +2,7 @@
 # Inputs reach the tool as environment variables, never as text in the shell line.
 # The job needs Node 20 or newer on its PATH.
 name: portfolio-app rollback
-description: "Plan, or with apply: true carry out, a rollback of each Worker to the version deployed from a commit."
+description: "Plan, or with apply: true carry out, a rollback of each Worker to the version deployed from a commit. With broken and seen, for a broken live release, it also switches off what was turned on since that version and prints the report the owner is owed."
 inputs:
   env:
     description: "preprod or production."
@@ -14,6 +14,19 @@ inputs:
     description: "true to roll back; anything else only prints the plan."
     required: false
     default: "false"
+  broken:
+    description: "production only, with seen and by: what broke, in one line. The rollback then also switches off every switch that was not on when that version was last live, records itself and prints the report the owner is owed."
+    required: false
+  seen:
+    description: "With broken: the address or check output that showed it."
+    required: false
+  by:
+    description: "With broken: who is rolling back. A name, not an email address."
+    required: false
+  repo:
+    description: "With broken: owner/name of the app's repo, which names its switch store."
+    required: false
+    default: "${{ github.repository }}"
   clone:
     description: "The checkout of the app's repo."
     required: false
@@ -36,6 +49,10 @@ runs:
         INPUT_ENV: ${{ inputs.env }}
         INPUT_TO: ${{ inputs.to }}
         INPUT_APPLY: ${{ inputs.apply }}
+        INPUT_BROKEN: ${{ inputs.broken }}
+        INPUT_SEEN: ${{ inputs.seen }}
+        INPUT_BY: ${{ inputs.by }}
+        INPUT_REPO: ${{ inputs.repo }}
         INPUT_CLONE: ${{ inputs.clone }}
         INPUT_WRANGLER: ${{ inputs.wrangler }}
         CLOUDFLARE_API_TOKEN: ${{ inputs.cloudflare-api-token }}

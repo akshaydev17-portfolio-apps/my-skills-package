@@ -17,9 +17,10 @@ commit each Worker runs that gates a release and drives a rollback.
 
 And it holds the shared part of feature switches (the [Feature switches](#feature-switches)
 section): the `flags.json` an app declares its switches in, the check its CI runs, a key-value
-store for each app and environment, the commands that turn a switch and record on whose word,
-the view the owner reads before a release, the record behind each app's release-notes page, and
-the OpenFeature provider an app's Worker reads switches through.
+store for each app and environment, the commands that turn a switch and record on whose word, the record that a switch passed its
+checks on pre-prod before it goes on in live, the view the owner reads before a release, the
+rollback of a broken release with its switches and its report, the record behind each app's
+release-notes page, and the OpenFeature provider an app's Worker reads switches through.
 
 Ships one skill (`skills/portfolio-app/SKILL.md`) and the script it drives
 (`skills/portfolio-app/scripts/portfolio-app.mjs`), which is also the package's `portfolio-app`
@@ -67,6 +68,24 @@ each one only filling in what is missing:
    skipped, one holding another value is updated, and for an app the run is about to create
    the plan says the AUD is known once it exists. An existing sign-in app whose answer has no
    AUD is a conflict. The owner never types either value.
+
+   Then it restricts that environment to jobs from the `main` branch, as its own block after
+   the plan:
+
+   ```
+   Branch restriction (GitHub environment "production" of <owner/name>)
+     + restrict environment "production" to jobs from main
+   ```
+
+   The environment holds the deploy token, so without the restriction a workflow file on any
+   branch could name it and deploy. `--apply` sends it after every other step of the run (a
+   custom branch policy with the one entry `main`) and prints `+ environment "production" now
+   accepts jobs from main only`. An environment that already takes jobs from `main` only shows
+   `✓` and is sent nothing. One that has reviewers or a wait timer, or lists a further branch
+   or tag, is not changed: the block shows a `!`, the run still exits 0, and it is set by hand
+   in the repo's Settings → Environments. [`check-env --repo`](#check-env-a-pre-prod-deploy-cannot-touch-a-live-resource)
+   keeps failing until it is. This command never reads or changes the `preprod` environment;
+   `bootstrap --env preprod` restricts both. `bootstrap --flags-only` does not do this step.
 
 ### `--public`: an app anyone can reach
 
@@ -496,8 +515,16 @@ a private browser window. The private probes need a real 3xx to the login, so a 
 The site has a private copy of itself at `preprod.<domain>`. Every app has a twin there, built
 from the same commit and the same Worker config as the live one, so a change runs in pre-prod
 before it is released. The commands in this section are the part of that which is the same for
-every app. `bootstrap` and `verify` without `--env` are not changed by any of it
-(`test/no-env-pinned.test.mjs` compares whole runs with ones recorded before pre-prod existed).
+every app. `verify` without `--env` is not changed by any of it, and `bootstrap` without
+`--env` in one place only: it now also restricts the GitHub environment `production` to `main`.
+`test/no-env-pinned.test.mjs` compares whole runs with ones recorded before pre-prod existed.
+A `bootstrap` run differs from its recording by exactly that step: two more printed lines after
+the plan (the block's heading and its one line), one more read
+(`gh api repos/<repo>/environments/production`), and with `--apply` two writes after the
+run's own (a `PUT` of the environment with the policy, a `POST` of the branch `main`) and one
+more printed line before `done`. The exit code, stderr, every HTTP call and the config written
+are as recorded, and so is every `verify` run; the test takes the step out, compares the rest
+with the recording whole, and compares the step with that list.
 
 ### Names are derived
 
@@ -571,7 +598,8 @@ each, plans:
   reviewers or a wait timer, or lists other branches, is not changed: the plan shows a `!` and
   it is set by hand in the repo's Settings → Environments (GitHub's API page does not say
   whether the call that sets the policy keeps reviewers, and the tool removes no entry).
-  `production` is restricted here and not by the live `bootstrap`, whose runs are pinned.
+  The live `bootstrap` restricts `production` too, so an app that is set up for live before it
+  has a pre-prod twin is not left open in between.
 - **Switch store**: `<repo>-flags-preprod`, when the clone has a `flags.json`
   ([Feature switches](#the-stores)).
 
@@ -784,6 +812,7 @@ portfolio-app verify-deploy --env <env> --sha <commit>
 portfolio-app status --env <env>
 portfolio-app release-gate --repo <owner/name> --sha <commit>
 portfolio-app rollback --env <env> --to <commit> [--apply]
+portfolio-app rollback --env production --to <commit> --broken "<what broke>" --seen <what showed it> --by <name> [--apply]
 ```
 
 A Worker whose serving version has no tag reads as "no commit tag" and fails `verify-deploy`
@@ -813,13 +842,17 @@ workflows may release because the gate passed. The fleet reports "ready for rele
 view of [`flags report`](#flags-report-what-the-owner-reads-before-a-release), stops, and runs
 `release.yml` only when the owner says so. A release that is broken in live is the exception in
 the other direction: it is rolled back at once to the last released version, with
-`rollback --env production --apply` and no approval first, and reported to the owner after;
+`rollback --env production --to <commit> --broken "…" --seen <…> --by <name> --apply` and no
+approval first, and reported to the owner after with the report that command prints
+([below](#a-broken-live-release-rollback---broken));
 "broken" is the two questions under [Turning a switch](#turning-a-switch). That needs no word
-because it only ever returns to a version the owner already approved. Every other `--apply`
+because it only ever returns to a version the owner already approved, and switches off without
+turning anything on. Every other `--apply`
 needs the owner's approval of its plan, a rollback for any other reason or to any other version
 included. And the two GitHub environments that hold the deploy token,
 `preprod` and `production`, take jobs from the `main` branch only: `bootstrap --env preprod`
-sets that, `check-env --repo` fails when it is missing, and it was set by hand on
+sets both and the live `bootstrap` sets `production`, `check-env --repo` fails when it is
+missing, and it was set by hand on
 `election-atlas` and `site-themes` on 2026-12-29 (read back that day: a custom branch policy
 with the one entry `main` on all four environments).
 
@@ -827,7 +860,99 @@ with the one entry `main` on all four environments).
 far back as Cloudflare lets a rollback reach) and makes it the one serving, in the order of
 `--wrangler` (by path when the configs are discovered). If any Worker has no such version it
 changes nothing, so an app is never left on two commits. It does not roll back D1, R2 or
-secrets; the bookmark `migrate` printed is the restore point for data.
+secrets; the bookmark `migrate` printed is the restore point for data. Without `--broken` and
+`--seen` it touches no switch store and makes no request to one: it is the command it was
+before feature switches, for pre-prod and for a rollback the owner asked for.
+
+#### A broken live release: `rollback --broken`
+
+```sh
+portfolio-app rollback --env production --to <the last released commit before it> \
+    --broken "<what broke>" --seen <the address or check output that showed it> --by <name> [--apply]
+```
+
+`--broken` and `--seen` make it the rollback of a broken release. It needs both, `--by`, and
+`--env production` (pre-prod is rolled back without them); it takes no `--word`, because it is
+the one change to live that runs before the owner is asked. It does three things, in this
+order:
+
+1. **The Workers**, exactly as `rollback` does, and under the same rule: if any Worker has no
+   version for the commit, nothing is changed. They go first and never wait for the switch
+   store, which is read only after they are back.
+2. **One write to the app's live switch store**, holding all of:
+   - *the switch-offs.* Every switch that is stored as on now and was not stored as on when
+     that version was last live goes off. "Was on then" is read from the store's own log: the
+     newest entry written while live ran that commit (the 200 newest entries are read). A newer
+     entry that was written while live's commit could not be read may be from that time too, so
+     a switch that is off in such an entry does not count as on then. A switch that was on then and is on now is left as it is. A switch that was on then and has
+     been switched off since stays off: the command never turns anything on. When the log has
+     no entry from that version (it was live before the app had a store, or more than 200
+     entries ago), nothing is known to have been on then, and every switch stored as on goes
+     off; the plan says which case it is;
+   - *the log entry*, kind `rollback`: the two commits, what was seen, who, the switches, and
+     that a report is owed;
+   - *the release record and the release notes.* When the record knows the commit, it is live
+     again in the record, the notes of every release recorded after it are withdrawn (as
+     [`flags rolled-back`](#the-release-record-and-the-release-notes-page) does), and the lines
+     of the switched-off features leave the page. So `flags rolled-back` is not run after this
+     command. When the record has never seen the commit, the record is left alone and the
+     command says to withdraw the notes one by one with `flags withdraw-note`.
+3. **The after-report**, printed after the write and kept with the log entry
+   (`flags log --env production --entry <id>` prints it again). Seven lines, in the order the
+   owner reads them: when live went from which commit back to which, and the notes no longer
+   served; what was seen; what was switched off with it; the commit live runs now and the
+   switches on; what was not touched (the app's data, every other switch, pre-prod); what puts
+   it back, which needs the owner's word (a new release, then each switch by name); what
+   happens next.
+
+```
+portfolio-app rollback --env production --to aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa — a BROKEN live release — applying
+  + roll Worker "demo" back to version v-a (aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa); it is running bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+  + Worker "demo" now serves version v-a (aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa)
+Switches (store "demo-flags")
+  · live's log last saw aaaaaaa live at entry 2027-01-20T12:00:00Z-03030303: what was stored as on then stays, everything turned on since goes off
+  - bill-search: on → off (it was not on when that version was last live)
+  = mp-attendance: stays as it is (stored as on when aaaaaaa was last live)
+  recorded as 2027-01-20T12:00:00Z-05050505 by first-mate; live was running aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  no longer served: Faster first load.
+  live now: switches on: mp-attendance. A Worker serves the change within about a minute (it caches what it read).
+
+AFTER-REPORT: owner/demo, live. The owner is owed this now.
+1. Rolled back at 2027-01-20 12:00 UTC: live went from bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb back to aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa. Release notes no longer served: Faster first load.
+2. What was seen: "MP pages are blank" (https://example.com/demo/mp/)
+3. Switched off with it, because it was not on when aaaaaaa was last live: bill-search
+4. Live now: commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; switches on: mp-attendance
+5. Not touched: the app's data (a database change the release made stays), every other switch, pre-prod.
+6. To put it back, which needs the owner's word: a new release (release.yml) of a commit that fixes it; then each switch by name: portfolio-app flags on --env production --flag bill-search --by <name> --word "<the owner's words>"
+7. Next: the fix goes to main, then to pre-prod, then back to the owner.
+done
+```
+
+Without `--apply` it prints the Workers and the switches it would change, reads only, and
+prints no report. A store that cannot be read is said in the plan and does not hold up the
+`--apply`. What it does when something is in the way (exit 1 always means that something is left
+to do, and the output says what):
+
+| case | what happens |
+|---|---|
+| the app has no switch store, and no Worker config binds `FLAGS` in live | the Workers are rolled back and the report is printed with "the app has no switch store"; it is kept nowhere, so send it at once |
+| the store cannot be listed or read (the token lacks the permission, an outage, a garbled value, a log entry that cannot be read on the way back to the one that says what was on then, `FLAGS` bound to another store, or bound while no store has the repo's name, as after a rename or with a wrong `--repo`) | exit 1. The Workers are rolled back all the same. No switch is switched off and nothing is recorded; the report says that the switches are unknown, with the error, and is marked as not kept in the log. Once the store can be read, and before any other `flags` command, run the same command again: it finds the Workers back, switches off, records and prints the report. If a log entry cannot be repaired, `flags off … --broken` for each switch that was turned on since, then `flags rolled-back`, do the same without reading the log |
+| a Worker refuses while others are already back | exit 1. It names the Workers that are back and those that are not. No switch is touched and no report is printed yet: run the same command again, which does the rest. A plain `rollback` names them the same way |
+| which commit live runs cannot be read after the Workers went back | exit 1. The switches go off and the report is printed, with the commit as unknown; the release record is left as it is. Run the same command again to record it |
+| the store cannot be read back after the write | exit 1, with the report. Check `flags status --env production` |
+| the store refuses the write after the Workers went back | exit 1. The Workers stay rolled back. It prints which switches are NOT switched off with the `flags off … --broken` line for them, the `flags rolled-back` line that records the rollback, and the report, marked as not kept in the log |
+| run again after it worked | live already runs the commit and nothing is left to switch off: it says so, writes nothing and prints no second report |
+| the clone does not have the commit returned to (a shallow checkout) | everything is done all the same; the report then lists the switches *stored* as on and says that which of them live serves could not be read |
+
+Honest limits. A Worker caches what it read from the store for about a minute, so for that long
+the older code can still serve a switch this command has switched off. The switch-offs are
+decided from what was *stored* as on, so a switch that was stored as on but held off by a
+dependency is switched off too. The log is the only memory of what was on under an older
+version: an app whose store was changed outside the tool gets the wrong answer. And the command
+goes back to the commit it is given; it does not work out which one "the last released version"
+is. `flags report` shows it as `Live is running` before a release, and the release record holds
+it after. The whole of this section's write and the `rollback` request it sends have run against
+the fake account in `test/flags-rollback.test.mjs` only, never against Cloudflare.
 
 ### `verify --env preprod`
 
@@ -855,20 +980,28 @@ deploy job runs, so an app's workflow needs no npm install:
 ```
 
 `actions/` holds `check-env`, `check-access`, `migrate`, `seed`, `verify-deploy`, `status`,
-`release-gate`, `rollback` and `flags-check`. Each runs this package's script from the action's own checkout
+`release-gate`, `rollback`, `flags-check` and `flags-record-check`. Each runs this package's script from the action's own checkout
 (`$GITHUB_ACTION_PATH/../../packages/portfolio-app/…`) as `portfolio-app action <command>`,
 which reads its flags from `INPUT_*` environment variables: an input is never pasted into a
 shell line. An input is named after the flag it sets; a repeatable flag takes one value per
 line. The job needs Node 20 or newer; `migrate` and `seed` also download wrangler with `npx`.
 `release-gate` needs `contents: read` and `deployments: read` on the job's token. `check-env`
 reads the repo's two environments with the job's token unless `files-only` is `"true"`.
-`flags-check` needs a checkout and no token. There is no action for `bootstrap`
+`flags-check` needs a checkout and no token. `rollback` takes `broken`, `seen` and `by` for a
+broken live release (all empty: the plain rollback). `flags-record-check` needs a checkout that
+holds the commit pre-prod runs, and is a step of the pre-prod deploy job
+itself, after its smoke check ([The recorded check](#the-recorded-check-before-a-switch-goes-on-in-live)).
+There is no action for `bootstrap`
 or `bootstrap-site`, which need the setup token, none for `verify`, and none for the commands
-that turn a switch, which must not run in a job that declares `preprod` or `production`.
+that turn a switch, which must not run in a job that declares `preprod` or `production`. The one
+action that changes a switch is `rollback` with `broken`, which can only switch off.
 
-`@v2.0.0` is a fixed tag: one version of the actions, on one commit, never moved. This
-repository's release workflow cuts each version, and nobody tags by hand (RELEASING.md,
-"Versions of the portfolio-app actions"). An app names the full version on every `uses:` line,
+`@v2.0.0` is a fixed tag: one version of the actions, on one commit. It cannot be moved or
+deleted: since 2026-12-29 a repository ruleset refuses both for every version tag, so a version
+that turns out wrong is fixed by the next version (RELEASING.md, "Version tags cannot be moved
+or deleted"). This repository's release workflow cuts each version when the owner says to cut
+it, never by itself on a merge, and nobody tags by hand (RELEASING.md, "Versions of the
+portfolio-app actions"). An app names the full version on every `uses:` line,
 the same one on each, and never a moving tag such as `@v1` or `@v2`. So an app's tool code
 changes only with a change in the app's own repo. Dependabot's `github-actions` updater, turned
 on in each app repo, opens that change as a pull request of its own after a new version is cut:
@@ -900,13 +1033,35 @@ app moves to `@v2.0.0` before it, or in the same pull request as, it binds a swi
 [ADR 0002](docs/adr/0002-fixed-version-tags-for-the-actions.md) records why the versions are
 fixed tags.
 
+#### Moving an app from version 2 to version 3
+
+The recorded check, `rollback --broken`, the split in `flags report` and the live `bootstrap`'s
+branch restriction come with the first version cut after `v2.0.0`. By RELEASING.md's rule that
+is a major version, `v3.0.0`, because a command refuses what it did not refuse before:
+
+- **`flags on --env production` refuses a switch with no recorded check**, and so does
+  `--flag` in `flags release` and `flags rolled-back` in live. An app that turns switches from
+  the fleet's machine meets this there, with the tool at that version, whatever its workflows
+  name. Before the first live turn-on: add the `flags-record-check` step to the pre-prod deploy
+  job, or run `flags record-check` from the fleet's machine after the hosted checks pass.
+- Nothing an app's workflows already run refuses more or needs more. `rollback` without
+  `broken`, `seen` and `by` is unchanged; `release-gate`, `check-env`, `check-access`,
+  `migrate`, `seed`, `verify-deploy`, `status` and `flags-check` are unchanged.
+- `flags-record-check` exists from that version on. It needs the deploy token with
+  `Workers KV Storage: Edit`, the app's pre-prod switch store, and a checkout that holds the
+  commit pre-prod runs.
+- `bootstrap` without `--env` now restricts `production`. That is run from the owner's machine,
+  not from a workflow, and both existing apps are restricted already.
+
 ## Feature switches
 
 Code for an unfinished feature is merged to `main` behind a switch that is off, so `main` stays
 releasable while the feature is built, judged in pre-prod, tuned, or scratched. A switch is
-turned on in pre-prod freely and in live only on the owner's word. The part that is the same for
+turned on in pre-prod freely and in live only on the owner's word, after it passed its checks on
+pre-prod switched on. The part that is the same for
 every app is here: the file that declares switches, the check an app's CI runs, the two stores,
-the commands that turn a switch, the view the owner reads before a release, the release record
+the commands that turn a switch, the recorded check a live turn-on needs, the view the owner
+reads before a release, the release record
 behind each app's public release-notes page, and the reader an app's Worker uses.
 [ADR 0001](docs/adr/0001-feature-switches.md) records the decision.
 
@@ -1027,7 +1182,7 @@ touches it, and the plan says so by name:
 - the **setup token** (keychain account `cloudflare-setup-token`) creates the store. Without the
   permission the plan shows a `✗`, exits 2 and creates nothing;
 - the **deploy token** (keychain account `cloudflare-deploy-token`, and the
-  `CLOUDFLARE_API_TOKEN` secret of the two GitHub environments) turns switches and deploys the
+  `CLOUDFLARE_API_TOKEN` secret of the two GitHub environments) turns switches, `rollback --broken` included, and deploys the
   Workers that bind the store. The plan shows a `!` when it cannot even list stores. A token
   that may read but not write passes the plan: that is found at the first flip, which then
   names the permission and the token again.
@@ -1045,10 +1200,13 @@ What a store holds:
 | `state` | `{ "version": 1, "flags": { "<name>": { "on": true, "since": "<time>", "entry": "<log id>" } }, "updated": "<time>" }` | the Workers, through the reader; the tool |
 | `release-notes` | the document behind the release-notes page | the Workers, through the reader; the tool |
 | `releases` | the release record: every release in the order it was first recorded, its notes (a withdrawn one with when and why), and which release is live | the tool |
-| `log/<time>-<id>` | one entry for each flip, release, recorded rollback and withdrawn note, written once | the tool |
+| `log/<time>-<id>` | one entry for each flip, recorded check, release, rollback and withdrawn note, written once | the tool |
+| `checks/<commit>` | pre-prod's store only: the checks recorded for that commit, each with when, by whom, which checks, the run's address and the switches that were on | the tool, before a switch goes on in live and in `flags report` |
 
 The store is not the app's database and not part of a Worker version. A database restore, a
-re-seed of pre-prod and a rollback of a Worker leave every switch and the whole log as they were.
+re-seed of pre-prod and a rollback of a Worker leave every switch and the whole log as they were;
+what [`rollback --broken`](#a-broken-live-release-rollback---broken) switches off is a write of
+its own, after the Workers are back.
 Nothing is ever deleted from a store: a retired switch's entry stays, so a rollback to code that
 still reads it finds it as it was.
 
@@ -1158,7 +1316,7 @@ email address is refused.
 | command | environment | it requires | besides the write |
 |---|---|---|---|
 | on or off | pre-prod | nothing but `--by` | records who and when |
-| **on** | live | `--word`, the owner's words for it, quoted; every switch it depends on is on, or named in the same command; every other switch that would go on with it is named too; the commit live runs declares the switch | records the words, who, when and the commit live was running |
+| **on** | live | `--word`, the owner's words for it, quoted; every switch it depends on is on, or named in the same command; every other switch that would go on with it is named too; the commit live runs declares the switch; **a check recorded on pre-prod for the commit live runs, made while that switch was on there** ([below](#the-recorded-check-before-a-switch-goes-on-in-live)) | records the words, who, when, the commit live was running and the recorded check it relied on |
 | **off**, ordinary | live | `--word` | refuses while a switch that depends on it is stored as on, unless that one is named too or `--with-dependants` is passed |
 | **off**, emergency | live | `--broken` and `--seen`, no word | switches off every switch that depends on it in the same write; marks a report as owed; prints the after-report |
 
@@ -1201,6 +1359,111 @@ flip must not run in such a job (the same reason `status` and `rollback` do not,
 Honest limits. The tool records what the operator typed; it cannot prove the owner said it. Two
 operators flipping in the same second can overwrite each other's state (each log entry is kept).
 
+### The recorded check before a switch goes on in live
+
+A switch goes on in live only after it passed its checks on pre-prod, switched on, on the same
+commit. The owner's words say *that* it may go on; the record says it was *tried* first. Both
+are required, and neither stands in for the other.
+
+```sh
+portfolio-app flags record-check --env preprod --sha <commit> --checked "<which checks passed>" \
+    --by <name> [--run <address of the run>] [--flag <name>…]
+```
+
+It writes, to pre-prod's store and in one request, a log entry of kind `check` and the record
+under `checks/<commit>`. A commit can have several records; none is ever removed.
+
+What the tool establishes itself, at that moment, and refuses without:
+
+- pre-prod runs exactly that commit (every pre-prod Worker, read from Cloudflare);
+- that commit's `flags.json` is sound;
+- which switches pre-prod serves as on (stored on, and not held off by a dependency). That list
+  is what the record covers. `--flag` adds a refusal: each named switch must be in that list,
+  so a job that meant to check a switch finds out when it was off.
+
+What it takes on the caller's word: that the checks passed, and which ones. The tool runs no
+check. `--checked` is one line saying which (`"smoke.py and the page sweep"`), and `--run` the
+address of the job that ran them.
+
+```
+$ portfolio-app flags record-check --env preprod --sha aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --flag mp-attendance \
+      --checked "smoke.py and the page sweep" --run https://github.com/owner/demo/actions/runs/7 --by first-mate
+portfolio-app flags record-check --env preprod --sha aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa — owner/demo (store "demo-flags-preprod")
+  checked: "smoke.py and the page sweep" (https://github.com/owner/demo/actions/runs/7)
+  switches on in pre-prod, and so covered by this check: mp-attendance
+  recorded as 2027-01-20T12:00:00Z-01010101 by first-mate; pre-prod was running aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+the check of aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa is recorded
+```
+
+**What a live turn-on requires.** For each switch that a command would turn on in live's store
+(`flags on --env production`, and a switch named with `--flag` in `flags release` or
+`flags rolled-back` in live), there must be a record, in pre-prod's store, for the commit *live
+is running*, in whose list that switch is. Without one the command refuses, writes nothing, and
+prints the `record-check` line to run:
+
+```
+✗ no check is recorded on pre-prod for aaaaaaaa…, the commit live is running: "mp-attendance" goes on in live only
+  after it passed its checks on pre-prod, switched on, on that commit. Record that with: portfolio-app flags
+  record-check --env preprod --sha aaaaaaaa… --flag mp-attendance --checked "<which checks passed>" --by <name>
+```
+
+With one, the plan names it (`✓ mp-attendance: checked on pre-prod on this commit, recorded
+<when> by <who>`), and the flip's log entry keeps the record's id. When the switches that were
+on at that check are not the ones live will have on, the plan says `· That exact combination was
+not checked.` and goes on: the rule is about the switch, and the line is there for the owner.
+A record that cannot be read, or a pre-prod store that cannot be found, refuses the turn-on.
+A switch-off needs no record, and neither does anything in pre-prod.
+
+**When to record.** A record is for the commit pre-prod runs *now*, and a live turn-on needs
+one for the commit live runs. So:
+
+- *in the pre-prod deploy job*, as its last step, after the smoke check passed (the action
+  below). That covers the switches that were on in pre-prod during that deploy;
+- *from the fleet's machine*, after a switch is turned on in pre-prod and the hosted checks are
+  run again against pre-prod with it on: `flags record-check --flag <name>`. This is the usual
+  path for a new feature, whose switch is off when its commit is first deployed;
+- before pre-prod moves on. Once pre-prod runs a newer commit, no record can be made for the
+  older one. A switch that was not checked on the commit live runs then waits for the next
+  release: it is checked on that commit in pre-prod and turned on with or after the release.
+
+```yaml
+# the last step of the pre-prod deploy job; never a job of its own
+- if: inputs.environment == 'preprod'
+  uses: akshaydev17-portfolio-apps/my-skills-package/actions/flags-record-check@v3.0.0
+  with:
+    sha: ${{ inputs.sha }}
+    checked: smoke.py
+    cloudflare-api-token: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+    cloudflare-account-id: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+```
+
+The step belongs to the deploy job because that job already declares `preprod`: a job of its own
+there would add a deployment record that the release gate reads as the commit's newest. If the
+step fails, the deploy job fails, and the gate refuses the commit until it is deployed again.
+`by` defaults to "pre-prod deploy job" and `run` to the job's own address. Add it only to an app
+that has a switch store.
+
+Honest limits:
+
+- The tool cannot know that the checks passed, or that they exercised the switch. It knows the
+  commit, and that the switch was served as on when the record was made.
+- A record does not expire. One made before the switch was switched off in live as an emergency
+  still counts for the same commit; turning it on again is then held by the owner's word alone.
+- The record says which switches were on in pre-prod, not that pre-prod looked like live will.
+  The design's hosted checks ask pre-prod for "as live will be" with a per-request override;
+  that override is not built ([below](#what-is-not-built-yet)), so a check of a combination
+  happens only when pre-prod's own stored states are that combination.
+- A feature that goes on with a release without a flip (`WOULD GO ON`) is on as soon as the
+  release runs; no record holds the release itself. That is the release gate's fourth rule, which
+  is not built. What is held is recording it. When its switch was already stored as on in live,
+  `flags release` needs the switch named with `--flag` on the owner's words *and* its record for
+  that commit. Without the record, leaving out `--flag` does not help, because the feature is on
+  and not named: switch it off in live (`flags off --env production`), then record the release.
+  `flags rolled-back` holds a switch that comes back on with older code in the same way. A
+  feature whose switch the new commit removed and kept needs the owner's words and no record:
+  there is no switch left to check or to switch off. `flags report` says before the release when
+  no check is recorded for a switch that would go on.
+
 ### `flags report`: what the owner reads before a release
 
 ```sh
@@ -1208,8 +1471,8 @@ portfolio-app flags report [--repo <owner/name>] [--clone <dir>]
 ```
 
 It reads only: the commit each environment runs, the release gate for pre-prod's commit, the
-`flags.json` of each commit, both stores, and live's log. It prints plain text for the
-ready-for-release message:
+`flags.json` of each commit, both stores, live's log, and the checks recorded for pre-prod's
+commit. It prints plain text for the ready-for-release message:
 
 ```
 owner/demo: what a release would do. Read 2027-01-20 12:00 UTC.
@@ -1219,9 +1482,11 @@ Pre-prod is running   bbbbbbb   deployed 2027-01-20 09:10 UTC
 Live is running       aaaaaaa   deployed 2027-01-12 18:02 UTC
 
 A release would move live from aaaaaaa to bbbbbbb. 2 merged changes:
-    - open every seat's MP page
-    - add attendance figures behind a switch
-  Everything in that list that is not behind a switch below goes live with the release.
+  not behind a switch (goes live with the release): 1
+    - open every seat's MP page   (no "Flag:" line)
+  behind a switch (shows only where its switch is on): 1
+    - add attendance figures behind a switch   [mp-attendance]
+  A change counts as behind a switch only when its commit message says so, on a line "Flag: <name>". One with no such line is counted as not behind a switch.
 
 Features behind a switch
   Feature               What a visitor will see                       Pre-prod   Live now   After this release
@@ -1232,7 +1497,7 @@ Features behind a switch
 The release turns nothing on. To turn a feature on in live, name it.
   Can be turned on after this release:   mp-attendance; mp-attendance-chart (only together with, or after, mp-attendance)
   Cannot be turned on yet:               bill-search (off in pre-prod, so it has not been judged)
-Since the last release:                  no emergency switch-off
+Since the last release:                  no emergency switch-off, no rollback
 Candidates for removal (the owner decides; the tool removes nothing): none
 Look here (pre-prod):
     mp-attendance: https://preprod.<domain>/elections/india/mp/
@@ -1251,7 +1516,51 @@ release flips no switch, but it can still change what is on, and the view says s
 A switch whose turn-on would bring a held one back on is listed with that one, because both must
 be named. When the clone does not have the commit an environment runs (`git fetch`, then run it
 again), or that commit's `flags.json` does not pass `flags check`, the view says so and describes
-no release. The merged changes are the first-parent commit subjects between the two commits, from the clone.
+no release.
+
+**The two lists of merged changes.** The merged changes are the first-parent commits between
+the two commits, from the clone. Each is put in one list by its own commit message:
+
+| the commit message has | it counts as |
+|---|---|
+| a line `Flag: <name>`, or several such lines, each naming one switch the commit to be released declares | behind a switch, shown with the names |
+| a line `Flag: none (<why>)` | not behind a switch |
+| no `Flag:` line | not behind a switch, marked `(no "Flag:" line)` |
+| a `Flag:` line naming something the commit to be released does not declare, or that cannot be read | not behind a switch, with what it says |
+| both, in one commit (a squash of several) | not behind a switch: part of it is not |
+| a squash's list of several commits, one of them with no `Flag:` line | not behind a switch, marked `(one part is behind <name>, another has no "Flag:" line)` |
+
+The line is exactly `Flag: <name>` or `Flag: none (<why>)`, at the start of a line, one switch a
+line. A squash of several commits is GitHub's list of their messages, each starting with `* `;
+every entry of that list needs its own line. A message that starts with `* ` is read as such a
+list, and so is every further line in it that starts with `* `: write a list inside a commit
+message with `-`. Everything the tool cannot be sure of is counted as **not** behind a switch, which is
+the list that reaches every visitor with the release. A change behind a switch that is on in
+live after the release is marked as showing with it. The list says where a change's *message*
+puts it; the tool does not read the diff, so a commit that says `Flag: mp-attendance` and also
+changes a page outside the switch is listed as behind it.
+
+**Where the line must be written.** In the message of the commit that lands on `main`. In both
+existing apps a squash merge takes its message from the branch's commit messages
+(`squash_merge_commit_message: COMMIT_MESSAGES`, read from `election-atlas` and `site-themes` on
+2026-12-29; which kind of merge each pull request used was not read), so a `Flag:` line written
+only in a pull request's *description* does not reach the squash commit: write it in the message
+of every commit of the branch, or have the repo's setting changed to the pull request's title and
+description (the owner's, in the repo's settings). Both repos also allow a merge commit. Its
+own message is GitHub's "Merge pull request …" with no `Flag:` line, and it is the one commit
+the first-parent reading sees, so a change merged that way counts as not behind a switch.
+Nothing checks at merge time that a pull request carries the line
+([below](#what-is-not-built-yet)).
+
+**Recorded checks.** "Can be turned on after this release" marks a feature with `(no check is
+recorded with it on at this commit: flags record-check first)` when pre-prod's store holds no
+record for pre-prod's commit with that switch on. A feature the release itself would turn on
+(`WOULD GO ON`) gets a line of its own when it has none: record one before the release, or
+switch it off in live first.
+
+**Since the last release** counts live's emergency switch-offs and its recorded rollbacks (a
+`rollback --broken`, or a `flags rolled-back` after a plain one), each with its date, from the
+log entries written after the newest recorded release.
 
 **Candidates for removal** are listed, never acted on: a switch on in live for 14 days without a
 switch-off, and a switch off in both places for 30 days. Removing a switch is a pull request
@@ -1276,7 +1585,9 @@ included; the command refuses until it is, or until it is switched off (or, when
 the release is rolled back). `--env preprod` does the same for
 pre-prod's store without a word, so the owner can read the notes on pre-prod before saying yes.
 
-**After a rollback**, once live runs the older commit:
+**After a rollback that did not record itself**, once live runs the older commit. That is a
+plain `rollback` (one the owner asked for), or a `rollback --broken` whose store write failed;
+a `rollback --broken` that ended with `done` has recorded all of this already:
 
 ```sh
 portfolio-app flags rolled-back --env production --to <commit> --by <name> \
@@ -1353,21 +1664,19 @@ notes behind pre-prod's sign-in. The page itself is the app's to write; election
 
 Parts of the approved design that this version leaves out, so nobody relies on them:
 
-- **A recorded check before a live turn-on.** The design has a pre-prod deploy job record that
-  its hosted checks passed under the states live will have, the release gate require that
-  record, and a live turn-on require one for that switch. None of that exists: `release-gate`
-  has its three rules, and `flags on --env production` requires the owner's words, the
-  dependencies and the declaration only. Until it does, the fleet checks pre-prod with the
-  switch on before asking for the word.
-- **The per-request override** by which a hosted check asks pre-prod for "as live will be".
-- **`rollback`'s part**: it takes no `--broken`/`--seen`, prints no after-report, does not switch
-  off what was turned on since the version it returns to, and does not record itself. After a
-  rollback, run `flags status --env production`, switch off, as an emergency, any switch whose
-  feature the older code does not finish, then run `flags rolled-back`. Until that is run, the
-  notes of the release that went away are still served.
+- **The release gate's fourth rule.** The design has `release-gate` also require a recorded
+  check of pre-prod's commit "as live will be". `release-gate` still has its three rules. The
+  record that exists is held at the turn-on, not at the release: a release of code whose
+  switches are all off needs none.
+- **The per-request override** by which a hosted check asks pre-prod for "as live will be", and
+  with it any record of a combination pre-prod was not itself set to. The recorded check does
+  not need it: it records what pre-prod's own stored states were.
+- **`rollback` with no commit named.** The design lets a broken release be rolled back to "the
+  previous version" without naming it. `rollback` takes `--to <commit>` always.
 - **A reader for pages and for Python**, and a command that copies the reader into an app or
   checks an app's copy against this one.
-- **The `Flag:` line** of a pull request, and any check of it.
+- **A check of the `Flag:` line at merge.** `flags report` reads the line from commit messages
+  and sorts by it; nothing refuses a pull request that has none, and none is required.
 
 ## One-time machine setup
 
@@ -1400,7 +1709,7 @@ and its value is never written to a file, a log line or the plan output.
 | service | account | token | used for |
 |---|---|---|---|
 | `portfolio-app` | `cloudflare-setup-token` | broad setup token; permissions below | Cloudflare API calls from this machine only |
-| `portfolio-app` | `cloudflare-deploy-token` | the narrow deploy token the sub-apps' CI deploys with | sent to GitHub as `CLOUDFLARE_API_TOKEN`; and, on this machine, the pre-prod commands that read, migrate, set a pre-prod Worker's secrets or roll back, and the `flags` commands. For an app with switches it also needs `Workers KV Storage: Edit`: the `flags` commands write the store with it, and it deploys Workers that bind the store |
+| `portfolio-app` | `cloudflare-deploy-token` | the narrow deploy token the sub-apps' CI deploys with | sent to GitHub as `CLOUDFLARE_API_TOKEN`; and, on this machine, the pre-prod commands that read, migrate, set a pre-prod Worker's secrets or roll back, and the `flags` commands. For an app with switches it also needs `Workers KV Storage: Edit`: the `flags` commands and `rollback --broken` write the store with it, and it deploys Workers that bind the store |
 | `portfolio-app` | `preprod-checks-client-id`, `preprod-checks-client-secret` | the pre-prod service token's two values | written by `bootstrap-site --env preprod --apply`; sent to a repo's `preprod` environment as `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET` |
 
 The setup token's permissions, as the Cloudflare dashboard names them. Some reads name a missing

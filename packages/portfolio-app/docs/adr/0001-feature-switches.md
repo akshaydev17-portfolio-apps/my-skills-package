@@ -84,8 +84,22 @@ Decided against, and why:
   rollback changes no switch. The other side of that: a rollback does not switch off what was
   turned on since the version it returns to, nor withdraw that release's notes. Until `rollback`
   does that itself, they are steps the operator takes (`flags off`, `flags rolled-back`).
+  *Built on 2026-12-29: `rollback --env production --broken … --seen …` does both, in one write
+  after the Workers go back, and prints the report the owner is owed. A rollback without those
+  two flags is unchanged and still leaves the steps to the operator.*
 - Not built with this decision, and still wanted by the design: a recorded pre-prod check that
   the release gate and a live turn-on would require; the per-request override hosted checks
   would use for it; the reader for pages and for Python Workers. The README lists them.
+  *Built on 2026-12-29: the recorded check (`flags record-check`), and a live turn-on that
+  refuses without one for that switch on the commit live runs. It records what pre-prod's own
+  stored states were when the checks passed; that the checks passed is the caller's statement.
+  Still not built: the release gate's use of the record, the per-request override, the two
+  readers.*
+- `flags report` sorts a release's merged changes into "behind a switch" and "not behind a
+  switch" by a `Flag:` line in each commit message, and counts everything it cannot be sure of
+  as not behind one. *Added on 2026-12-29. The design expected the line in the pull request's
+  description to reach the squash commit; both existing apps squash with the commits' messages
+  instead, so the line is written in a commit message (the README says where).*
 - `check-env` now reads the `FLAGS` binding and, when given the repo, the branch restriction of
   the two GitHub environments. That is a change to what a published action refuses.
+  *Added on 2026-12-29: the live `bootstrap` sets the restriction of `production` too.*
