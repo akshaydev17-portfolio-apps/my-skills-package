@@ -45,6 +45,8 @@ const VERIFY_WAIT = 5000;
 const NOTABLE = ["Account API Tokens Write", "D1 Write", "Workers Scripts Write", "Workers KV Storage Write", "Workers R2 Storage Write", "DNS Write"];
 const DASHBOARD = "https://dash.cloudflare.com/?to=/:account/settings/api-tokens";
 
+const DELETE_IF_MAKER = `If that was the key-making key, delete it now: ${DASHBOARD}`;
+
 /** `githubOwner` and `keys` of the settings file; the rest of it is the key watch's. */
 export function parseKeys(text, path) {
   let raw;
@@ -152,7 +154,7 @@ async function inspectMaker(cf, now) {
     seen = await verifyAccountToken(cf);
   } catch (err) {
     if (!refused(err)) throw unchecked(err);
-    throw new Error(`Cloudflare did not accept the pasted key as one of this account's (${err.message}). Nothing was changed`);
+    throw new Error(`Cloudflare did not accept the pasted key as one of this account's (${err.message}). Nothing was changed. ${DELETE_IF_MAKER}`);
   }
   let record;
   try {
@@ -332,7 +334,7 @@ export async function renewKeys(deps, { accountId, keys }) {
   const { fetch, run, log, now, prompt } = deps;
   checkGithub(run, keys);
   const token = await prompt("Paste the key-making key (nothing is shown), then press Return: ");
-  if (!VALUE.test(token)) throw new Error("that is not a Cloudflare key's value. Nothing was changed");
+  if (!VALUE.test(token)) throw new Error(`that is not a Cloudflare key's value. Nothing was changed. ${DELETE_IF_MAKER}`);
   const secrets = new Set([token]);
   // Errors are logged here and not by the caller: they can name the account, and are not to hold a key.
   const scrub = (text) => [...secrets].reduce((t, s) => t.split(s).join("<key>"), withoutAccount(text));

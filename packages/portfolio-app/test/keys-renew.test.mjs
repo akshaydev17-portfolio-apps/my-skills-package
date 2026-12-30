@@ -254,6 +254,17 @@ test("when the permission groups cannot be read, nothing is rolled and the key-m
   assert.deepEqual(touched(w), ["DELETE tokens/t-maker"]);
 });
 
+test("a pasted key that is refused or malformed is not deleted, and the owner is told to delete it", async () => {
+  for (const { status, paste } of [{ status: 401 }, { status: 403 }, { paste: `"${MAKER}"` }]) {
+    const w = world();
+    if (status) w.fail["GET tokens/verify"] = status;
+    const r = await renew(w, { paste });
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /Nothing was changed\. If that was the key-making key, delete it now: https:\/\/dash\.cloudflare\.com/);
+    assert.deepEqual(touched(w), []);
+  }
+});
+
 test("a failed delete is said, and the run fails", async () => {
   const w = world();
   w.fail["DELETE tokens/t-maker"] = true;

@@ -2558,7 +2558,9 @@ In order:
   stops the run: the keys after it are not touched.
 - **At the end, however it ended:** the pasted key is deleted, and the run says so if that failed.
   A key that is not a key-making key is refused and left alone. A key that could not be checked
-  (Cloudflare failed other than by refusing it) is not deleted either, and the run says to delete it. A run stopped with Ctrl-C or by
+  (Cloudflare failed other than by refusing it) is not deleted either, nor is a pasted value that is
+  malformed or that Cloudflare refuses (a `key-maker` whose address filter does not match, say): the
+  run says to delete it. A run stopped with Ctrl-C or by
   closing the terminal after the paste does not delete it: delete it in the dashboard.
 
 A run that did not finish is run again with a new `key-maker`. Keys already renewed are rolled
