@@ -1694,7 +1694,7 @@ an earlier release than the one recorded as live, which the gate does not look a
 | without a version | holds a version, and holds the commit under one | asks the rule above for that version: the commit keeps it |
 | without a version | holds a version, and none for the commit | refuses: once an app is versioned every release has a version. Start the release with the one pre-prod's record holds the commit under |
 | with a version that is not `vX.Y.Z` | not read | exit 2, before any request |
-| either way | cannot be read, or pre-prod's cannot when a version is given | refuses, and names the record |
+| either way | cannot be read, or pre-prod's cannot when a version is given; a record written twice from copies that did not show each other, or whose list of copies stays incomplete, counts as one ([A read of the store can be behind a write](#a-read-of-the-store-can-be-behind-a-write)) | refuses, and names the record |
 
 An app's first version follows from the first and third rows: until live has recorded a version,
 a release started without one passes, also when pre-prod already shows a preview label for the
@@ -1705,13 +1705,15 @@ What the gate reads for this, and with what:
 
 - **The stores.** The key `releases` of the app's live switch store, `<repo>-flags`, and, when
   there is a version to check, the same key of its pre-prod store, `<repo>-flags-preprod`
-  ([The stores](#the-stores)). It finds both by name in the account's list of key-value stores. It
-  reads no other key, no database and no Worker.
+  ([The stores](#the-stores)). With each it lists the names of that record's copies, and reads the
+  newest copy when the key answers with an older one
+  ([why](#a-read-of-the-store-can-be-behind-a-write)). It finds both stores by name in the
+  account's list of key-value stores. It reads no other key, no database and no Worker.
 - **The credential.** The deploy token the step already has: `cloudflare-api-token`, the
   `CLOUDFLARE_API_TOKEN` secret of the `production` environment the job declares. That is the
   same narrow token pre-prod's jobs hold, and its key-value permission is for the account, so it
-  reads pre-prod's store from a job that declares `production`. `release-tag` has made these same
-  three reads, with this token, in that job since the version that brought versions.
+  reads pre-prod's store from a job that declares `production`. `release-tag` makes these same
+  reads, with this token, in that job.
 - **No write, and no new permission.** Every request is a `GET`. An app with switches gave the
   deploy token `Workers KV Storage: Edit` when it got its stores, which covers the reads. An app
   with no switch store needs nothing added either: when no version is given, no Worker config
@@ -2690,7 +2692,7 @@ could undo an emergency switch-off. Each outage logs one line.
 shortest KV allows) and reuses its own reading for 5 seconds. Cloudflare's documentation, as the
 design read it on 2026-12-29, says a write shows "usually immediately" where it lands and
 elsewhere within "up to 60 seconds" or the `cacheTtl`, and in general "up to 60 seconds or
-more". Plan on a minute or two. It was not measured: no store exists yet, and the local KV does
+more". Plan on a minute or two. It was not measured on a deployed Worker, and the local KV does
 not model the delay.
 
 **Probed before it was built on (2026-12-29).** `@openfeature/server-sdk` 1.23.0 with
