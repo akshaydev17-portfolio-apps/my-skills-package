@@ -741,9 +741,9 @@ What `bootstrap --env preprod` does with them:
   secret holds.
 - **The data token stays in the keychain**, because every app with a database needs the same one.
   It is set as `preprod-data`'s `CLOUDFLARE_API_TOKEN`, also over a secret that is already there,
-  and the plan line says so. An outdated entry would therefore be set over a newer secret: after
-  the token is renewed, paste the current one or delete the entry. With no entry the secret is
-  left as it is.
+  and the plan line says so. An outdated entry would therefore be set over a newer secret.
+  [`keys renew`](#keys-renew) rewrites the entry; after rolling the token by hand, paste the new
+  one or delete the entry. With no entry the secret is left as it is.
 - **With no token there is a `!` line, not a conflict**, and the rest of the run goes on: a
   token names the app's `-preprod` Workers, which this same run may be the one to create. Make
   the token, paste it, run the command again.

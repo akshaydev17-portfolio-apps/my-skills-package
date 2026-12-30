@@ -6,7 +6,8 @@
 // verify itself from this computer (the key watch and `audit-read` take a verify within 15 minutes
 // of the roll, from the roll's address, as part of the renewal), its scope is compared with what it was,
 // and it is written to GitHub over `gh`'s standard input. One key goes first and the others
-// follow only when it proved out. The key-making key is deleted at the end, however the run ends.
+// follow only when it proved out. A pasted key that was confirmed to be a key-making key is
+// deleted at the end, also when the run fails; a signal that stops the process skips that.
 //
 // No value is printed, logged or put in an argument. The one value written anywhere but GitHub
 // is the data token, into the keychain entry that already holds it.

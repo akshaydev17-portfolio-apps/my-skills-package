@@ -114,7 +114,7 @@ Steps 2, 3, 4, 5, 7 and 9, the release gate, `release-tag`, `seed`, `status` and
 
 ### Commands
 
-All take `--env preprod` or `--env production` where both make sense. Only the first two, and `flags restore` below, read the setup token; every other one works with the token of the job's GitHub environment (`CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`: the live deploy token in `production`, the app's own token in `preprod`, the data token in `preprod-data`), or on this machine with the live deploy token from the keychain and the account from the config.
+All take `--env preprod` or `--env production` where both make sense. Only the first two, and `flags restore` below, read the setup token; every other one, except `audit-read` and `keys renew` (their rows say what key they take), works with the token of the job's GitHub environment (`CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`: the live deploy token in `production`, the app's own token in `preprod`, the data token in `preprod-data`), or on this machine with the live deploy token from the keychain and the account from the config.
 
 | command | what it does |
 |---|---|
