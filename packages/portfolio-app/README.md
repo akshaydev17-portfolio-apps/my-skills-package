@@ -2656,18 +2656,24 @@ any database, bucket or store:
 
 - `site-key-watch` runs on a timer (`30 1,5,9,13,17,21 * * *`), reads, decides and mails;
 - `site-key-watch-render` is a Python Worker that lays one mail out with Jinja
-  (`scripts/watch/render/templates`). It holds no secret. If it fails, the mail goes as plain text.
+  (`scripts/watch/render/templates`). It holds no secret. If it fails, the mail goes as plain text
+  lines.
 
-**The yearly renewal mail depends on `portfolio-app keys renew`, which this version does not
-have.** It must land before the first key is within a week of its end date.
+**`portfolio-app keys renew` has to be merged and released before this watch is deployed.** The
+yearly renewal mail tells the owner to run it, and this version does not have it.
 
 | Mail | When |
 |---|---|
 | A pre-prod key was used outside a real run | every run, so within about 4-5 hours of the use |
-| A key was rolled | every run that finds the roll in the audit log |
 | Yearly renewal is due | the 05:30 UTC run: 5 and 2 days before the end date, on the day, then every 3 days until the date moves |
 | The settings backup is out of date | the 05:30 UTC run, while a store's newest complete snapshot is more than 26 hours old, or it has none |
 | The key watch is broken | any run in which a check could not be made |
+
+Rolls are not reported. A roll in the log only excuses the verify that follows it.
+
+The backup check judges every store in `stores` and every other store that has a snapshot in the
+bucket. After removing a store on purpose, add its name to `retired` and deploy again: its old
+snapshots stay in the bucket, and the watch says nothing more about it.
 
 ### What the leak check accepts
 
@@ -2710,7 +2716,8 @@ read; and its own silence, if a run never starts.
        "preprod-<app>": { "repos": ["<repo>"], "environment": "preprod" },
        "preprod-data": { "repos": ["<repo>", "<repo>"], "environment": "preprod-data" }
      },
-     "stores": ["<app>-flags", "<app>-flags-preprod"]
+     "stores": ["<app>-flags", "<app>-flags-preprod"],
+     "retired": []
    }
    ```
 

@@ -42,7 +42,7 @@ const roll = (id, time, ip) => record("m".repeat(32), time, { ip, method: "PUT",
 const dataJob = { repo: "one", environment: "preprod-data", start: at("2026-12-30T02:00:00Z"), end: at("2026-12-30T02:05:00Z") };
 
 const judge = (records, jobs = [dataJob]) => leakFindings({ records, keys: keys(), jobs, fromGitHub, allowed });
-const whys = (records, jobs) => judge(records, jobs).findings.map((f) => f.why);
+const whys = (records, jobs) => judge(records, jobs).map((f) => f.why);
 
 test("leak check: a call inside its environment's job, from a runner, within the rule, is not reported", () => {
   assert.deepEqual(whys([record(DATA_ID, "2026-12-30T02:01:00Z"), verify(DATA_ID, "2026-12-30T02:00:30Z")]), []);
@@ -67,6 +67,23 @@ test("leak check: two repos' data jobs at once may use two addresses; another ap
     ["no preprod job was running at that time."]);
 });
 
+test("leak check: overlapping jobs are shared out so every address fits, whatever order they come in", () => {
+  const wide = { ...dataJob, repo: "two", start: at("2026-12-30T02:01:00Z"), end: at("2026-12-30T02:10:00Z") };
+  const records = [
+    record(DATA_ID, "2026-12-30T02:02:00Z"), record(DATA_ID, "2026-12-30T02:03:00Z"),
+    record(DATA_ID, "2026-12-30T02:08:00Z", { ip: "203.0.113.99" }),
+  ];
+  assert.deepEqual(whys(records, [wide, dataJob]), []);
+  assert.deepEqual(whys([...records, record(DATA_ID, "2026-12-30T02:04:00Z", { ip: "203.0.113.50" })], [wide, dataJob]),
+    ["a second address used the key during one run."]);
+});
+
+test("leak check: a record that names a watched key is judged whatever its actor context says", () => {
+  const other = record(DATA_ID, "2026-12-30T03:00:00Z");
+  other.actor.context = "account_token";
+  assert.deepEqual(whys([other]), ["no preprod-data job was running at that time."]);
+});
+
 test("leak check: a lone verify is reported, and is excused only after a roll of that key from the same address", () => {
   const check = verify(DATA_ID, "2026-12-30T12:05:00Z", { ip: OTHER });
   assert.deepEqual(whys([check]), ["a check of the key, with no run and no renewal to explain it."]);
@@ -79,20 +96,20 @@ test("leak check: a lone verify is reported, and is excused only after a roll of
   assert.equal(whys([roll(DATA_ID, "2026-12-30T12:00:00Z", OTHER), use]).length, 1, "a roll excuses a verify and nothing else");
 });
 
-test("leak mails: one alert for each key, without ids, and a notice for a roll", () => {
+test("leak mails: one alert for each key, without ids, and nothing for a roll", () => {
   const seen = judge([
     record(DATA_ID, "2026-12-30T03:00:00Z", { ip: OTHER, path: `/accounts/${"f".repeat(32)}/d1/database/0f1e2d3c-1111-2222-3333-444455556666/export` }),
     record(DATA_ID, "2026-12-30T03:01:00Z", { ip: OTHER }),
     roll(APP_ID, "2026-12-30T04:00:00Z", OTHER),
   ]);
-  const [alert, notice] = leakMails({ ...seen, keys: keys(), owner: "owner" });
+  const [alert, ...more] = leakMails({ findings: seen, keys: keys(), owner: "owner" });
   assert.equal(alert.subject, "ALERT: preprod-data used outside a real run");
   assert.equal(alert.data.key.data, true);
   assert.deepEqual(alert.data.findings, [{
     time: "Wed 30 Dec 2026, 03:00 UTC", ip: OTHER, why: "no preprod-data job was running at that time.",
     call: "POST /d1/database/…/export", count: 2,
   }]);
-  assert.equal(notice.subject, "preprod-one was rolled");
+  assert.deepEqual(more, []);
 });
 
 test("addresses: IPv4 and IPv6 ranges, and nothing for what is not an address", () => {
@@ -123,6 +140,10 @@ test("backup: silent while each store has a complete snapshot under 26 hours old
   assert.deepEqual(late[0].data.stores, [{ name: "s-flags", stale: true, newest: "Tue 29 Dec 2026, 03:23 UTC", partial: "Wed 30 Dec 2026, 03:23 UTC" }]);
   assert.equal(backupMails({ names, stores: ["s-flags", "t-flags"], now })[0].data.stores[1].newest, "none");
   assert.equal(backupMails({ names: [], stores: [], now }).length, 1, "nothing to show is not a pass");
+
+  const removed = [...names, snapshotName("old-flags", "2026-10-01T03:23:00Z", true)];
+  assert.deepEqual(backupMails({ names: removed, stores: ["s-flags"], now })[0].data.stores.map((s) => s.name), ["old-flags", "s-flags"]);
+  assert.deepEqual(backupMails({ names: removed, stores: ["s-flags"], retired: ["old-flags"], now }), []);
 });
 
 test("S3 signing matches the signature AWS publishes for its ListObjects example", async () => {
@@ -228,12 +249,20 @@ test("a key deleted since its call is still reported by the record's name; a cal
   await assert.rejects(none.done, /no key was checked/);
 });
 
+test("a key the settings do not name is reported with something to say about who uses it", async () => {
+  const stray = record("c".repeat(32), "2026-12-30T08:00:00Z");
+  const { done, sent } = await oneRun(9, { records: [stray], tokens: [{ id: "c".repeat(32), name: "preprod-data" }] });
+  await done;
+  const { key } = sent[0].data;
+  assert.deepEqual([key.data, key.environment, key.used_by], [true, "preprod-data", "any app that holds it"]);
+});
+
 test("a mail whose layout fails is still sent, as plain text", async () => {
   const sent = [];
   const env = { SENDER: "watch@example.com", RECIPIENT: "owner@example.com", EMAIL: { send: async (m) => sent.push(m) }, RENDER: { fetch: async () => answer("", false) } };
-  await deliver(env, { template: "leak", subject: "ALERT", data: { findings: ["x"] } });
+  await deliver(env, { template: "leak", subject: "ALERT", data: { findings: [{ ip: "1.2.3.4", count: 2 }], key: { name: "preprod-one" } } });
   assert.equal(sent[0].html, undefined);
-  assert.match(sent[0].text, /ALERT[\s\S]*"findings"/);
+  assert.ok(sent[0].text.endsWith("findings:\n  - ip: 1.2.3.4\n    count: 2\nkey:\n  name: preprod-one"), sent[0].text);
 });
 
 const SETTINGS = JSON.stringify({
@@ -276,7 +305,12 @@ test("deploy: a plan uploads nothing, a missing key stops it, and no address or 
   const apply = runner();
   assert.equal(deployWatch({ run: apply.run, log: (l) => logs.push(l) }, { settings, accountId: "acct", apply: true }), 0);
   const uploads = apply.calls.filter((c) => c.cmd !== "security");
-  assert.deepEqual(uploads.slice(0, 2).map((c) => c.cmd), ["uv", "npx"], "the renderer before the Worker bound to it");
+  const [packages, renderer, watch] = uploads;
+  assert.deepEqual(packages.args, ["run", "--locked", "pywrangler", "sync"]);
+  assert.equal(packages.env, undefined, "the package step is not given the setup token");
+  assert.ok(renderer.args.includes("deploy") && renderer.cwd === packages.cwd, "the renderer before the Worker bound to it");
+  assert.ok(watch.args.includes("deploy") && watch.cwd !== renderer.cwd);
+  assert.ok(uploads.filter((c) => c.cmd === "npx").every((c) => /^wrangler@\d+\.\d+\.\d+$/.test(c.args[1])));
   assert.equal(uploads.filter((c) => c.args.includes("secret")).length, 4);
   const args = JSON.stringify(apply.calls.map((c) => c.args));
   assert.ok(!args.includes("value-of-") && !args.includes("@example.com"));
@@ -307,9 +341,12 @@ const noJinja = spawnSync(python, ["-c", "import jinja2"]).status !== 0 && "no j
 test("templates: every mail the checks make renders with Jinja, and its values are escaped", { skip: noJinja }, () => {
   const dir = mkdtempSync(join(tmpdir(), "key-watch-jinja-"));
   writeFileSync(join(dir, "templates.py"), templatesModule());
-  const found = judge([record(DATA_ID, "2026-12-30T03:00:00Z"), roll(APP_ID, "2026-12-30T04:00:00Z", "<b>")]);
+  const found = judge([record(DATA_ID, "2026-12-30T03:00:00Z", { ip: "<b>" })]);
+  const unnamed = new Map([[DATA_ID, { ...keys().get(DATA_ID), repos: [], expires: null }]]);
   const mails = [
-    ...leakMails({ ...found, keys: keys(), owner: "o" }),
+    ...leakMails({ findings: found, keys: keys(), owner: "o" }),
+    ...leakMails({ findings: found, keys: unnamed, owner: "o" }),
+    { template: "notice", subject: "s", data: { heading: "h", summary: "s", lines: ["l"] } },
     ...[5, 0, -3].flatMap((d) => renewalMails({ keys: keys(), now: at("2028-01-31T05:30:00Z") - d * 86_400_000, owner: "o" })),
     ...backupMails({ names: [], stores: ["s-flags"], now: at("2026-12-30T05:30:00Z") }),
   ];
@@ -320,12 +357,14 @@ test("templates: every mail the checks make renders with Jinja, and its values a
   ].join("\n"));
   const out = JSON.parse(execFileSync(python, [join(dir, "render.py")], { input: JSON.stringify(mails), encoding: "utf8", env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" } }));
   assert.equal(out.length, mails.length);
-  const [leak, notice, due, today, overdue, backup] = out;
+  const [leak, stray, broken, due, today, overdue, backup] = out;
+  assert.match(stray, /name no repo/);
+  assert.match(broken, /#991b1b/);
   assert.match(leak, /within about 4-5 hours/);
   assert.match(leak, /<strong>Do not copy<\/strong>/);
-  assert.ok(notice.includes("&lt;b&gt;") && !notice.includes("from <b>"));
+  assert.ok(leak.includes("&lt;b&gt;") && !leak.includes("from <b>"));
   assert.match(due, /in 5 days/);
   assert.match(today, /end today/);
   assert.match(overdue, /A key ended on/);
-  assert.match(backup, /Too old/);
+  assert.match(backup, /Too old[\s\S]*retired/);
 });

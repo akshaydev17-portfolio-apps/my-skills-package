@@ -21,4 +21,10 @@
 <li>Tomorrow, this mail stops if a new complete snapshot is there. If not, it comes again.</li>
 {% endcall %}
 {% endcall %}
+{% call card('Removed this store on purpose? (needs your computer)') %}
+{% call steps() %}
+<li>Add its name to the {{ code('retired') }} list in {{ code('~/.config/portfolio-app/key-watch.json') }}.</li>
+<li>Run {{ code('portfolio-app key-watch --apply') }}. The watch then says nothing more about it.</li>
+{% endcall %}
+{% endcall %}
 {% endblock %}

@@ -19,7 +19,7 @@
 {% endcall %}
 {% call card('2. Was it you or a real run?') %}
 <div>Compare the times above (UTC) with the runs:</div>
-{% for r in key.repos %}{{ link('https://github.com/%s/%s/deployments/%s' % (owner, r, key.environment), '%s → %s runs' % (r, key.environment)) }}{% endfor %}
+{% for r in key.repos %}{{ link('https://github.com/%s/%s/deployments/%s' % (owner, r, key.environment), '%s → %s runs' % (r, key.environment)) }}{% else %}<div>The watch's settings name no repo for this key, so no run accounts for these calls.</div>{% endfor %}
 <div style="font-size:14px;">A run you did not start, or a change to a workflow you do not know, means GitHub itself needs looking at: change your password and check the repo's recent commits.</div>
 {% endcall %}
 {% call card('3. Check for damage (needs your computer)') %}
@@ -32,7 +32,7 @@
 {% call card('4. Turn pre-prod back on (phone or computer)') %}
 {% call steps() %}
 <li>Only after 2 and 3. Roll {{ code(key.name) }} again and this time <strong>Copy</strong>.</li>
-{% for r in key.repos %}<li>{{ link('https://github.com/%s/%s/settings/environments' % (owner, r), 'Open %s → Environments' % r) }}{{ code(key.environment) }} → <strong>Environment secrets</strong> → pencil beside {{ code('CLOUDFLARE_API_TOKEN') }} → paste → <strong>Update secret</strong>. If the GitHub app opens, long-press the button → <strong>Open</strong>.</li>{% endfor %}
+{% for r in key.repos %}<li>{{ link('https://github.com/%s/%s/settings/environments' % (owner, r), 'Open %s → Environments' % r) }}{{ code(key.environment) }} → <strong>Environment secrets</strong> → pencil beside {{ code('CLOUDFLARE_API_TOKEN') }} → paste → <strong>Update secret</strong>. If the GitHub app opens, long-press the button → <strong>Open</strong>.</li>{% else %}<li>Paste it wherever you use this key. The watch's settings name no repo for it.</li>{% endfor %}
 <li>Back in Cloudflare: <strong>Edit</strong> the key and confirm <strong>Token expiration</strong> is still {{ key.ends }}.</li>
 {% endcall %}
 {% endcall %}

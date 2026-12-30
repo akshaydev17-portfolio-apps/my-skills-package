@@ -68,7 +68,7 @@ export function addressRanges(cidrs) {
 const shortPath = (path) => path.replace(/^\/accounts\/[^/]+/, "").replace(/[0-9a-f]{8}-[0-9a-f-]{27}|[0-9a-f]{32}/g, "…");
 
 /**
- * The calls watched keys made that no real run accounts for, and the rolls seen.
+ * The calls watched keys made that no real run accounts for.
  *
  * `records` are audit records as Cloudflare sends them (the key is `actor.token.id`; its name
  * is often absent). `keys` maps a token id to `{ name, environment, repos, d1 }`. `jobs` are
@@ -79,16 +79,15 @@ const shortPath = (path) => path.replace(/^\/accounts\/[^/]+/, "").replace(/[0-9
 export function leakFindings({ records, keys, jobs, fromGitHub, allowed }) {
   const d1Keys = [...keys.values()].filter((k) => k.d1).map((k) => k.name);
   const calls = records
-    .filter((r) => r.actor?.context === "api_token")
     .map((r) => ({
-      id: r.actor.token?.id, ip: r.actor.ip_address ?? null, time: Date.parse(r.action?.time),
+      id: r.actor?.token?.id, ip: r.actor?.ip_address ?? null, time: Date.parse(r.action?.time),
       method: String(r.raw?.method ?? "").toUpperCase(), path: logPath(r.raw?.uri), status: r.raw?.status_code,
     }));
 
   const rolls = [];
   for (const c of calls) {
     const match = c.method === "PUT" && c.status === 200 && /\/tokens\/([^/]+)\/value$/.exec(c.path);
-    if (match && keys.has(match[1])) rolls.push({ id: match[1], name: keys.get(match[1]).name, time: c.time, ip: c.ip });
+    if (match) rolls.push({ id: match[1], time: c.time, ip: c.ip });
   }
 
   const findings = [];
@@ -98,10 +97,12 @@ export function leakFindings({ records, keys, jobs, fromGitHub, allowed }) {
     const during = (c) => runs.filter((j) => c.time >= j.start - SLACK && c.time <= j.end + SLACK);
     const flag = (c, why) => findings.push({ id, ...c, why });
 
-    // One job, one address: the address with the most calls claims a job first.
+    // One job, one address. A call is reported only when no sharing of the jobs covers it
+    // together with the calls already fitted; the addresses with the most calls are fitted first.
     const byAddress = new Map();
     for (const c of own) byAddress.set(c.ip, [...(byAddress.get(c.ip) ?? []), c]);
-    const taken = new Map();
+    const needs = [];
+    const fits = new Map();
     for (const [ip, list] of [...byAddress].sort((a, b) => b[1].length - a[1].length)) {
       for (const c of list) {
         const verify = c.method === "GET" && /\/tokens\/verify$/.test(c.path);
@@ -114,20 +115,38 @@ export function leakFindings({ records, keys, jobs, fromGitHub, allowed }) {
         } else if (!verify && !allowed(key.name, c.method, c.path, { d1Keys })) {
           flag(c, "no deploy job makes this call.");
         } else {
-          const job = open.find((j) => taken.get(j) === ip) ?? open.find((j) => !taken.has(j));
-          if (job) taken.set(job, ip);
-          else flag(c, "a second address used the key during one run.");
+          const need = `${ip}\n${open.map((j) => runs.indexOf(j)).join()}`;
+          if (!fits.has(need)) {
+            fits.set(need, canShare([...needs, { ip, jobs: open }]));
+            if (fits.get(need)) needs.push({ ip, jobs: open });
+          }
+          if (!fits.get(need)) flag(c, "a second address used the key during one run.");
         }
       }
     }
   }
-  return { findings, rolls };
+  return findings;
 }
 
-const usedBy = (key) => `${key.repos.join(", ")} · environment ${key.environment}`;
+/** Whether each job can be given to one address so that every need has a job of its own address. */
+function canShare(needs, owners = new Map()) {
+  const unmet = needs.filter((n) => !n.jobs.some((j) => owners.get(j) === n.ip));
+  if (unmet.length === 0) return true;
+  const [next] = unmet
+    .map((n) => ({ ip: n.ip, free: n.jobs.filter((j) => !owners.has(j)) }))
+    .sort((a, b) => a.free.length - b.free.length);
+  return next.free.some((job) => {
+    owners.set(job, next.ip);
+    const shared = canShare(unmet, owners);
+    owners.delete(job);
+    return shared;
+  });
+}
 
-/** One alert for each key with a finding, and one short notice for each roll. */
-export function leakMails({ findings, rolls, keys, owner }) {
+const usedBy = (key) => `${key.repos.join(", ") || "no repo named in the settings"} · environment ${key.environment}`;
+
+/** One alert for each key with a finding. */
+export function leakMails({ findings, keys, owner }) {
   const mails = [];
   for (const [id, key] of keys) {
     const own = findings.filter((f) => f.id === id).sort((a, b) => a.time - b.time);
@@ -148,24 +167,15 @@ export function leakMails({ findings, rolls, keys, owner }) {
         findings: [...groups.values()],
         key: {
           name: key.name, data: key.environment === DATA_ENVIRONMENT || Boolean(key.d1), environment: key.environment,
-          repos: key.repos, used_by: listed(key.repos), ends: key.expires ? day(key.expires) : "the date it had",
+          repos: key.repos, used_by: listed(key.repos) ?? "any app that holds it", ends: key.expires ? day(key.expires) : "the date it had",
         },
       },
     });
-  }
-  for (const roll of rolls) {
-    mails.push(notice(`${roll.name} was rolled`, "A key was rolled", "If this was not you, someone can manage your account's keys: sign in, delete keys you do not know, and change your password.", [
-      `${roll.name}, ${moment(roll.time)}, from ${roll.ip ?? "an unknown address"}`,
-    ]));
   }
   return mails;
 }
 
 export const TOKENS_PAGE = "https://dash.cloudflare.com/?to=/:account/settings/api-tokens";
-
-export const notice = (subject, heading, summary, lines, colour = "#0f172a") => ({
-  template: "notice", subject, data: { heading, summary, lines, colour },
-});
 
 // --- the yearly renewal ---
 
@@ -196,8 +206,11 @@ export function renewalMails({ keys, now, owner }) {
 
 const SNAPSHOT = /^(.+)\.(\d{4}-\d{2}-\d{2})T(\d{2})(\d{2})(\d{2})Z(\.partial)?\.json$/;
 
-/** One mail when a store's newest complete snapshot is older than it should be, or there is none. */
-export function backupMails({ names, stores, now }) {
+/**
+ * One mail when a store's newest complete snapshot is older than it should be, or there is none.
+ * The stores judged are `stores` and any other with a snapshot, less the `retired` ones.
+ */
+export function backupMails({ names, stores, retired = [], now }) {
   const newest = new Map(stores.map((s) => [s, {}]));
   for (const name of names) {
     const match = SNAPSHOT.exec(name);
@@ -209,6 +222,7 @@ export function backupMails({ names, stores, now }) {
     if (!seen[kind] || at > seen[kind]) seen[kind] = at;
     newest.set(store, seen);
   }
+  for (const store of retired) newest.delete(store);
   const rows = [...newest].sort(([a], [b]) => a.localeCompare(b)).map(([name, { complete, partial }]) => ({
     name,
     stale: !complete || now - complete > SNAPSHOT_MAX_AGE_HOURS * 60 * MINUTE,
