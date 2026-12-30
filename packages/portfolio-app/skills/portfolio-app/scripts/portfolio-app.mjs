@@ -396,7 +396,7 @@ function siteSettings(values, run) {
   return { domain: config.domain, team: values.team ?? config.team, allowedEmails: config.allowedEmails };
 }
 
-/** The narrow deploy token and the account, as `cf`. */
+/** The token `deployCredentials` gives and the account, as `cf`. */
 function deployCf(values, { fetch, run, env }) {
   const { token, accountId } = deployCredentials({ run, env }, () => loadConfig(values.config ?? defaultConfigPath(), run));
   return { fetch, token, accountId };
@@ -520,7 +520,7 @@ function productionAccessArgs(values) {
   return { scope, protectedPaths, publicDestinations, isPublic: values.public };
 }
 
-/** What migrate and seed hand to wrangler: the deploy token in the child's environment. */
+/** What migrate and seed hand to wrangler: the token of `deployCf` in the child's environment. */
 function dataContext(values, deps, contacts = null) {
   const cf = deployCf(values, deps);
   return { run: deps.run, env: { CLOUDFLARE_API_TOKEN: cf.token, CLOUDFLARE_ACCOUNT_ID: cf.accountId }, log: deps.log, cf, contacts };

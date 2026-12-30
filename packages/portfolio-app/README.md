@@ -1020,7 +1020,7 @@ environment could not be read.
 ### `check-access --env`: the sign-in layout, asked of the API
 
 A deploy job runs it before its first deploy step. It reads the account's Access apps and
-policies with the deploy token instead of requesting pages, because Cloudflare has answered
+policies with the token of the job's environment instead of requesting pages, because Cloudflare has answered
 GitHub's runners with a bare 403 on gated paths, which says nothing either way.
 
 ```sh

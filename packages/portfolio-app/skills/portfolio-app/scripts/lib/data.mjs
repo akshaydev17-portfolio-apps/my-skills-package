@@ -1,7 +1,7 @@
 // migrate and seed: the D1 step of a deploy, the same in every app.
 //
-// Both drive wrangler, at one pinned version for every app, through `run`, with the narrow
-// deploy token in the child's environment (never an argv).
+// Both drive wrangler, at one pinned version for every app, through `run`, with the token
+// `deployCredentials` gives (local.mjs) in the child's environment (never an argv).
 //
 // migrate, for each database a config binds:
 //   1. which migration files are not yet in the database's migrations table
