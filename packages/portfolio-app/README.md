@@ -2691,6 +2691,16 @@ minutes after the log shows that key rolled, from the same address.
 An API-token call the log gives no token id for, or a token list with no `preprod-` key, is
 mailed as a broken watch.
 
+**A busy day on Workers Free.** One run may make 50 calls in all, and it keeps within them at no
+cost. It asks GitHub only about the environments whose key made a call, and only about the
+deployments that could cover those calls: one call for each repo's list, one for each such
+deployment and one for each job. It keeps back two calls for each mail that may be due. When the
+rest do not reach, as after many pre-prod deploys in one day, it does not call the unread calls
+clean: it mails "The key watch is broken", with each key, how many of its calls could not be
+checked and the first one's time. Compare those with the repo's runs yourself; later runs that
+read the same calls may reach the limit again. An alert that needs no run, for an address that is
+not GitHub's or a call no deploy job makes, is still sent.
+
 **What it cannot see:** refused calls (two refused reads made on 2026-12-30 were not in the log
 9 minutes later); a pre-prod Worker wired to live data, which reads it with no API call; use
 from inside a real job, or a run started by somebody who took over the repo; what data was

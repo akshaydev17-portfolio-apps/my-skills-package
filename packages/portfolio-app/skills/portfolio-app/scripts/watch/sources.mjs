@@ -2,6 +2,10 @@
 // the names of the backup bucket's objects. Every call here is a GET.
 
 const GITHUB = "https://api.github.com";
+/** How far GitHub's clock and Cloudflare's may disagree. */
+const CLOCKS = 60_000;
+/** A hosted job's longest run: one still running has its deployment last updated at its start. */
+const LONGEST_JOB = 6 * 3_600_000;
 
 async function github(fetch, token, path) {
   const res = await fetch(`${GITHUB}${path}`, {
@@ -17,15 +21,17 @@ async function github(fetch, token, path) {
 export const runnerRanges = async (fetch, token) => (await github(fetch, token, "/meta")).actions ?? [];
 
 /**
- * The jobs that used `environment` in `owner/repo` and could overlap the time since `since`:
+ * The jobs that used `environment` in `owner/repo` and could cover one of `times` (milliseconds):
  * every job a deployment's statuses name, so a re-run's earlier attempt is kept.
  */
-export async function environmentJobs(fetch, token, { owner, repo, environment, since, now }) {
+export async function environmentJobs(fetch, token, { owner, repo, environment, times, now }) {
   const base = `/repos/${owner}/${repo}`;
   const deployments = await github(fetch, token, `${base}/deployments?environment=${encodeURIComponent(environment)}&per_page=100`);
   const ids = new Set();
   for (const d of deployments) {
-    if (Date.parse(d.updated_at) < since - 3_600_000) continue;
+    const from = Date.parse(d.created_at) - CLOCKS;
+    const to = Date.parse(d.updated_at) + LONGEST_JOB;
+    if (!times.some((t) => !(t < from) && !(t > to))) continue;
     for (const status of await github(fetch, token, `${base}/deployments/${d.id}/statuses?per_page=100`)) {
       const match = /\/job\/(\d+)/.exec(status.log_url || status.target_url || "");
       if (match) ids.add(match[1]);

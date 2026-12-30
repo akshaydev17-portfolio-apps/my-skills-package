@@ -208,16 +208,15 @@ function githubFetch() {
 }
 
 test("GitHub: the jobs of an environment, both attempts of a re-run, old deployments skipped", async () => {
-  const jobs = await environmentJobs(githubFetch(), "t", { owner: "o", repo: "one", environment: "preprod", since: at("2026-12-30T00:00:00Z"), now: at("2026-12-30T05:00:00Z") });
+  const jobs = await environmentJobs(githubFetch(), "t", { owner: "o", repo: "one", environment: "preprod", times: [at("2026-12-30T02:00:10Z")], now: at("2026-12-30T05:00:00Z") });
   assert.deepEqual(jobs.map((j) => new Date(j.start).toISOString()), ["2026-12-30T02:00:00.000Z", "2026-12-30T02:04:00.000Z"]);
 });
 
 /** One whole run against stand-ins, at `hour` UTC. */
-async function oneRun(hour, { records = [], fail, refuse, tokens = [
+async function oneRun(hour, { records = [], fail, refuse, github = githubFetch(), tokens = [
   { id: APP_ID, name: "preprod-one", expires_on: "2027-01-04T00:00:00Z" },
   { id: "b".repeat(32), name: "backup-watch" },
 ] } = {}) {
-  const github = githubFetch();
   const calls = [];
   const fetch = async (url, init = {}) => {
     calls.push(init.method ?? "GET");
@@ -273,6 +272,36 @@ test("a mail that cannot be sent does not stop the others, and the run fails", a
   const { done, sent } = await oneRun(DAILY_HOUR, { records: [stray], refuse: "ALERT: preprod-one used outside a real run" });
   await assert.rejects(done, /sending "ALERT: preprod-one used outside a real run": refused/);
   assert.deepEqual(sent.map((m) => m.template), ["renew"]);
+});
+
+test("a busy window keeps within 50 calls: what needs no run is alerted, the rest is mailed as unchecked", async () => {
+  const asked = [];
+  const github = async (url) => {
+    const path = url.replace("https://api.github.com", "").split("?")[0];
+    asked.push(path);
+    if (path === "/meta") return answer({ actions: ["203.0.113.0/24"] });
+    if (path.endsWith("/deployments")) return answer(Array.from({ length: 40 }, (_, id) => ({ id, created_at: "2026-12-30T02:00:00Z", updated_at: "2026-12-30T02:10:00Z" })));
+    const status = /deployments\/(\d+)\/statuses$/.exec(path);
+    if (status) return answer([{ log_url: `https://x/runs/9/job/${status[1]}` }]);
+    return answer({ started_at: "2026-12-30T02:00:00Z", completed_at: "2026-12-30T02:10:00Z" });
+  };
+  const busy = await oneRun(DAILY_HOUR, { github, records: [
+    record(APP_ID, "2026-12-30T02:01:00Z", { path: "/accounts/acct/workers/scripts/one-preprod" }),
+    record(APP_ID, "2026-12-30T02:02:00Z", { ip: OTHER }),
+  ] });
+  await assert.rejects(busy.done, /1 call\(s\) by preprod-one, .* could not be checked against GitHub's runs: the run reached its limit of 50 calls/);
+  assert.deepEqual(busy.sent.map((m) => m.subject), ["Yearly key renewal is due in 5 days", "ALERT: preprod-one used outside a real run", "The key watch is broken"]);
+  assert.deepEqual(busy.sent[1].data.findings.map((f) => [f.ip, f.why]), [[OTHER, "the address is not one of GitHub's runners'."]]);
+  assert.ok(busy.calls.length + 2 * busy.sent.length <= 50, `${busy.calls.length} reads`);
+
+  asked.length = 0;
+  await (await oneRun(9, { github })).done;
+  assert.deepEqual(asked, ["/meta"], "no call by a key, no job looked up");
+
+  asked.length = 0;
+  const later = await oneRun(9, { github, records: [record(APP_ID, "2026-12-30T08:30:00Z")] });
+  await later.done;
+  assert.deepEqual(asked, ["/meta", "/repos/o/one/deployments"], "no deployment that could cover the call");
 });
 
 test("a key deleted since its call is still reported by the record's name; a call with no token id, or no key to check, is mailed", async () => {

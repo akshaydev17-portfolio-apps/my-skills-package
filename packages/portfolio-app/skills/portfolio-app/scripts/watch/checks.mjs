@@ -73,9 +73,10 @@ const shortPath = (path) => path.replace(/^\/accounts\/[^/]+/, "").replace(/[0-9
  * its name is often absent); a roll that excuses a verify is looked for in `log`. `keys` maps a token id to `{ name, environment, repos, d1 }`. `jobs` are
  * `{ repo, environment, start, end }` in milliseconds. `fromGitHub(address)` says whether an
  * address is one of GitHub's runners'. `allowed(name, method, path, options)` is audit-read's
- * `withinRule`.
+ * `withinRule`. `unread` holds `repo\nenvironment` for each pair whose jobs were not all read: a
+ * call of such a key that only those jobs could account for comes back `unchecked`, not judged.
  */
-export function leakFindings({ records, log = records, keys, jobs, fromGitHub, allowed }) {
+export function leakFindings({ records, log = records, keys, jobs, unread = new Map(), fromGitHub, allowed }) {
   const d1Keys = [...keys.values()].filter((k) => k.d1).map((k) => k.name);
   const calls = records
     .map((r) => ({
@@ -89,6 +90,8 @@ export function leakFindings({ records, log = records, keys, jobs, fromGitHub, a
     const runs = jobs.filter((j) => j.environment === key.environment && key.repos.includes(j.repo));
     const during = (c) => runs.filter((j) => c.time >= j.start - SLACK && c.time <= j.end + SLACK);
     const flag = (c, why) => findings.push({ id, ...c, why });
+    const partial = key.repos.some((repo) => unread.has(`${repo}\n${key.environment}`));
+    const leave = (c) => findings.push({ id, ...c, unchecked: true });
 
     // One job, one address. A call is reported only when no sharing of the jobs covers it
     // together with the calls already fitted; the addresses with the most calls are fitted first.
@@ -102,19 +105,24 @@ export function leakFindings({ records, log = records, keys, jobs, fromGitHub, a
         // The one exception to the job rule, shared with `audit-read`: `keys renew` verifying what it rolled.
         if (verify && verifiesOwnRoll(c.record, log)) continue;
         const open = during(c);
-        if (open.length === 0) {
+        if (open.length === 0 && !partial) {
           flag(c, verify ? "a check of the key, with no run and no renewal to explain it." : `no ${key.environment} job was running at that time.`);
         } else if (!fromGitHub(ip)) {
           flag(c, "the address is not one of GitHub's runners'.");
         } else if (!verify && !allowed(key.name, c.method, c.path, { d1Keys })) {
           flag(c, "no deploy job makes this call.");
+        } else if (open.length === 0) {
+          leave(c);
         } else {
           const need = `${ip}\n${open.map((j) => runs.indexOf(j)).join()}`;
           if (!fits.has(need)) {
             fits.set(need, canShare([...needs, { ip, jobs: open }]));
             if (fits.get(need)) needs.push({ ip, jobs: open });
           }
-          if (!fits.get(need)) flag(c, "a second address used the key during one run.");
+          if (!fits.get(need)) {
+            if (partial) leave(c);
+            else flag(c, "a second address used the key during one run.");
+          }
         }
       }
     }
