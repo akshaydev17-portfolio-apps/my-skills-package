@@ -2,7 +2,7 @@
 # Inputs reach the tool as environment variables, never as text in the shell line.
 # The job needs Node 20 or newer on its PATH.
 name: portfolio-app check-env
-description: "Refuse a Worker config whose pre-prod environment could touch a live resource, a repo with a database and no preprod/contact-columns.json entry for it, and a repo whose GitHub environments preprod and production take jobs from any branch but main. Needs no Cloudflare token."
+description: "Refuse a Worker config whose pre-prod environment could touch a live resource, a repo with a database and no preprod/contact-columns.json entry for it, and a repo whose GitHub environments preprod, production and, for a repo with a database, preprod-data take jobs from any branch but main. Needs no Cloudflare token."
 inputs:
   domain:
     description: "The live site's hostname; the pre-prod one is derived from it."
@@ -24,7 +24,7 @@ inputs:
     description: "The only addresses pre-prod may send email to, one per line."
     required: false
   repo:
-    description: "owner/name of the app's repo, whose GitHub environments preprod and production must take jobs from main only."
+    description: "owner/name of the app's repo, whose GitHub environments preprod, production and, with a database, preprod-data must take jobs from main only."
     required: false
     default: "${{ github.repository }}"
   github-token:

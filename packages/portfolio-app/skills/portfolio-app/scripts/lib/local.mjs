@@ -81,6 +81,11 @@ export function keychainRead(run, account) {
   return value;
 }
 
+export function keychainDelete(run, account) {
+  const { code, stderr } = run("security", ["delete-generic-password", "-s", KEYCHAIN_SERVICE, "-a", account]);
+  if (code !== 0) throw new Error(`could not delete keychain entry service="${KEYCHAIN_SERVICE}" account="${account}": ${stderr.trim() || `exit ${code}`}`);
+}
+
 /** `owner/name` from a GitHub remote URL (https or ssh), or null. */
 export function repoFromRemote(url) {
   const match = /github\.com[:/]([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/.exec(url.trim());

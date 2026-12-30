@@ -10,11 +10,19 @@
 //   R2 bucket             <bucket>                 <bucket>-preprod
 //   service binding       <service>                <service>-preprod
 //   GitHub environment    production               preprod
+//
+// A third GitHub environment, `preprod-data`, holds the token of the job that makes pre-prod's
+// copy of the data. It is not an `--env` value: no Worker and no wrangler environment has it.
 
 export const PRODUCTION = "production";
 export const PREPROD = "preprod";
 export const ENVIRONMENTS = [PRODUCTION, PREPROD];
 export const PREPROD_SUFFIX = `-${PREPROD}`;
+export const PREPROD_DATA = "preprod-data";
+
+/** The keychain accounts the pre-prod tokens are pasted into: one for each app's deploy token, one for the data token. */
+export const preprodTokenAccount = (repo) => `cloudflare-preprod-token-${repo.split("/")[1]}`;
+export const PREPROD_DATA_TOKEN_ACCOUNT = "cloudflare-preprod-data-token";
 
 /** The one sign-in app that covers the whole pre-prod hostname, and the token machines use to pass it. */
 export const PREPROD_APP_NAME = "preprod (all apps)";

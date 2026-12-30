@@ -1458,7 +1458,7 @@ async function bootstrap(files, { configOver = {}, apply = false, secrets = null
 test("bootstrap --env preprod sets PREPROD_OWNER_EMAIL from the config for an app that declares a column, and prints where from, never the value", async () => {
   const plan = await bootstrap(declare(USERS));
   assert.equal(plan.code, 0, plan.out);
-  assert.match(plan.out, /\+ set secret PREPROD_OWNER_EMAIL from the config's "allowedEmails" \(its one address\): the one address a seed leaves as it is/);
+  assert.match(plan.out, /\+ set secret PREPROD_OWNER_EMAIL in preprod from the config's "allowedEmails" \(its one address\): the one address a seed leaves as it is/);
   assert.doesNotMatch(plan.out, /@example\.com/);
   assert.deepEqual(plan.proc.calls.filter(isWrite.process), [], "a plan writes nothing");
 
@@ -1471,7 +1471,7 @@ test("bootstrap --env preprod sets PREPROD_OWNER_EMAIL from the config for an ap
 
   const named = await bootstrap(declare(USERS), { apply: true, configOver: { allowedEmails: ["owner@example.com", "ada@example.com"], ownerEmail: " Ada@Example.com" } });
   assert.equal(named.code, 0, named.out);
-  assert.match(named.out, /set secret PREPROD_OWNER_EMAIL from the config's "ownerEmail"/);
+  assert.match(named.out, /set secret PREPROD_OWNER_EMAIL in preprod from the config's "ownerEmail"/);
   assert.equal(named.world.local.github.environments.preprod.values.PREPROD_OWNER_EMAIL, "ada@example.com", "trimmed and in lower case, as it is compared");
 });
 
@@ -1502,7 +1502,7 @@ test("bootstrap does not guess the owner among several addresses, and plans no s
   const already = await bootstrap(declare(USERS), { apply: true, secrets: ["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID", "PREPROD_OWNER_EMAIL"] });
   assert.equal(already.code, 0, already.out);
   assert.match(already.out, /✓ secret PREPROD_OWNER_EMAIL is set/);
-  assert.ok(!already.proc.calls.some((c) => c.cmd === "gh" && c.args[1] === "set" && c.args[2] === "PREPROD_OWNER_EMAIL"), "a secret that is set is left alone");
+  assert.ok(!already.proc.calls.some((c) => c.cmd === "gh" && c.args[1] === "set" && c.args[2] === "PREPROD_OWNER_EMAIL" && c.args.at(-1) === "preprod"), "a secret that is set is left alone");
 });
 
 test("migrate --env production reads neither the declaration nor the owner's address", async () => {

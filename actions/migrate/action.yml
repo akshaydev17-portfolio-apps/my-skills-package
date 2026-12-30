@@ -21,7 +21,7 @@ inputs:
     description: "The Cloudflare account id (the environment's CLOUDFLARE_ACCOUNT_ID secret)."
     required: true
   preprod-owner-email:
-    description: "The owner's own email address (the preprod environment's PREPROD_OWNER_EMAIL secret): the one address a pre-prod copy keeps. Needed for preprod when preprod/contact-columns.json declares a column, contact or free text; not read for production."
+    description: "The owner's own email address (the job's environment's PREPROD_OWNER_EMAIL secret: preprod-data, or preprod): the one address a pre-prod copy keeps. Needed for preprod when preprod/contact-columns.json declares a column, contact or free text; not read for production."
     required: false
 runs:
   using: composite

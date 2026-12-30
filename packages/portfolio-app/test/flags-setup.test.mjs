@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { checkEnv, checkWorkerConfig } from "../skills/portfolio-app/scripts/lib/check-env.mjs";
-import { planBranchRestriction } from "../skills/portfolio-app/scripts/lib/branch-policy.mjs";
+import { planBranchRestriction, restrictedEnvironments } from "../skills/portfolio-app/scripts/lib/branch-policy.mjs";
 import { parseJsonc } from "../skills/portfolio-app/scripts/lib/wrangler-config.mjs";
 import { main } from "../skills/portfolio-app/scripts/portfolio-app.mjs";
 import { ACCOUNT, DEPLOY_TOKEN, SETUP_TOKEN, WRANGLER_WITH_PLACEHOLDER } from "./helpers.mjs";
@@ -232,7 +232,7 @@ test("bootstrap --env preprod restricts both environments to main, and leaves on
     preprod: open({ rules: ["required_reviewers"] }),
     production: { ...restricted(), branches: [{ id: 1, name: "main", type: "branch" }, { id: 2, name: "hotfix", type: "branch" }] },
   } } });
-  const actions = planBranchRestriction(run, REPO);
+  const actions = planBranchRestriction(run, REPO, { environments: restrictedEnvironments({ database: false }) });
   assert.deepEqual(actions.map((a) => a.state), ["warn", "warn"]);
   assert.match(actions[0].summary, /it has other protection rules \(required_reviewers\) this tool will not risk resetting/);
   assert.match(actions[1].summary, /this tool removes no entry/);
