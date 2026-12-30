@@ -12,8 +12,9 @@
 // The tokens are known by name. `preprod-data` may call the account's D1 paths and the
 // analytics endpoint. `preprod-<app>` may call its own `<app>…-preprod` Workers, read the
 // Access layout and read the zone and its routes; one named with `--d1-key` may also call
-// what `preprod-data` may (the Election Atlas, until its deploy job is split). Every other
-// call by a `preprod-` token is reported, refused or not.
+// what `preprod-data` may (the Election Atlas, until its deploy job is split). Any of them may
+// verify itself within 15 minutes of its own roll, from the roll's address (`keys renew`).
+// Every other call by a `preprod-` token is reported, refused or not.
 
 import { listAccountTokens, listAuditLogs } from "./cloudflare.mjs";
 
@@ -37,6 +38,25 @@ export function withinRule(key, method, path, { d1Keys = [] } = {}) {
   if (at(`${ACCOUNT}/workers/(scripts|services|workers)/${app}(-[a-z0-9]+)*-preprod(/.*)?`)) return true;
   if (!read) return false;
   return at(`${ACCOUNT}/access/(apps|policies|service_tokens)(/.*)?`) || at("/zones") || at("/zones/[^/]+/workers/routes");
+}
+
+const ROLL_VERIFY_WINDOW = 15 * 60_000;
+
+/**
+ * Whether `record` is a token asking to verify itself within 15 minutes after the log shows its
+ * own value rolled (answer 200), from the address that rolled it. `records` is the log.
+ */
+export function verifiesOwnRoll(record, records) {
+  const id = record.actor?.token?.id;
+  const ip = record.actor?.ip_address;
+  const method = (r) => String(r.raw?.method ?? "").toUpperCase();
+  if (!id || !ip || method(record) !== "GET" || !new RegExp(`^${ACCOUNT}/tokens/verify$`).test(logPath(record.raw?.uri))) return false;
+  const rolled = new RegExp(`^${ACCOUNT}/tokens/${escaped(id)}/value$`);
+  return records.some((roll) => {
+    const after = Date.parse(record.action?.time ?? "") - Date.parse(roll.action?.time ?? "");
+    return method(roll) === "PUT" && rolled.test(logPath(roll.raw?.uri)) && Number(roll.raw?.status_code) === 200 &&
+      roll.actor?.ip_address === ip && after >= 0 && after <= ROLL_VERIFY_WINDOW;
+  });
 }
 
 const hidden = (path) => path.replace(/^\/accounts\/[^/]+/, "/accounts/<account>");
@@ -78,7 +98,7 @@ export async function auditRead(cf, { since, before, d1Keys = [] }) {
     keys[key] = (keys[key] ?? 0) + 1;
     const method = String(record.raw?.method ?? "").toUpperCase();
     const path = logPath(record.raw?.uri);
-    if (withinRule(key, method, path, { d1Keys })) continue;
+    if (withinRule(key, method, path, { d1Keys }) || verifiesOwnRoll(record, records)) continue;
     const found = { key, method, path: hidden(path), status: record.raw?.status_code ?? null, ip: record.actor.ip_address ?? null };
     const same = JSON.stringify(found);
     const time = record.action?.time ?? null;

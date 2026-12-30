@@ -25,6 +25,10 @@
 //                      `actor.token.name` (often absent), `actor.ip_address`, `action.time` (real
 //                      records, 2026-12-30); `raw.method`, `raw.uri`, `raw.status_code` (API schema)
 //   account tokens     GET /accounts/{id}/tokens — `[{ id, name }]`
+//   keys renew         GET/PUT/DELETE /accounts/{id}/tokens/{token_id} (PUT replaces: `name` and `policies`
+//                      required), PUT …/tokens/{token_id}/value rolls and answers the new value,
+//                      GET …/tokens/verify → `{ id, status, expires_on }`, GET …/tokens/permission_groups
+//                      → `[{ id, name, is_selectable }]` (API schema, read 2026-12-30; nothing run)
 //   Worker scripts     GET /accounts/{id}/workers/scripts — a route can only name a
 //                      deployed script (creating one for a missing script is refused)
 
@@ -214,6 +218,18 @@ export async function listWorkerDomains(cf) {
 
 /** The account-owned tokens, `[{ id, name }]`; a user's own tokens are not among them. Takes `Account API Tokens Read`. */
 export const listAccountTokens = (cf) => cfListAll(cf, `/accounts/${cf.accountId}/tokens`, { per_page: "50" });
+
+const tokenPath = (cf, id) => `/accounts/${cf.accountId}/tokens/${encodeURIComponent(id)}`;
+
+/** The token `cf` carries, as Cloudflare sees it: `{ id, status, expires_on }`. */
+export const verifyAccountToken = async (cf) => (await cfRequest(cf, "GET", `/accounts/${cf.accountId}/tokens/verify`)).result;
+export const getAccountToken = async (cf, id) => (await cfRequest(cf, "GET", tokenPath(cf, id))).result;
+/** Replaces the token's settings: what `settings` leaves out is gone. Its value is not part of them. */
+export const updateAccountToken = async (cf, id, settings) => (await cfRequest(cf, "PUT", tokenPath(cf, id), settings)).result;
+/** Gives the token a new value and ends the old one. The answer is the only place the value is ever shown. */
+export const rollAccountToken = async (cf, id) => (await cfRequest(cf, "PUT", `${tokenPath(cf, id)}/value`, {})).result;
+export const deleteAccountToken = async (cf, id) => { await cfRequest(cf, "DELETE", tokenPath(cf, id)); };
+export const listPermissionGroups = async (cf) => (await cfRequest(cf, "GET", `/accounts/${cf.accountId}/tokens/permission_groups`)).result ?? [];
 
 /** Every audit record from `since` to `before`, following the cursor to the end; a cursor that comes back again is an error, not an end. */
 export async function listAuditLogs(cf, { since, before }) {

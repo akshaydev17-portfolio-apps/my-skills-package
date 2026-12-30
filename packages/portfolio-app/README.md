@@ -711,8 +711,8 @@ with that error, and running it again sets the secret.
 #### The pre-prod tokens
 
 Pre-prod does not deploy with the live deploy token. There are two kinds of token, both
-account-owned tokens made by hand in the Cloudflare dashboard; the tool makes, rolls and deletes
-none.
+account-owned tokens made by hand in the Cloudflare dashboard. The tool makes none; once a year
+[`keys renew`](#keys-renew) rolls them.
 
 | token | may | keychain account (service `portfolio-app`) | GitHub |
 |---|---|---|---|
@@ -741,9 +741,9 @@ What `bootstrap --env preprod` does with them:
   secret holds.
 - **The data token stays in the keychain**, because every app with a database needs the same one.
   It is set as `preprod-data`'s `CLOUDFLARE_API_TOKEN`, also over a secret that is already there,
-  and the plan line says so. An outdated entry would therefore be set over a newer secret: after
-  the token is renewed, paste the current one or delete the entry. With no entry the secret is
-  left as it is.
+  and the plan line says so. An outdated entry would therefore be set over a newer secret.
+  [`keys renew`](#keys-renew) rewrites the entry; after rolling the token by hand, paste the new
+  one or delete the entry. With no entry the secret is left as it is.
 - **With no token there is a `!` line, not a conflict**, and the rest of the run goes on: a
   token names the app's `-preprod` Workers, which this same run may be the one to create. Make
   the token, paste it, run the command again.
@@ -1096,7 +1096,10 @@ address, refused calls included. `preprod-data` may call the D1 paths and `/grap
 `preprod-<app>` may call its own `<app>…-preprod` Workers, read the Access apps, policies and
 service tokens, and read the zones and a zone's routes. `--d1-key preprod-election-atlas` lets
 that one call D1 too. The data token's writes to a live database are not told apart from its
-normal D1 calls. A call by an API token the log gives no id for also fails the run. A token that
+normal D1 calls. One call more is excused, so that [`keys renew`](#keys-renew) does not turn the
+run red: `GET /accounts/{id}/tokens/verify` by a `preprod-…` token within 15 minutes after the
+log shows a successful (200) roll of that same token (`PUT …/tokens/<its id>/value`), from the
+same address as the roll. Any other verify is reported. A call by an API token the log gives no id for also fails the run. A token that
 is not in the account's list and that the record does not name (a user's own, or one deleted
 since) is counted and not checked. If the account's list holds no token named `preprod-…`, the
 run fails and says that nothing was checked, so it is red until the first pre-prod token exists.
@@ -2467,8 +2470,9 @@ tool looks at what the pre-prod Workers are wired to.
 
 **This version delivers only the tool's part of that plan:** the keys (which token `bootstrap`
 puts where), the `preprod-data` environment, the binding check and the audit read. Rolling the
-keys once a year, before their shared end date, the reminder, the daily leak check and
-the split of the Election Atlas's deploy job are separate tasks and are not in it. Rewinding a
+keys once a year, before their shared end date, is [`keys renew`](#keys-renew); the reminder, the
+daily leak check and the split of the Election Atlas's deploy job are separate tasks and are not in
+it. Rewinding a
 database is Cloudflare's own D1 Time Travel.
 
 **By RELEASING.md's rule that is a major version**: `release-gate` also refuses a pre-prod Worker
@@ -2504,6 +2508,74 @@ id as a user-owned token's do, and give the path in the form matched; that the r
 may read the token list and the log; which calls a pre-prod deploy makes
 with a per-Worker token; that the data token is enough for `seed` and `migrate`; and that a
 per-app token is enough for a deploy.
+
+<a id="keys-renew"></a>
+### `keys renew`: the yearly roll of the pre-prod keys
+
+```sh
+portfolio-app keys renew [--config <file>] [--keys <file>]
+```
+
+Run once a year, by the owner, in a terminal on their own computer. `gh` must be logged in.
+
+1. In the dashboard, make an account token `key-maker`: Entire Account, **Account API Tokens:
+   Edit** and nothing else; end date **tomorrow**; **Client IP address filtering**: allow this
+   computer's address.
+2. Run the command and paste its value at the prompt. Nothing is shown.
+
+**What this key can do.** Cloudflare does not document what a key that manages keys may give
+another key. Take it that it can make one with any permission you have, live's included, for as
+long as it lasts. There is no standing key of this kind: the command deletes it at the end.
+
+It reads which repos hold which key from the key watch's settings file,
+`~/.config/portfolio-app/key-watch.json` (or `--keys`), outside any repo. Only these fields:
+
+```json
+{
+  "githubOwner": "<account that holds the app repos>",
+  "keys": {
+    "preprod-<app>": { "repos": ["<repo>"], "environment": "preprod" },
+    "preprod-data": { "repos": ["<repo>", "<repo>"], "environment": "preprod-data" }
+  }
+}
+```
+
+In order:
+
+- **Before the key is asked for:** every listed repo has its environment and `gh` can list its
+  secrets; a repo with a `preprod-data` environment is listed under `preprod-data`; no repo is listed under
+  two of the other keys.
+- **Before any roll:** the pasted key manages keys and nothing else, ends by tomorrow and is
+  limited to an address; every account key named `preprod-…` is in the file, has a name no other
+  has, and is not disabled. It prints which permission groups the pasted key may select.
+  That is Cloudflare's own flag on each group, not a trial.
+- **For each key,** `preprod-site-shell` first and `preprod-data` last: set the end date (the
+  date is a year after the one the keys have now; when that is not about a year ahead, a year from
+  today), roll, ask the new value to verify itself, check that the end date took and that the
+  permissions, resources and conditions are what they were, then write it to GitHub over `gh`'s
+  standard input. The data token also goes into its keychain entry, if there is one; an app's
+  unused keychain entry is deleted. The first key that does not prove out, or cannot be written,
+  stops the run: the keys after it are not touched.
+- **At the end, however it ended:** the pasted key is deleted, and the run says so if that failed.
+  A key that is not a key-making key is refused and left alone. A key that could not be checked
+  (Cloudflare failed other than by refusing it) is not deleted either, nor is a pasted value that is
+  malformed or that Cloudflare refuses (a `key-maker` whose address filter does not match, say): the
+  run says to delete it. A run stopped with Ctrl-C or by
+  closing the terminal after the paste does not delete it: delete it in the dashboard.
+
+A run that did not finish is run again with a new `key-maker`. Keys already renewed are rolled
+again, which does no harm. Between a key's roll and its write to GitHub, that app's pre-prod
+deploys fail. No key other than a `preprod-` one is changed. A pre-prod deploy that is running
+during the roll fails: run it again.
+
+Exit 0 only when every key was renewed and the pasted key is deleted.
+
+**Not shown by any run:** nothing here reached Cloudflare or GitHub. Only the first real renewal
+can show: that a key with `Account API Tokens` Edit alone may set the date of and roll keys that
+hold permissions it lacks; that a change of date and a roll are accepted in the form sent, and a
+roll keeps the date and the permissions; that the records list the policies as read here; that a
+new value verifies within 30 seconds, from the same address as the roll; and that the roll and
+the verify appear in the audit log as the key watch reads them.
 
 ## The backup of the switch stores
 

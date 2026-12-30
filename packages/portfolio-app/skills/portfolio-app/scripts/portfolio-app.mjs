@@ -10,6 +10,10 @@
 //                 | migrate | seed | verify-deploy | status | release-gate | release-tag | rollback | verify --env preprod
 //                 | check-bindings | audit-read
 //
+// and, once a year, for the pre-prod keys:
+//
+//   portfolio-app keys renew [--config <file>] [--keys <file>]
+//
 // and, for feature switches (one key-value store for each app and environment):
 //
 //   portfolio-app flags check | status | on | off | record-check | report | release | rolled-back | before-notes | withdraw-note | notes | log | restore
@@ -30,6 +34,8 @@ import { verifyHost, verifyPath } from "./lib/verify.mjs";
 import { resolveWranglerPath } from "./lib/wrangler-config.mjs";
 import { BACKUP_BUCKET, applyBackup, planBackup } from "./lib/backup.mjs";
 import { applyBootstrap, formatPlan, planBootstrap } from "./lib/bootstrap.mjs";
+import { defaultKeysPath, parseKeys, renewKeys } from "./lib/keys-renew.mjs";
+import { readHidden } from "./lib/prompt.mjs";
 import { applyRestore, confirmRestore, formatRestorePlan, listSnapshots, pickSnapshot, planRestore, readSnapshot } from "./lib/restore.mjs";
 import {
   POLICY_NAME, SETUP_TOKEN_ACCOUNT, defaultConfigPath, deployCredentials, isInsideGitWorkTree, keychainRead, parseConfig,
@@ -324,6 +330,15 @@ feature switches (one key-value store for each app and environment; the README h
                            that a refusal says is not listed, when waiting does not help; there
                            release-gate and release-tag take it too, and record nothing. flags
                            off --broken in production and rollback --broken go past it unasked.
+
+  portfolio-app keys renew [--config <file>] [--keys <file>]
+      Once a year, in a terminal on the owner's computer. Asks at a hidden prompt for a key made
+      for this: Account API Tokens Edit only, ending the next day, limited to this computer's
+      address. Every account key named preprod-… gets a new value and the new end date, is
+      verified, and is written to the GitHub environments the key watch's settings file
+      (~/.config/portfolio-app/key-watch.json, or --keys) lists for it; one key first, the data
+      token last. No value is printed or taken from an argument. The pasted key is deleted at
+      the end. No other key is touched.
 
 exit codes: 0 ok · 1 verify failed or a step failed · 2 usage error or plan conflict`;
 
@@ -1908,9 +1923,35 @@ export const ACTION_COMMANDS = ["check-env", "check-access", "check-workers", "m
 /** An action whose command is two words on the command line. */
 const ACTION_ARGV = { "flags-check": ["flags", "check"], "flags-record-check": ["flags", "record-check"] };
 
+/**
+ * `keys renew`. It parses its own arguments: the parser's messages quote what it was given,
+ * and someone may give it the key.
+ */
+async function keysCommand(args, deps) {
+  if (args.includes("--help") || args.includes("-h")) {
+    deps.log(USAGE);
+    return 0;
+  }
+  const [sub, ...rest] = args;
+  let values = null;
+  try {
+    ({ values } = parseArgs({ args: rest, options: { config: { type: "string" }, keys: { type: "string" } } }));
+  } catch {
+    // Said below, without the argument.
+  }
+  if (sub !== "renew" || !values) throw new UsageError("use: keys renew [--config <file>] [--keys <file>]. A key is never given on the command line: it is pasted at the prompt");
+  const { accountId } = loadConfig(values.config ?? defaultConfigPath(), deps.run);
+  const path = values.keys ?? defaultKeysPath();
+  if (!existsSync(path)) throw new UsageError(`no key settings at ${path}: it says which repos hold each pre-prod key (README, "keys renew")`);
+  if (isInsideGitWorkTree(deps.run, path)) throw new UsageError(`${path} is inside a git work tree; keep it outside any repo so it cannot be committed`);
+  const keys = parseKeys(readFileSync(path, "utf8"), path);
+  return renewKeys({ sleep, now: Date.now, prompt: readHidden, ...deps }, { accountId, keys });
+}
+
 export async function main(argv, deps) {
   const [command, ...rest] = argv;
   try {
+    if (command === "keys") return await keysCommand(rest, deps);
     const { values } = parseArgs({
       args: command === "action" || command === "flags" ? rest.slice(rest[0]?.startsWith("-") ? 0 : 1) : rest,
       options: {
