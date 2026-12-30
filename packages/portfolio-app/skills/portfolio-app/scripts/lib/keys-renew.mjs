@@ -3,8 +3,8 @@
 // The owner makes one key-making key that lasts a day (Account API Tokens Edit and nothing
 // else, filtered to this computer's address) and pastes it at a hidden prompt. Every account
 // key named `preprod-…` then gets the new end date and a new value, the value is asked to
-// verify itself from this computer (the key watch takes a verify within 15 minutes of the roll,
-// from the roll's address, as part of the renewal), its scope is compared with what it was,
+// verify itself from this computer (the key watch and `audit-read` take a verify within 15 minutes
+// of the roll, from the roll's address, as part of the renewal), its scope is compared with what it was,
 // and it is written to GitHub over `gh`'s standard input. One key goes first and the others
 // follow only when it proved out. The key-making key is deleted at the end, however the run ends.
 //
@@ -63,6 +63,14 @@ export function parseKeys(text, path) {
     const environment = key === DATA_KEY ? PREPROD_DATA : PREPROD;
     if (!KEY_NAME.test(key) || !Array.isArray(entry?.repos) || entry.repos.length === 0 || !entry.repos.every(name) || entry.environment !== environment) {
       problems.push(`"keys"."${key}" must be a ${KEY_PREFIX}… name with "repos" and "environment": "${environment}"`);
+    }
+  }
+  const holders = new Map();
+  for (const [key, entry] of keys) {
+    if (key === DATA_KEY || !Array.isArray(entry?.repos)) continue;
+    for (const repo of new Set(entry.repos.map((r) => String(r).toLowerCase()))) {
+      if (holders.has(repo)) problems.push(`"keys"."${holders.get(repo)}" and "keys"."${key}" both list "${repo}": its "${PREPROD}" ${SECRET} holds one key`);
+      else holders.set(repo, key);
     }
   }
   if (problems.length > 0) throw new Error(`${path}:\n  - ${problems.join("\n  - ")}`);
@@ -137,27 +145,38 @@ export function newEnd(ends, now) {
  * that manages keys and nothing else, which is the only kind this command deletes.
  */
 async function inspectMaker(cf, now) {
+  const refused = (err) => err.status === 401 || err.status === 403;
+  const unchecked = (err) => new Error(`the pasted key could not be checked (${err.message}). It was NOT deleted, and nothing was changed. Delete it now: ${DASHBOARD}`);
   let seen;
   try {
     seen = await verifyAccountToken(cf);
   } catch (err) {
+    if (!refused(err)) throw unchecked(err);
     throw new Error(`Cloudflare did not accept the pasted key as one of this account's (${err.message}). Nothing was changed`);
   }
   let record;
-  let groups;
   try {
     record = await getAccountToken(cf, seen.id);
-    groups = await listPermissionGroups(cf);
   } catch (err) {
+    if (!refused(err)) throw unchecked(err);
     throw new Error(`the pasted key cannot manage the account's keys (${err.message}): it is not the key-making key. It was left as it is and nothing was changed`);
   }
+  let groups = [];
+  let unread = null;
+  try {
+    groups = await listPermissionGroups(cf);
+  } catch (err) {
+    unread = err;
+  }
   const names = new Map(groups.map((g) => [g.id, g.name]));
-  const held = (record.policies ?? []).flatMap((p) => (p.permission_groups ?? []).map((g) => g.name ?? names.get(g.id) ?? "an unnamed permission"));
+  const held = (record.policies ?? []).flatMap((p) => (p.permission_groups ?? []).map((g) => g.name ?? names.get(g.id) ?? null));
+  if (unread && held.includes(null)) throw unchecked(unread);
   const isMaker = held.length > 0 && held.every((n) => /^(Account )?API Tokens (Read|Write|Edit)$/i.test(n)) && held.some((n) => /(Write|Edit)$/i.test(n)) && !String(record.name).startsWith(KEY_PREFIX);
   if (!isMaker) {
     throw new Error(`the pasted key is not a key-making key: it must hold Account API Tokens Edit and nothing else, and not be named ${KEY_PREFIX}…. It was left as it is and nothing was changed`);
   }
   const problems = [];
+  if (unread) problems.push(`which permissions it may select could not be read (${unread.message})`);
   const ends = Date.parse(record.expires_on ?? "");
   if (seen.status !== "active") problems.push(`its status is "${seen.status}"`);
   if (!(ends <= now + MAKER_LIFE)) problems.push(record.expires_on ? `it ends on ${isoDay(ends)}, not by tomorrow` : "it has no end date");
@@ -172,8 +191,8 @@ function reportP3(groups, keys, log) {
   const notable = NOTABLE.filter((n) => selectable.some((g) => g.name === n));
   const held = new Set(keys.flatMap((k) => groupIds(k.record.policies)));
   const unoffered = [...held].filter((id) => !offered.has(id)).length;
-  log(`P3: the key-making key may select ${selectable.length} of ${groups.length} permission groups${notable.length > 0 ? `, among them ${notable.join(", ")}` : ", none of the live-reaching ones looked for"}.`);
-  log(`P3: of the ${held.size} permission groups the pre-prod keys hold, ${unoffered} are not among those it may select.`);
+  log(`The key-making key may select ${selectable.length} of ${groups.length} permission groups${notable.length > 0 ? `, among them ${notable.join(", ")}` : ", none of the live-reaching ones looked for"}.`);
+  log(`Of the ${held.size} permission groups the pre-prod keys hold, ${unoffered} are not among those it may select.`);
 }
 
 /** The account's `preprod-` keys with their records, the one to roll first first and the data token last. */

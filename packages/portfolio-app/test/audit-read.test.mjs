@@ -79,6 +79,29 @@ test("a call outside the rule is reported, refused or not, with its caller; repe
   assert.match(r.out, /✗ preprod-demo called GET \/accounts\/<account>\/d1\/database \(answer 403\) from 192\.0\.2\.7, first at 2026-12-30T01:00:00Z, 2 times/);
 });
 
+test("a token's verify is excused only just after its own successful roll, from the roll's address", async () => {
+  const roll = ({ id = "t-demo", status = 200, ip = "192.0.2.7", time = "2026-12-30T01:00:00Z" } = {}) => {
+    const record = call("t-maker", "PUT", `${base}/tokens/${id}/value`, { status, time, name: "key-maker" });
+    record.actor.ip_address = ip;
+    return record;
+  };
+  const verify = (time = "2026-12-30T01:15:00Z") => call("t-demo", "GET", `${base}/tokens/verify`, { time });
+  const excused = await cli([[verify()], [roll()]]);
+  assert.equal(excused.code, 0, excused.out);
+  for (const records of [
+    [verify()],
+    [roll({ id: "t-data" }), verify()],
+    [roll({ ip: "192.0.2.8" }), verify()],
+    [roll({ time: "2026-12-30T01:15:01Z" }), verify()],
+    [roll(), verify("2026-12-30T01:15:01Z")],
+    [roll({ status: 403 }), verify()],
+  ]) {
+    const r = await cli([records]);
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /✗ preprod-demo called GET \/accounts\/<account>\/tokens\/verify/);
+  }
+});
+
 test("a call is matched by its token id when the record has no name, and a record with only a name still counts", async () => {
   const r = await cli([[call("t-demo", "GET", `${base}/d1/database`), call("t-gone", "GET", `${base}/d1/database`, { name: "preprod-gone" })]]);
   assert.equal(r.code, 1, r.out);

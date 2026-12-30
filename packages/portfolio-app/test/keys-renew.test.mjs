@@ -64,7 +64,7 @@ function fetchFor(w) {
     const answer = (result, status = 200) => ({ ok: status < 300, status, json: async () => (status < 300
       ? { success: true, result, result_info: { page: 1, total_pages: 1 } }
       : { success: false, errors: [{ code: 10000, message: `refused ${bearer}` }] }) });
-    if (!caller || w.fail[call]) return answer(null, 403);
+    if (!caller || w.fail[call]) return answer(null, typeof w.fail[call] === "number" ? w.fail[call] : 403);
     const found = (id) => w.tokens.find((t) => t.id === id);
     if (path === "tokens/verify") {
       const t = found(caller);
@@ -164,9 +164,9 @@ test("every pre-prod key is re-dated, rolled, verified and written, one first an
   for (const id of ["t-shell", "t-demo", "t-data"]) {
     assert.equal(after[after.indexOf(`PUT tokens/${id}/value t-maker`) + 1], `GET tokens/verify ${id}`);
   }
-  assert.match(r.out, /P3: the key-making key may select 2 of 4 permission groups, among them Account API Tokens Write, D1 Write\./);
-  assert.match(r.out, /P3: of the 2 permission groups the pre-prod keys hold, 1 are not among those it may select\./);
-  assert.ok(r.out.indexOf("P3:") < r.out.indexOf("OK preprod-site-shell"));
+  assert.match(r.out, /The key-making key may select 2 of 4 permission groups, among them Account API Tokens Write, D1 Write\./);
+  assert.match(r.out, /Of the 2 permission groups the pre-prod keys hold, 1 are not among those it may select\./);
+  assert.ok(r.out.indexOf("The key-making key may select") < r.out.indexOf("OK preprod-site-shell"));
   assert.match(r.out, /OK the key-making key is deleted/);
 });
 
@@ -230,6 +230,30 @@ test("another key pasted by mistake is left alone", async () => {
   assert.ok(exists(w, "t-maker"));
 });
 
+test("a pasted key that could not be checked is not called the wrong key, and the owner is told to delete it", async () => {
+  for (const call of ["GET tokens/verify", "GET tokens/t-maker"]) {
+    for (const status of [429, 500]) {
+      const w = world();
+      w.fail[call] = status;
+      const r = await renew(w);
+      assert.equal(r.code, 1, r.out);
+      assert.match(r.out, /could not be checked .*It was NOT deleted.*Delete it now: https:\/\/dash\.cloudflare\.com/);
+      assert.doesNotMatch(r.out, /not the key-making key|did not accept/);
+      assert.deepEqual(touched(w), []);
+    }
+  }
+});
+
+test("when the permission groups cannot be read, nothing is rolled and the key-making key is still deleted", async () => {
+  const w = world();
+  for (const p of w.tokens.find((t) => t.id === "t-maker").policies) p.permission_groups[0].name = "Account API Tokens Write";
+  w.fail["GET tokens/permission_groups"] = 500;
+  const r = await renew(w);
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /may select could not be read/);
+  assert.deepEqual(touched(w), ["DELETE tokens/t-maker"]);
+});
+
 test("a failed delete is said, and the run fails", async () => {
   const w = world();
   w.fail["DELETE tokens/t-maker"] = true;
@@ -289,6 +313,12 @@ test("the new end date", () => {
 test("the settings file places the data token in preprod-data and every other key in preprod", () => {
   assert.throws(() => parseKeys(JSON.stringify({ githubOwner: "o", keys: { "preprod-data": { repos: ["a"], environment: "preprod" } } }), "f"), /"preprod-data"/);
   assert.throws(() => parseKeys(JSON.stringify({ githubOwner: "o", keys: { deploy: { repos: ["a"], environment: "preprod" } } }), "f"), /"deploy"/);
+});
+
+test("the settings file gives a repo to one app key only", () => {
+  const app = (repos) => ({ repos, environment: "preprod" });
+  const keys = { "preprod-a": app(["one"]), "preprod-b": app(["One"]) };
+  assert.throws(() => parseKeys(JSON.stringify({ githubOwner: "o", keys }), "f"), /"preprod-a" and "keys"\."preprod-b" both list "one"/);
 });
 
 test("the prompt echoes nothing, and refuses what is not a terminal", async () => {

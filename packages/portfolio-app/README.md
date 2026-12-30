@@ -1096,7 +1096,10 @@ address, refused calls included. `preprod-data` may call the D1 paths and `/grap
 `preprod-<app>` may call its own `<app>…-preprod` Workers, read the Access apps, policies and
 service tokens, and read the zones and a zone's routes. `--d1-key preprod-election-atlas` lets
 that one call D1 too. The data token's writes to a live database are not told apart from its
-normal D1 calls. A call by an API token the log gives no id for also fails the run. A token that
+normal D1 calls. One call more is excused, so that [`keys renew`](#keys-renew) does not turn the
+run red: `GET /accounts/{id}/tokens/verify` by a `preprod-…` token within 15 minutes after the
+log shows a successful (200) roll of that same token (`PUT …/tokens/<its id>/value`), from the
+same address as the roll. Any other verify is reported. A call by an API token the log gives no id for also fails the run. A token that
 is not in the account's list and that the record does not name (a user's own, or one deleted
 since) is counted and not checked. If the account's list holds no token named `preprod-…`, the
 run fails and says that nothing was checked, so it is red until the first pre-prod token exists.
@@ -2540,10 +2543,11 @@ It reads which repos hold which key from the key watch's settings file,
 In order:
 
 - **Before the key is asked for:** every listed repo has its environment and `gh` can list its
-  secrets; a repo with a `preprod-data` environment is listed under `preprod-data`.
+  secrets; a repo with a `preprod-data` environment is listed under `preprod-data`; no repo is listed under
+  two of the other keys.
 - **Before any roll:** the pasted key manages keys and nothing else, ends by tomorrow and is
   limited to an address; every account key named `preprod-…` is in the file, has a name no other
-  has, and is not disabled. It prints which permission groups the pasted key may select (`P3`).
+  has, and is not disabled. It prints which permission groups the pasted key may select.
   That is Cloudflare's own flag on each group, not a trial.
 - **For each key,** `preprod-site-shell` first and `preprod-data` last: set the end date (the
   date is a year after the one the keys have now; when that is not about a year ahead, a year from
@@ -2553,7 +2557,8 @@ In order:
   unused keychain entry is deleted. The first key that does not prove out, or cannot be written,
   stops the run: the keys after it are not touched.
 - **At the end, however it ended:** the pasted key is deleted, and the run says so if that failed.
-  A key that is not a key-making key is refused and left alone. A run stopped with Ctrl-C or by
+  A key that is not a key-making key is refused and left alone. A key that could not be checked
+  (Cloudflare failed other than by refusing it) is not deleted either, and the run says to delete it. A run stopped with Ctrl-C or by
   closing the terminal after the paste does not delete it: delete it in the dashboard.
 
 A run that did not finish is run again with a new `key-maker`. Keys already renewed are rolled
