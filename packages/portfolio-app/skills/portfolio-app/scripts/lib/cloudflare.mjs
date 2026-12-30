@@ -21,8 +21,10 @@
 //                      DELETE /zones/{zone_id}/workers/routes/{route_id}
 //   check-bindings     GET …/scripts/{name}/settings (`bindings`), GET /accounts/{id}/workers/domains,
 //                      GET /zones (API schema, read 2026-12-30)
-//   audit log          GET /accounts/{id}/logs/audit?since=&before=&limit=&cursor= — `actor.token_name`,
-//                      `raw.method`, `raw.uri`, `raw.status_code` (API schema, read 2026-12-30)
+//   audit log          GET /accounts/{id}/logs/audit?since=&before=&limit=&cursor= — `actor.token.id`,
+//                      `actor.token.name` (often absent), `actor.ip_address`, `action.time` (real
+//                      records, 2026-12-30); `raw.method`, `raw.uri`, `raw.status_code` (API schema)
+//   account tokens     GET /accounts/{id}/tokens — `[{ id, name }]`
 //   Worker scripts     GET /accounts/{id}/workers/scripts — a route can only name a
 //                      deployed script (creating one for a missing script is refused)
 
@@ -209,6 +211,9 @@ export const listZones = (cf) => cfListAll(cf, "/zones", { per_page: "50" });
 export async function listWorkerDomains(cf) {
   return (await cfRequest(cf, "GET", `/accounts/${cf.accountId}/workers/domains`)).result ?? [];
 }
+
+/** The account-owned tokens, `[{ id, name }]`; a user's own tokens are not among them. Takes `Account API Tokens Read`. */
+export const listAccountTokens = (cf) => cfListAll(cf, `/accounts/${cf.accountId}/tokens`, { per_page: "50" });
 
 /** Every audit record from `since` to `before`, following the cursor to the end; a cursor that comes back again is an error, not an end. */
 export async function listAuditLogs(cf, { since, before }) {

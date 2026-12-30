@@ -1083,15 +1083,19 @@ It looks at the Workers the clone's configs name and at no other.
 portfolio-app audit-read [--d1-key <token name>…]
 ```
 
-Reads the account's audit log for the last 48 hours with the live deploy token, which
-needs `Account Settings: Read` on the account for it (Cloudflare's API reference also accepts
-`Audit Logs Read`); without it the run fails with Cloudflare's refusal. It
+Reads the account's token list and its audit log for the last 48 hours. A call is matched to a
+token by the token's id (`actor.token.id`), because real records often carry no name. That takes
+`Account API Tokens Read` and `Audit Logs Read` on the account. **The live deploy token cannot
+do it** (Cloudflare refused it the token list on 2026-12-30): use a read-only token of its own,
+given in `CLOUDFLARE_API_TOKEN` for this command only. If the dashboard does not offer
+`Audit Logs Read`, Cloudflare's API reference also accepts `Account Settings Read`. It
 reports every call a token named `preprod-…` made that no deploy job makes, with the caller's
 address, refused calls included. `preprod-data` may call the D1 paths and `/graphql`.
 `preprod-<app>` may call its own `<app>…-preprod` Workers, read the Access apps, policies and
 service tokens, and read the zones and a zone's routes. `--d1-key preprod-election-atlas` lets
 that one call D1 too. A call by an API token the log gives no
-name for also fails the run. Exit 0 only when there is nothing to report. It prints addresses:
+id for also fails the run. A token that is not in the account's list and that the record does not
+name (a user's own, or one deleted since) is counted and not checked. Exit 0 only when there is nothing to report. It prints addresses:
 run it on the fleet's machine, not in a public job.
 
 The rule is the strictest that the plan allows. Which calls wrangler makes with a per-Worker
@@ -2467,8 +2471,9 @@ that reaches beyond pre-prod, and `check-env --repo` refuses an app with a datab
 `preprod-data` environment does not exist or takes jobs from another branch than `main`.
 `bootstrap --env preprod` sets another secret than before. `check-bindings` and `audit-read` are
 new commands. The live deploy token in `production` must be able to make the gate's new reads
-([what the gate reads](#the-gates-version-rule)), and on the fleet's machine it needs
-`Account Settings: Read` on the account for `audit-read`. The version's number is set when it is cut.
+([what the gate reads](#the-gates-version-rule)). `audit-read` needs a read-only token of its own
+with `Account API Tokens Read` and `Audit Logs Read`
+([`audit-read`](#audit-read-what-the-pre-prod-tokens-called)). The version's number is set when it is cut.
 
 What an app does, in this order:
 
@@ -2489,8 +2494,9 @@ What an app does, in this order:
 **Not shown by any run:** nothing here reached Cloudflare or GitHub. The tests run against
 stand-ins whose answers follow Cloudflare's API schema, read 2026-12-30. Only a real run can
 show: that a Worker's settings and versions list its bindings as read here, and that the live
-deploy token may read them, the zones and the audit log; that an audit record names the token
-(`actor.token_name`) and gives the path in the form matched; which calls a pre-prod deploy makes
+deploy token may read them and the zones; that an account-owned token's audit records carry its
+id as a user-owned token's do, and give the path in the form matched; that the read-only token
+may read the token list and the log; which calls a pre-prod deploy makes
 with a per-Worker token; that the data token is enough for `seed` and `migrate`; and that a
 per-app token is enough for a deploy.
 

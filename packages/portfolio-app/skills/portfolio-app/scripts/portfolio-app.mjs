@@ -193,7 +193,8 @@ pre-prod (preprod.<domain>, every app behind one sign-in app; the README has the
       Reads the account's audit log (48 hours back) and reports every call a token named
       preprod-… made that no deploy job makes: preprod-data may call D1 only; preprod-<app>
       its own -preprod Workers, the Access layout and the zone's routes; --d1-key names one
-      that may also call D1. Exits 1 on any such call. Reads only.
+      that may also call D1. Exits 1 on any such call. Reads only. Needs a read-only token with
+      Account API Tokens Read and Audit Logs Read in CLOUDFLARE_API_TOKEN.
   portfolio-app release-gate --repo <owner/name> --sha <commit> [--version vX.Y.Z] [--clone <dir>]
                           [--wrangler <path>…]
       Before a release, and before anything is deployed. Exits 0 only when the commit is on

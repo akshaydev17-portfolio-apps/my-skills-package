@@ -2,8 +2,12 @@
 //
 // A pre-prod token is held by a repo's GitHub environment and by nothing else, so a call it
 // made that no deploy job makes means somebody else holds it. Cloudflare has no alert for
-// that; the log records every call with the token's name, the caller's address, the method
-// and the path. The fleet reads it daily. It is detection: it stops nothing.
+// that; the log records a call with the token's id, the caller's address, the method and the
+// path. The fleet reads it daily. It is detection: it stops nothing.
+//
+// Real records (read 2026-12-30) carry `actor.token.id` and often no `actor.token.name`, so a
+// call is matched by id against the account's token list. A user's own tokens are not in that
+// list; the pre-prod tokens are account-owned and are.
 //
 // The tokens are known by name. `preprod-data` may call the account's D1 paths and the
 // analytics endpoint. `preprod-<app>` may call its own `<app>…-preprod` Workers, read the
@@ -11,7 +15,7 @@
 // what `preprod-data` may (the Election Atlas, until its deploy job is split). Every other
 // call by a `preprod-` token is reported, refused or not.
 
-import { listAuditLogs } from "./cloudflare.mjs";
+import { listAccountTokens, listAuditLogs } from "./cloudflare.mjs";
 
 export const KEY_PREFIX = "preprod-";
 export const DATA_KEY = "preprod-data";
@@ -38,21 +42,36 @@ export function withinRule(key, method, path, { d1Keys = [] } = {}) {
 const hidden = (path) => path.replace(/^\/accounts\/[^/]+/, "/accounts/<account>");
 
 /**
- * Reads the log from `since` to `before` (RFC 3339) and returns
- * `{ ok, total, keys: { name: calls }, unnamed, findings: [{ key, method, path, status, ip, first, count }] }`.
- * `unnamed` counts calls made with an API token the log gives no name for: which token that
- * was cannot be told, so the read is not clean.
+ * Reads the account's tokens and the log from `since` to `before` (RFC 3339) and returns
+ * `{ ok, total, keys: { name: calls }, unidentified, unlisted, known, findings: [{ key, method, path, status, ip, first, count }] }`.
+ * `unidentified` counts API-token calls with no token id: which token that was cannot be told,
+ * so the read is not clean. `unlisted` counts calls of tokens that are neither in the list nor
+ * named by the record (a user's own, or one deleted since); `known` is how many tokens of the
+ * list are named `preprod-…`.
  */
 export async function auditRead(cf, { since, before, d1Keys = [] }) {
+  let tokens;
+  try {
+    tokens = await listAccountTokens(cf);
+  } catch (err) {
+    if (err.status !== 401 && err.status !== 403) throw err;
+    throw new Error(`${err.message}. audit-read matches calls by token id and needs the account's token list: run it with a read-only token that has Account API Tokens Read and Audit Logs Read, in CLOUDFLARE_API_TOKEN`);
+  }
+  const names = new Map(tokens.map((t) => [t.id, t.name]));
   const records = await listAuditLogs(cf, { since, before });
   const keys = {};
-  let unnamed = 0;
+  let unidentified = 0;
+  let unlisted = 0;
   const findings = new Map();
   for (const record of records) {
-    if (record.actor?.context !== "api_token") continue;
-    const key = record.actor.token_name;
+    const id = record.actor?.token?.id;
+    if (!id) {
+      if (record.actor?.context === "api_token") unidentified += 1;
+      continue;
+    }
+    const key = names.get(id) ?? record.actor.token.name;
     if (!key) {
-      unnamed += 1;
+      unlisted += 1;
       continue;
     }
     if (!key.startsWith(KEY_PREFIX)) continue;
@@ -71,17 +90,20 @@ export async function auditRead(cf, { since, before, d1Keys = [] }) {
       findings.set(same, { ...found, first: time, count: 1 });
     }
   }
-  return { ok: findings.size === 0 && unnamed === 0, total: records.length, keys, unnamed, findings: [...findings.values()] };
+  const known = [...names.values()].filter((name) => name?.startsWith(KEY_PREFIX)).length;
+  return { ok: findings.size === 0 && unidentified === 0, total: records.length, keys, unidentified, unlisted, known, findings: [...findings.values()] };
 }
 
-export function formatAuditRead({ ok, total, keys, unnamed, findings }, { since, before }) {
+export function formatAuditRead({ ok, total, keys, unidentified, unlisted, known, findings }, { since, before }) {
   const lines = [`audit log from ${since} to ${before}: ${total} call(s)`];
   const names = Object.keys(keys).sort();
   lines.push(names.length > 0 ? `by pre-prod tokens: ${names.map((n) => `${n} ${keys[n]}`).join(", ")}` : `no call by a token named ${KEY_PREFIX}…`);
   for (const f of findings) {
     lines.push(`✗ ${f.key} called ${f.method} ${f.path} (answer ${f.status ?? "unknown"}) from ${f.ip ?? "an unknown address"}${f.first ? `, first at ${f.first}` : ""}${f.count > 1 ? `, ${f.count} times` : ""}`);
   }
-  if (unnamed > 0) lines.push(`✗ ${unnamed} call(s) were made with an API token the log names no name for, so whether a pre-prod token made them is not known`);
+  if (unidentified > 0) lines.push(`✗ ${unidentified} call(s) were made with an API token the log gives no id for, so whether a pre-prod token made them is not known`);
+  if (known === 0) lines.push(`! the account's token list holds no token named ${KEY_PREFIX}…`);
+  if (unlisted > 0) lines.push(`· ${unlisted} call(s) by tokens that are not the account's (a user's own, or deleted since) and that the log does not name were not checked`);
   lines.push(ok ? "no pre-prod token called anything outside its rule"
     : "a pre-prod token did what no deploy job does, or could not be told apart: roll that token in the Cloudflare dashboard if you cannot account for the call, then run check-bindings for every app");
   return lines.join("\n");
