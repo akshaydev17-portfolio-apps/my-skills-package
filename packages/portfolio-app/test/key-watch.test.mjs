@@ -13,6 +13,7 @@ import { bucketNames, environmentJobs, signedGet } from "../skills/portfolio-app
 import { BUCKET, run } from "../skills/portfolio-app/scripts/watch/run.mjs";
 import { withinRule as allowed } from "../skills/portfolio-app/scripts/lib/audit-read.mjs";
 import { deliver } from "../skills/portfolio-app/scripts/watch/mail.mjs";
+import { parseKeys } from "../skills/portfolio-app/scripts/lib/keys-renew.mjs";
 import { BACKUP_BUCKET } from "../skills/portfolio-app/scripts/lib/backup.mjs";
 import { snapshotName } from "../skills/portfolio-app/scripts/worker/settings-backup.mjs";
 import {
@@ -131,6 +132,25 @@ test("renewal: mails at 5 and 2 days, on the day, every 3 days after, and at no 
   const subject = (now) => renewalMails({ keys: keys(), now: at(now), owner: "owner" })[0].subject;
   assert.equal(subject("2028-01-31T05:30:00Z"), "Yearly key renewal is due today");
   assert.equal(subject("2028-02-03T05:30:00Z"), "Yearly key renewal is overdue");
+});
+
+test("renewal mail: lists every pre-prod key, and quotes a settings file that `keys renew` accepts", () => {
+  const all = keys();
+  all.get(APP_ID).expires = at("2028-06-30T00:00:00Z");
+  const settingsKeys = { "preprod-one": { repos: ["one"], environment: "preprod", d1: true }, "preprod-data": { repos: ["one", "two"], environment: "preprod-data" } };
+  const [mail] = renewalMails({ keys: all, now: at("2028-01-26T05:30:00Z"), owner: "o", settingsKeys });
+  assert.deepEqual(mail.data.keys.map((k) => k.name), ["preprod-data", "preprod-one"]);
+  assert.deepEqual(mail.data.unlisted, []);
+  const read = parseKeys(mail.data.settings_file, "f");
+  assert.deepEqual(read.get("preprod-data").repos, ["o/one", "o/two"]);
+  assert.deepEqual(renewalMails({ keys: all, now: at("2028-01-26T05:30:00Z"), owner: "o" })[0].data.unlisted, ["preprod-data", "preprod-one"]);
+  const late = renewalMails({ keys: keys(), now: at("2028-04-30T05:30:00Z"), owner: "o" })[0];
+  assert.equal(late.data.new_end, "Mon 30 Apr 2029", "long overdue: a year from today, as `keys renew` sets it");
+});
+
+test("settings: what `keys renew` would refuse is refused at deploy", () => {
+  const two = { ...JSON.parse(SETTINGS), keys: { "preprod-one": { repos: ["one"], environment: "preprod" }, "preprod-two": { repos: ["one"], environment: "preprod" } } };
+  assert.throws(() => parseSettings(JSON.stringify(two), "f"), /both list "one"/);
 });
 
 test("backup: silent while each store has a complete snapshot under 26 hours old; the backup Worker's own names are read", () => {
@@ -368,6 +388,9 @@ test("templates: every mail the checks make renders with Jinja, and its values a
   assert.ok(leak.includes("&lt;b&gt;") && !leak.includes("from <b>"));
   assert.match(due, /in 5 days/);
   assert.match(today, /end today/);
+  assert.match(due, /If the renewal failed,<\/strong>[^\n]*new<\/strong> one-day[^\n]*\(step 1\), then run the command again \(step 2\)/);
+  assert.ok(!due.includes("run step 2 again"));
+  assert.ok(due.includes("~/.config/portfolio-app/key-watch.json") && due.includes("githubOwner"));
   assert.match(overdue, /A key ended on/);
   assert.match(backup, /Too old[\s\S]*retired/);
 });

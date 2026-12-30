@@ -22,15 +22,21 @@
 {% endcall %}
 {% call card('2. Run the renewal (terminal)') %}
 {% call steps() %}
+<li>The command reads {{ code('~/.config/portfolio-app/key-watch.json') }} on this computer, the file made when this watch was set up. If it is not there, create it first with exactly the text below.</li>
 <li>Check GitHub's command line is signed in: {{ code('gh auth status') }}</li>
 <li>Run {{ code(command) }}</li>
 <li>Paste the key at the hidden prompt, press Return.</li>
 {% endcall %}
+<div style="font-size:13px;color:#475569;">{{ code('key-watch.json') }}, if you have to create it:</div>
+<pre style="background:#f1f5f9;color:#111827;border-radius:8px;padding:10px;font-size:12px;white-space:pre-wrap;word-break:break-word;">{{ settings_file }}</pre>
+{% if unlisted %}<div style="background:#fef3c7;border-radius:8px;padding:10px;font-size:14px;">The command refuses until the file also names {{ unlisted | join(', ') }}: add each under "keys" with its "repos" and "environment".</div>
+{% endif %}
 <div>The tool rolls each key, sets the end date to {{ new_end }}, writes the GitHub secrets, asks each key to verify itself, and deletes {{ code('key-maker') }}.</div>
 {% endcall %}
 {% call card('3. Check') %}
 {% call steps() %}
-<li>Every line of the tool's report says OK. If one does not, run step 2 again: until it succeeds, that app's pre-prod deploys fail.</li>
+<li>The report ends with <strong>OK the key-making key is deleted</strong>, and no line says <strong>NOT OK</strong> or <strong>NOT DONE</strong>.</li>
+<li><strong>If the renewal failed,</strong> {{ code('key-maker') }} has been deleted, so do not only run the command again. Fix what the report says, make a <strong>new</strong> one-day {{ code('key-maker') }} (step 1), then run the command again (step 2). Keys already renewed are renewed again, which does no harm. Until it succeeds, the pre-prod deploys of a key that is not renewed may fail.</li>
 <li>In Account API tokens, {{ code('key-maker') }} is gone. If it is still there: <strong>⋯</strong> → <strong>Delete</strong>.</li>
 {% endcall %}
 {% endcall %}

@@ -2,7 +2,8 @@
 // network or a clock: ./worker.mjs reads and sends. Each mail is `{ template, subject, data }`,
 // rendered by the Jinja templates in ./render/templates.
 
-import { logPath } from "../lib/audit-read.mjs";
+import { logPath, verifiesOwnRoll } from "../lib/audit-read.mjs";
+import { newEnd } from "../lib/key-dates.mjs";
 
 export const DATA_ENVIRONMENT = "preprod-data";
 
@@ -14,8 +15,6 @@ export const LOG_LAG = 30 * MINUTE;
 export const READ_BACK = 8 * 60 * MINUTE;
 /** The hour (UTC) of the one run a day that also checks renewal and the backups. */
 export const DAILY_HOUR = 5;
-/** How long after a key is rolled its new value may be verified from the roller's address. */
-const ROLL_VERIFY = 15 * MINUTE;
 const SLACK = 5_000;
 export const SNAPSHOT_MAX_AGE_HOURS = 26;
 
@@ -80,15 +79,9 @@ export function leakFindings({ records, keys, jobs, fromGitHub, allowed }) {
   const d1Keys = [...keys.values()].filter((k) => k.d1).map((k) => k.name);
   const calls = records
     .map((r) => ({
-      id: r.actor?.token?.id, ip: r.actor?.ip_address ?? null, time: Date.parse(r.action?.time),
+      record: r, id: r.actor?.token?.id, ip: r.actor?.ip_address ?? null, time: Date.parse(r.action?.time),
       method: String(r.raw?.method ?? "").toUpperCase(), path: logPath(r.raw?.uri), status: r.raw?.status_code,
     }));
-
-  const rolls = [];
-  for (const c of calls) {
-    const match = c.method === "PUT" && c.status === 200 && /\/tokens\/([^/]+)\/value$/.exec(c.path);
-    if (match) rolls.push({ id: match[1], time: c.time, ip: c.ip });
-  }
 
   const findings = [];
   for (const [id, key] of keys) {
@@ -106,7 +99,8 @@ export function leakFindings({ records, keys, jobs, fromGitHub, allowed }) {
     for (const [ip, list] of [...byAddress].sort((a, b) => b[1].length - a[1].length)) {
       for (const c of list) {
         const verify = c.method === "GET" && /\/tokens\/verify$/.test(c.path);
-        if (verify && rolls.some((r) => r.id === id && r.ip === ip && c.time >= r.time && c.time - r.time <= ROLL_VERIFY)) continue;
+        // The one exception to the job rule, shared with `audit-read`: `keys renew` verifying what it rolled.
+        if (verify && verifiesOwnRoll(c.record, records)) continue;
         const open = during(c);
         if (open.length === 0) {
           flag(c, verify ? "a check of the key, with no run and no renewal to explain it." : `no ${key.environment} job was running at that time.`);
@@ -181,23 +175,33 @@ export const TOKENS_PAGE = "https://dash.cloudflare.com/?to=/:account/settings/a
 
 const utcDay = (ms) => Math.floor(ms / DAY);
 
-/** A mail 5 days before the keys end, at 2 days, on the day, and every 3 days after while undone. */
-export function renewalMails({ keys, now, owner }) {
-  const ending = [...keys.values()]
+/**
+ * A mail 5 days before the keys end, at 2 days, on the day, and every 3 days after while undone.
+ * `githubOwner` and `settingsKeys` are the settings file's: what `keys renew` reads from it.
+ */
+export function renewalMails({ keys, now, owner, githubOwner = owner, settingsKeys = {} }) {
+  const dated = [...keys.values()]
     .filter((k) => k.expires)
     .map((k) => ({ ...k, days: utcDay(k.expires) - utcDay(now) }))
-    .filter((k) => k.days <= 7)
     .sort((a, b) => a.days - b.days);
+  const ending = dated.filter((k) => k.days <= 7);
   if (!ending.some(({ days }) => days === 5 || days === 2 || (days <= 0 && days % 3 === 0))) return [];
   const [first] = ending;
-  const next = new Date(first.expires);
-  next.setUTCFullYear(next.getUTCFullYear() + 1);
+  const file = {
+    githubOwner,
+    keys: Object.fromEntries(Object.entries(settingsKeys).map(([name, { repos, environment }]) => [name, { repos, environment }])),
+  };
   return [{
     template: "renew",
     subject: `Yearly key renewal is ${first.days > 0 ? `due in ${first.days} days` : first.days === 0 ? "due today" : "overdue"}`,
     data: {
-      owner, cloudflare_url: TOKENS_PAGE, days: first.days, ends: day(first.expires), new_end: day(next.getTime()),
-      command: "portfolio-app keys renew", keys: ending.map((k) => ({ name: k.name, used_by: usedBy(k) })),
+      owner, cloudflare_url: TOKENS_PAGE, days: first.days, ends: day(first.expires),
+      new_end: day(newEnd(dated.map((k) => k.expires), now)),
+      command: "portfolio-app keys renew",
+      // `keys renew` renews every pre-prod key, not only the ones ending now.
+      keys: [...keys.values()].map((k) => ({ name: k.name, used_by: usedBy(k) })),
+      unlisted: [...keys.values()].map((k) => k.name).filter((name) => !settingsKeys[name]),
+      settings_file: JSON.stringify(file, null, 2),
     },
   }];
 }

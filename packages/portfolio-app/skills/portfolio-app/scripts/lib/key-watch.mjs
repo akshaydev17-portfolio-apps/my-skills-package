@@ -9,6 +9,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { SETUP_TOKEN_ACCOUNT, keychainHas, keychainRead } from "./local.mjs";
+import { parseKeys } from "./keys-renew.mjs";
 
 export const WATCH_WORKER = "site-key-watch";
 export const RENDER_WORKER = "site-key-watch-render";
@@ -54,6 +55,8 @@ export function parseSettings(text, path) {
   const retired = raw.retired ?? [];
   if (!Array.isArray(retired) || (retired.length > 0 && !names(retired))) problems.push(`"retired" must list the names of removed stores`);
   if (problems.length > 0) throw new Error(`${path}:\n  - ${problems.join("\n  - ")}`);
+  // `keys renew` reads `githubOwner` and `keys` from this same file: what it refuses is refused here.
+  parseKeys(text, path);
   return {
     recipient: raw.recipient,
     sender: raw.sender,
@@ -84,7 +87,7 @@ export function buildWatch(dir, settings) {
   const render = join(dir, "render");
   for (const d of [watch, lib, join(render, "src")]) mkdirSync(d, { recursive: true });
   for (const f of ["worker.mjs", "mail.mjs", "run.mjs", "checks.mjs", "sources.mjs"]) copyFileSync(source(`../watch/${f}`), join(watch, f));
-  for (const f of ["cloudflare.mjs", "audit-read.mjs"]) copyFileSync(source(f), join(lib, f));
+  for (const f of ["cloudflare.mjs", "audit-read.mjs", "key-dates.mjs"]) copyFileSync(source(f), join(lib, f));
   copyFileSync(source("../watch/render/entry.py"), join(render, "src", "entry.py"));
   for (const f of ["pyproject.toml", "uv.lock"]) copyFileSync(source(`../watch/render/${f}`), join(render, f));
   write(join(render, "src", "templates.py"), templatesModule());

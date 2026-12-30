@@ -2470,9 +2470,9 @@ tool looks at what the pre-prod Workers are wired to.
 
 **This version delivers only the tool's part of that plan:** the keys (which token `bootstrap`
 puts where), the `preprod-data` environment, the binding check and the audit read. Rolling the
-keys once a year, before their shared end date, is [`keys renew`](#keys-renew); the reminder, the
-daily leak check and the split of the Election Atlas's deploy job are separate tasks and are not in
-it. Rewinding a
+keys once a year, before their shared end date, is [`keys renew`](#keys-renew); the reminder and
+the leak check are [`key-watch`](#key-watch-mail-about-pre-prod-keys-and-the-settings-backup). The
+split of the Election Atlas's deploy job is a separate task and is not in it. Rewinding a
 database is Cloudflare's own D1 Time Travel.
 
 **By RELEASING.md's rule that is a major version**: `release-gate` also refuses a pre-prod Worker
@@ -2661,8 +2661,10 @@ any database, bucket or store:
   (`scripts/watch/render/templates`). It holds no secret. If it fails, the mail goes as plain text
   lines.
 
-**`portfolio-app keys renew` has to be merged and released before this watch is deployed.** The
-yearly renewal mail tells the owner to run it, and this version does not have it.
+**`portfolio-app keys renew` ([below](#keys-renew)) has to be released before this watch is
+deployed**: the yearly renewal mail tells the owner to run it. Both read the same settings file,
+`~/.config/portfolio-app/key-watch.json`, and the mail quotes the `githubOwner` and `keys` that
+file needs, for a computer that does not have it.
 
 | Mail | When |
 |---|---|

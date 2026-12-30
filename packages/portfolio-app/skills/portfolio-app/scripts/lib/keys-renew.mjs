@@ -25,10 +25,13 @@ import {
   updateAccountToken, verifyAccountToken, withoutAccount,
 } from "./cloudflare.mjs";
 import { DATA_KEY, KEY_PREFIX } from "./audit-read.mjs";
+import { newEnd } from "./key-dates.mjs";
 import { PREPROD, PREPROD_DATA, PREPROD_DATA_TOKEN_ACCOUNT, SHELL_WORKER, preprodTokenAccount } from "./env.mjs";
 import {
   KEYCHAIN_SERVICE, ghEnvironmentExists, ghSecretNames, ghSetSecret, keychainDelete, keychainHas, keychainWrite,
 } from "./local.mjs";
+
+export { newEnd };
 
 export const defaultKeysPath = () => join(homedir(), ".config", "portfolio-app", "key-watch.json");
 
@@ -123,26 +126,6 @@ const settingsFor = (token, expiresOn) => ({
 });
 
 const isoDay = (ms) => new Date(ms).toISOString().slice(0, 10);
-const aYearAfter = (ms) => {
-  const d = new Date(ms);
-  d.setUTCFullYear(d.getUTCFullYear() + 1);
-  return Math.floor(d.getTime() / DAY) * DAY;
-};
-
-/**
- * The end date every key gets, as 00:00 UTC: a year after the date they end now, which is what
- * the reminder mail says. When that is not about a year from today (long overdue, or every key
- * already renewed), a year from today.
- */
-export function newEnd(ends, now) {
-  const year = aYearAfter(now);
-  if (ends.length > 0) {
-    const next = aYearAfter(Math.min(...ends));
-    if (next >= year - 30 * DAY && next <= year + 14 * DAY) return next;
-  }
-  return year;
-}
-
 /**
  * Reads the pasted key. Answers `{ id, groups, problems }`; `isMaker` is true only for a key
  * that manages keys and nothing else, which is the only kind this command deletes.

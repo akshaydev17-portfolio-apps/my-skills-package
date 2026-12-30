@@ -69,7 +69,7 @@ export async function run(settings, deps) {
   });
 
   if (new Date(now).getUTCHours() === DAILY_HOUR) {
-    await check("the renewal check", async () => renewalMails({ keys: await watched(), now, owner }));
+    await check("the renewal check", async () => renewalMails({ keys: await watched(), now, owner, settingsKeys: settings.keys }));
     await check("the backup check", async () => {
       const id = (await tokenList()).find((t) => t.name === BACKUP_TOKEN_NAME)?.id;
       if (!id) throw new Error(`no account token is named ${BACKUP_TOKEN_NAME}`);
