@@ -85,8 +85,9 @@ each one only filling in what is missing:
    `✓` and is sent nothing. One that has reviewers or a wait timer, or lists a further branch
    or tag, is not changed: the block shows a `!`, the run still exits 0, and it is set by hand
    in the repo's Settings → Environments. [`check-env --repo`](#check-env-a-pre-prod-deploy-cannot-touch-a-live-resource)
-   keeps failing until it is. This command never reads or changes the `preprod` environment;
-   `bootstrap --env preprod` restricts both. `bootstrap --flags-only` does not do this step.
+   keeps failing until it is. This command never reads or changes the `preprod` or
+   `preprod-data` environment; `bootstrap --env preprod` restricts those and `production`.
+   `bootstrap --flags-only` does not do this step.
 4. **Workers.** The app's first deploy must not be what creates its Workers
    ([why, and the rules](#workers-exist-before-their-first-deploy)). So the run looks for the
    live Worker of the config it was given and of every other tracked `wrangler.jsonc` of the
