@@ -24,7 +24,7 @@ inputs:
     required: false
     default: "false"
   cloudflare-api-token:
-    description: "The narrow deploy token (the environment's CLOUDFLARE_API_TOKEN secret). Never the setup token."
+    description: "The Cloudflare token of the job's environment (its CLOUDFLARE_API_TOKEN secret): the live deploy token in production, the app's own token in preprod. Never the setup token."
     required: true
   cloudflare-account-id:
     description: "The Cloudflare account id (the environment's CLOUDFLARE_ACCOUNT_ID secret)."

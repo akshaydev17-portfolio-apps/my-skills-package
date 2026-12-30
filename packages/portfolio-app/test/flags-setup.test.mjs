@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { checkEnv, checkWorkerConfig } from "../skills/portfolio-app/scripts/lib/check-env.mjs";
-import { planBranchRestriction } from "../skills/portfolio-app/scripts/lib/branch-policy.mjs";
+import { planBranchRestriction, restrictedEnvironments } from "../skills/portfolio-app/scripts/lib/branch-policy.mjs";
 import { parseJsonc } from "../skills/portfolio-app/scripts/lib/wrangler-config.mjs";
 import { main } from "../skills/portfolio-app/scripts/portfolio-app.mjs";
 import { ACCOUNT, DEPLOY_TOKEN, SETUP_TOKEN, WRANGLER_WITH_PLACEHOLDER } from "./helpers.mjs";
@@ -63,7 +63,7 @@ test("the plan says plainly which token lacks the key-value permission", async (
   noDeploy.site.kvDeny = { deploy: "all" };
   const warned = await bootstrap(noDeploy, clone);
   assert.equal(warned.code, 0, warned.out);
-  assert.match(warned.out, /! the deploy token \(keychain account cloudflare-deploy-token, and the CLOUDFLARE_API_TOKEN secret of the GitHub environments\) may not read key-value stores — add "Workers KV Storage: Edit" to it/);
+  assert.match(warned.out, /! the deploy token \(keychain account cloudflare-deploy-token, and the CLOUDFLARE_API_TOKEN secret of the GitHub environment production\) may not read key-value stores — add "Workers KV Storage: Edit" to it/);
   noSecrets(blocked.out + warned.out);
 });
 
@@ -232,7 +232,7 @@ test("bootstrap --env preprod restricts both environments to main, and leaves on
     preprod: open({ rules: ["required_reviewers"] }),
     production: { ...restricted(), branches: [{ id: 1, name: "main", type: "branch" }, { id: 2, name: "hotfix", type: "branch" }] },
   } } });
-  const actions = planBranchRestriction(run, REPO);
+  const actions = planBranchRestriction(run, REPO, { environments: restrictedEnvironments({ database: false }) });
   assert.deepEqual(actions.map((a) => a.state), ["warn", "warn"]);
   assert.match(actions[0].summary, /it has other protection rules \(required_reviewers\) this tool will not risk resetting/);
   assert.match(actions[1].summary, /this tool removes no entry/);

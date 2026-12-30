@@ -1,5 +1,5 @@
-// The GitHub environments "preprod" and "production" hold the deploy credentials, so a job
-// may use them only from the main branch: the owner's rule since 2026-12-29. Without the
+// The GitHub environments "preprod", "production" and, for an app with a database,
+// "preprod-data" hold Cloudflare credentials, so a job may use them only from the main branch: the owner's rule since 2026-12-29. Without the
 // restriction, a workflow file on any branch could name the environment and run with the
 // token that deploys to live.
 //
@@ -19,11 +19,12 @@
 // reviewers or wait timer when the body leaves them out, so bootstrap does not send it to an
 // environment that has either: it says so and leaves that one to be set by hand.
 
-import { PREPROD, PRODUCTION } from "./env.mjs";
+import { PREPROD, PREPROD_DATA, PRODUCTION } from "./env.mjs";
 import { ghApi } from "./local.mjs";
 
 export const RELEASE_BRANCH = "main";
-export const RESTRICTED_ENVIRONMENTS = [PREPROD, PRODUCTION];
+/** The environments that must take jobs from main only; `preprod-data` is there for a repo with a database. */
+export const restrictedEnvironments = ({ database }) => (database ? [PREPROD, PREPROD_DATA, PRODUCTION] : [PREPROD, PRODUCTION]);
 const BY_HAND = "in the repo's Settings → Environments";
 
 /**
@@ -61,12 +62,12 @@ export function restrictionProblem(found, environment) {
 }
 
 /**
- * check-env's reading: `{ ok, lines: [{ ok, reason }] }` for both environments. A read that
+ * check-env's reading: `{ ok, lines: [{ ok, reason }] }` for each of the environments. A read that
  * GitHub refuses is a failure: an environment that cannot be read cannot be called restricted.
  */
-export function checkBranchRestriction(run, repo) {
+export function checkBranchRestriction(run, repo, environments) {
   const lines = [];
-  for (const environment of RESTRICTED_ENVIRONMENTS) {
+  for (const environment of environments) {
     try {
       const problem = restrictionProblem(readBranchRestriction(run, repo, environment), environment);
       lines.push(problem
@@ -82,10 +83,10 @@ export function checkBranchRestriction(run, repo) {
 /**
  * bootstrap's actions for the restriction: `[{ step: "branches", environment, state, summary, put?, post? }]`.
  * `creating` names the environments the same run creates before this step applies.
- * `environments` are the ones this bootstrap answers for: both for `bootstrap --env preprod`,
+ * `environments` are the ones this bootstrap answers for: all for `bootstrap --env preprod`,
  * "production" alone for the live `bootstrap`, which must not need pre-prod to exist.
  */
-export function planBranchRestriction(run, repo, { creating = [], environments = RESTRICTED_ENVIRONMENTS } = {}) {
+export function planBranchRestriction(run, repo, { creating = [], environments }) {
   const actions = [];
   for (const environment of environments) {
     const line = (state, summary, extra = {}) => actions.push({ step: "branches", environment, state, summary, ...extra });

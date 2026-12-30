@@ -1,7 +1,7 @@
 // check-access: is the sign-in layout what it should be, asked of the Cloudflare API.
 //
 // A deploy job runs it before its first deploy step. It reads the account's Access apps and
-// policies with the narrow deploy token ("Access: Apps and Policies Read") instead of
+// policies with the token of the job's environment ("Access: Apps and Policies Read") instead of
 // requesting pages: Cloudflare has answered GitHub's runners with a bare 403 on gated paths,
 // so a request from CI cannot tell "behind sign-in" from "refused".
 //

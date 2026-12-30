@@ -16,6 +16,9 @@ export const fixtureText = (name) => readFileSync(new URL(`./fixtures/${name}`, 
 export const PREPROD_HOST = `preprod.${DOMAIN}`;
 export const SHA_A = "a".repeat(40);
 export const SHA_B = "b".repeat(40);
+/** The two kinds of pre-prod token bootstrap hands to GitHub; no call of the tool is made with either. */
+export const PREPROD_TOKEN = "preprod-deploy-token-value";
+export const DATA_TOKEN = "preprod-data-token-value";
 
 const clone = (value) => JSON.parse(JSON.stringify(value));
 const json = (status, body) => ({ ok: status >= 200 && status < 300, status, headers: new Map(), json: async () => body });
@@ -45,7 +48,8 @@ export const serviceAuthPolicy = (tokenId = "tok-1", over = {}) => ({
 /** One version of a Worker in the recorded shape, tagged with a commit when `tag` is given. */
 export function workerVersion(id, tag = null, number = 1) {
   const version = clone(recorded.version.result);
-  return { ...version, id, number, annotations: { ...(tag ? { "workers/tag": tag, "workers/message": tag } : {}), "workers/triggered_by": "version_upload" } };
+  // The recording predates check-bindings and holds no `resources`: the empty list is the API schema's shape.
+  return { ...version, id, number, resources: { bindings: [] }, annotations: { ...(tag ? { "workers/tag": tag, "workers/message": tag } : {}), "workers/triggered_by": "version_upload" } };
 }
 
 /** A Worker whose versions are given newest first; the first one is deployed unless `deployed` names another. */
@@ -63,7 +67,11 @@ export function preprodWorld({ siteReady = true } = {}) {
       protected: [], zones: [{ id: "zone-1", name: DOMAIN }], routes: [], scripts: [],
     },
     local: {
-      keychain: { "cloudflare-setup-token": SETUP_TOKEN, "cloudflare-deploy-token": DEPLOY_TOKEN },
+      keychain: {
+        "cloudflare-setup-token": SETUP_TOKEN, "cloudflare-deploy-token": DEPLOY_TOKEN,
+        "cloudflare-preprod-token-demo": PREPROD_TOKEN, "cloudflare-preprod-token-election-atlas": PREPROD_TOKEN,
+        "cloudflare-preprod-data-token": DATA_TOKEN,
+      },
       remote: "https://github.com/owner/demo.git",
       tracked: [],
       github: { environments: {}, defaultBranch: "main", onBranch: [], deployments: [] },
@@ -106,7 +114,10 @@ export function preprodFetch(state) {
         return json(200, okBody({ id: one }));
       }
     }
-    const script = path.match(new RegExp(`^${base}/workers/scripts/([^/]+)/(deployments|versions|secrets)(?:/([^/]+))?$`));
+    // What check-bindings reads beside the Workers: NOT recorded, the shapes follow Cloudflare's API schema.
+    if (path === `${base}/workers/domains` && method === "GET") return json(200, okBody(state.domains ?? []));
+    if (path === "/zones" && method === "GET" && !u.searchParams.has("name")) return json(200, { ...okBody(state.zones), result_info: { page: 1, total_pages: 1 } });
+    const script = path.match(new RegExp(`^${base}/workers/scripts/([^/]+)/(deployments|versions|secrets|settings)(?:/([^/]+))?$`));
     if (script) {
       const [, name, area, id] = script;
       if (state.workerDeny && token === "deploy") return json(403, { success: false, errors: [{ code: 10000, message: "Authentication error" }] });
@@ -128,7 +139,9 @@ export function preprodFetch(state) {
         const version = found.versions.find((v) => v.id === id);
         return version ? json(200, okBody(version)) : json(404, { success: false, errors: [{ code: 10007, message: "not found" }] });
       }
+      if (area === "settings" && method === "GET") return json(200, okBody({ bindings: found.bindings ?? [] }));
       if (area === "secrets" && method === "GET") return json(200, okBody(found.secrets.map((n) => ({ name: n, type: "secret_text" }))));
+      if (area === "secrets" && method === "PUT" && state.refusesWorkerSecrets) return json(recorded.missingWorker.status, clone(recorded.missingWorker.body));
       if (area === "secrets" && method === "PUT") {
         found.secrets.push(body.name);
         found.secretValues = { ...found.secretValues, [body.name]: body.text };
@@ -163,6 +176,12 @@ export function preprodRun(state) {
   const fail = (stderr) => ({ code: 1, stdout: "", stderr });
   const run = (cmd, args, opts = {}) => {
     calls.push({ cmd, args, input: opts.input, cwd: opts.cwd, env: opts.env });
+    if (cmd === "security" && args[0] === "delete-generic-password") {
+      const account = args[args.indexOf("-a") + 1];
+      if (!(account in state.keychain)) return fail("security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain.");
+      delete state.keychain[account];
+      return ok();
+    }
     if (cmd === "security" && args[0] === "-i") {
       if (state.keychainWriteFails) return fail("security: SecKeychainItemCreate: User interaction is not allowed.");
       const [, account, value] = /^add-generic-password -U -s portfolio-app -a (\S+) -w (\S+)\n$/.exec(opts.input) ?? [];

@@ -2,7 +2,7 @@
 # Inputs reach the tool as environment variables, never as text in the shell line.
 # The job needs Node 20 or newer on its PATH.
 name: portfolio-app release-gate
-description: "Before a release, and before anything is deployed: pass only when the commit is on the default branch, GitHub's newest preprod deployment of it succeeded, every pre-prod Worker is running it now, and pre-prod's release record holds the commit under exactly the version the release is started with. It reads only."
+description: "Before a release, and before anything is deployed: pass only when the commit is on the default branch, GitHub's newest preprod deployment of it succeeded, every pre-prod Worker is running it now and is wired to pre-prod resources only, and pre-prod's release record holds the commit under exactly the version the release is started with. It reads only."
 inputs:
   sha:
     description: "The full commit sha to release."
@@ -22,7 +22,7 @@ inputs:
     description: "Worker config paths inside the checkout, one per line. Default: every tracked wrangler.jsonc."
     required: false
   cloudflare-api-token:
-    description: "The narrow deploy token (the environment's CLOUDFLARE_API_TOKEN secret). Never the setup token."
+    description: "The live deploy token (the production environment's CLOUDFLARE_API_TOKEN secret). Never the setup token."
     required: true
   cloudflare-account-id:
     description: "The Cloudflare account id (the environment's CLOUDFLARE_ACCOUNT_ID secret)."

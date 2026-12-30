@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { parseJsonc } from "../skills/portfolio-app/scripts/lib/wrangler-config.mjs";
 import { main } from "../skills/portfolio-app/scripts/portfolio-app.mjs";
 import { ACCOUNT, DEPLOY_TOKEN, SETUP_TOKEN, config } from "./helpers.mjs";
-import { cloneWith, fixtureText, isWrite, noContactColumns, preprodFetch, preprodRun, preprodWorld, worker, workerVersion } from "./preprod-helpers.mjs";
+import { DATA_TOKEN, PREPROD_TOKEN, cloneWith, fixtureText, isWrite, noContactColumns, preprodFetch, preprodRun, preprodWorld, worker, workerVersion } from "./preprod-helpers.mjs";
 import { isWorkerCall, workerUploads } from "./workers-fake.mjs";
 
 const REPO = "owner/election-atlas";
@@ -42,6 +42,27 @@ async function cli(world, argv) {
 const bootstrap = (world, cloneDir, ...flags) => cli(world, ["bootstrap", "--env", "preprod", "--repo", REPO, "--clone", cloneDir, "--config", writeConfig(), ...flags]);
 /** Every quoted name in the plan's "create" and "exists" lines. */
 const quotedNames = (text) => [...text.matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+
+test("each pre-prod environment takes jobs from main only before a secret is set in it, also when the run stops at a Worker secret", async () => {
+  const files = { "backend/wrangler.jsonc": ATLAS, "preprod/secrets.json": JSON.stringify({ "backend/wrangler.jsonc": { KEY_ENCRYPTION_KEY: "generate" } }) };
+  const open = () => ({ secrets: [], variables: {}, values: {} });
+  for (const environments of [{}, { preprod: open(), "preprod-data": open() }]) {
+    const world = atlasWorld();
+    world.local.github.environments = environments;
+    world.site.refusesWorkerSecrets = true;
+    const r = await bootstrap(world, cloneWith(files), "--apply");
+    assert.equal(r.code, 1, r.out);
+    for (const name of ["preprod", "preprod-data"]) {
+      const { branchPolicy, branches, secrets } = world.local.github.environments[name];
+      assert.ok(secrets.includes("CLOUDFLARE_API_TOKEN"), name);
+      assert.deepEqual(branchPolicy, { protected_branches: false, custom_branch_policies: true }, name);
+      assert.deepEqual(branches?.map((b) => `${b.type} ${b.name}`), ["branch main"], name);
+      const restricted = r.proc.calls.findIndex((c) => c.args.includes("POST") && c.args.some((a) => a.endsWith(`/environments/${name}/deployment-branch-policies`)));
+      const firstSecret = r.proc.calls.findIndex((c) => c.args[0] === "secret" && c.args[1] === "set" && c.args.at(-1) === name);
+      assert.ok(restricted !== -1 && restricted < firstSecret, `${name} is restricted before its first secret`);
+    }
+  }
+});
 
 test("the plan for election-atlas names only -preprod resources and writes nothing", async () => {
   const world = atlasWorld();
@@ -84,9 +105,14 @@ test("apply creates the twins and the preprod environment, and touches nothing n
   assert.equal(r.code, 0, r.out);
   assert.deepEqual(world.site.d1.map((d) => d.name), ["election-atlas", "election-atlas-preprod"]);
   assert.deepEqual(world.site.r2.map((b) => b.name), ["election-atlas-docs", "election-atlas-docs-preprod"]);
-  assert.deepEqual(Object.keys(world.local.github.environments), ["preprod"]);
-  assert.deepEqual(world.local.github.environments.preprod.secrets, ["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID"]);
-  assert.equal(world.local.github.environments.preprod.values.CLOUDFLARE_API_TOKEN, DEPLOY_TOKEN, "GitHub is given the narrow deploy token");
+  const { preprod, "preprod-data": data, ...others } = world.local.github.environments;
+  assert.deepEqual(others, {});
+  assert.deepEqual(preprod.secrets, ["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID"]);
+  assert.equal(preprod.values.CLOUDFLARE_API_TOKEN, PREPROD_TOKEN, "preprod is given the app's own pre-prod token");
+  assert.deepEqual(data.secrets, ["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID"]);
+  assert.equal(data.values.CLOUDFLARE_API_TOKEN, DATA_TOKEN);
+  assert.deepEqual(data.branches.map((b) => `${b.type} ${b.name}`), ["branch main"]);
+  assert.ok(!r.proc.calls.some((c) => c.input?.includes(DEPLOY_TOKEN)), "the live deploy token is handed to nothing");
   for (const call of r.proc.calls.filter(isWrite.process)) assert.ok(!call.args.some((a) => /production/.test(a)), `nothing named production is written: ${call.args.join(" ")}`);
   assert.deepEqual(world.local.github.environments.preprod.branchPolicy, { protected_branches: false, custom_branch_policies: true });
   assert.deepEqual(world.local.github.environments.preprod.branches.map((b) => `${b.type} ${b.name}`), ["branch main"], "the new environment takes jobs from main only");
@@ -102,6 +128,7 @@ test("apply creates the twins and the preprod environment, and touches nothing n
   assert.equal(readFileSync(join(cloneDir, "backend/wrangler.jsonc"), "utf8"), ATLAS);
   for (const secret of [SETUP_TOKEN, DEPLOY_TOKEN, ACCOUNT]) assert.ok(!r.out.includes(secret));
 
+  delete world.local.keychain["cloudflare-preprod-data-token"];
   const again = await bootstrap(world, cloneDir);
   assert.equal(again.code, 0);
   assert.match(again.out, /nothing to create; --apply waits until Cloudflare reports 1 Worker\(s\)/, "the Worker still serves the placeholder");
@@ -143,7 +170,8 @@ test("--access-vars writes the whole-host app's AUD into the preprod environment
   const r = await bootstrap(world, cloneWith({ "backend/wrangler.jsonc": ATLAS }), "--access-vars", "--apply");
   assert.equal(r.code, 0, r.out);
   assert.deepEqual(world.local.github.environments.preprod.variables, { ACCESS_AUD: world.site.apps[0].aud, ACCESS_TEAM_DOMAIN: "test-team.cloudflareaccess.com" });
-  assert.deepEqual(Object.keys(world.local.github.environments), ["preprod"]);
+  assert.deepEqual(Object.keys(world.local.github.environments), ["preprod", "preprod-data"]);
+  assert.deepEqual(world.local.github.environments["preprod-data"].variables, {}, "the variables are preprod's alone");
 });
 
 test("the service token reaches the preprod environment when the keychain holds it, and is reported missing when not", async () => {

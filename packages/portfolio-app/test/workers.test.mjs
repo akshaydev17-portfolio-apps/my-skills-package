@@ -664,6 +664,7 @@ test("bootstrap --env preprod creates both pre-prod Workers of a new app, with t
   assert.ok(applied.http.calls.filter(isWorkerCall).every((c) => c.token === "deploy"), "every Worker call carries the deploy token, the one the deploy will ask with");
   noSecrets(planned.out + applied.out);
 
+  delete world.local.keychain["cloudflare-preprod-data-token"];
   const again = await preprodBootstrap(world, "--apply");
   assert.equal(again.code, 0, again.out);
   assert.match(again.out, /✓ Worker "demo-backend-preprod" exists and still serves the placeholder — --apply uploads nothing, waits/);
@@ -927,7 +928,7 @@ test("check-workers refuses a Worker Cloudflare does not report, names the boots
   assert.equal(r.code, 1, r.out);
   assert.match(r.out, /^✓ Worker "demo-backend-preprod" exists/);
   assert.match(r.out, /^✗ Worker "demo-frontend-preprod" is not reported by Cloudflare on workers\/services\/<name>, workers\/workers\/<name>, workers\/scripts\/<name>\/subdomain$/m);
-  assert.match(r.out, /^preprod: refusing, before anything is migrated or deployed\. A deploy must not be what creates a Worker/m);
+  assert.match(r.out, /^preprod: refusing, before anything is deployed\. A deploy must not be what creates a Worker/m);
   assert.match(r.out, /^ {2}portfolio-app bootstrap --env preprod --repo owner\/demo --clone <dir> --apply$/m);
   assert.deepEqual(r.http.calls.filter(isWrite.http), [], "the guard never creates anything");
   assert.deepEqual(r.proc.calls.filter(isWrite.process), []);

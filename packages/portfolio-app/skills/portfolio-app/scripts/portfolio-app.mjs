@@ -8,6 +8,7 @@
 //
 //   portfolio-app bootstrap-site | bootstrap --env preprod | check-env | check-access | check-workers
 //                 | migrate | seed | verify-deploy | status | release-gate | release-tag | rollback | verify --env preprod
+//                 | check-bindings | audit-read
 //
 // and, for feature switches (one key-value store for each app and environment):
 //
@@ -36,12 +37,14 @@ import {
 import { argvFromInputs } from "./lib/action-inputs.mjs";
 import { checkProductionAccess, inspectHostAccess, tokenExpiry } from "./lib/check-access.mjs";
 import { checkEnv, formatCheckEnv } from "./lib/check-env.mjs";
+import { checkBindings } from "./lib/check-bindings.mjs";
+import { auditRead, formatAuditRead } from "./lib/audit-read.mjs";
 import { listAccessApps, listAccessPolicies, listServiceTokens, withoutAccount } from "./lib/cloudflare.mjs";
 import { bindingsOf, configProblem, loadWorkerConfigs, workersOf } from "./lib/configs.mjs";
-import { OWNER_EMAIL_SECRET, checkContactColumns, loadContacts, ownerAddress } from "./lib/contacts.mjs";
+import { OWNER_EMAIL_SECRET, checkContactColumns, liveDatabases, loadContacts, ownerAddress } from "./lib/contacts.mjs";
 import { migrateConfig, seedConfig } from "./lib/data.mjs";
 import { applyRollback, formatStatus, fullSha, planRollback, releaseGate, runningVersion, verifyDeploy } from "./lib/deploys.mjs";
-import { PREPROD, PRODUCTION, SERVICE_TOKEN_NAME, parseEnvironment, preprodHost } from "./lib/env.mjs";
+import { PREPROD, PREPROD_DATA, PRODUCTION, SERVICE_TOKEN_NAME, parseEnvironment, preprodHost } from "./lib/env.mjs";
 import {
   MERGED_FORMAT, declarationAt, describeChange, describeOn, draftEntry, emptyState, envName, findStore, flipRequestProblems, formatAfterReport, formatEntry, formatReport,
   formatStatus as formatFlagStatus, lastLiveState, lookupStore, nextState, parseMerged, planFlip, readLog, readNotes, readState, rollbackSwitchOffs, runningCommit, servedNotes, servedOn,
@@ -56,7 +59,7 @@ import { FLAGS_FILE, emptyDeclaration, isScanned, lineProblem, parseFlagsFile, s
 import { ENTRY_ID, LostWrite, SEEN_WAIT, openStore } from "./lib/flags-docs.mjs";
 import { FLAGS_BINDING, createStore, listStores, permissionError, readKey, storeName } from "./lib/flags-store.mjs";
 import { cloneRepo } from "./lib/local.mjs";
-import { RELEASE_BRANCH, applyBranchRestriction, checkBranchRestriction, planBranchRestriction } from "./lib/branch-policy.mjs";
+import { RELEASE_BRANCH, applyBranchRestriction, checkBranchRestriction, planBranchRestriction, restrictedEnvironments } from "./lib/branch-policy.mjs";
 import { applyPreprodBootstrap, formatPreprodPlan, planPreprodBootstrap } from "./lib/preprod.mjs";
 import { applySite, formatSitePlan, planSite } from "./lib/site.mjs";
 import { applyWorkers, checkWorkers, liveWorkerNames, planWorkers } from "./lib/workers.mjs";
@@ -118,11 +121,14 @@ pre-prod (preprod.<domain>, every app behind one sign-in app; the README has the
       as an inert placeholder with no route, workers.dev and previews off, then waited for
       until Cloudflare reports it; a deployed Worker is left exactly as it is, and one that
       still serves the placeholder is waited for again), the GitHub
-      "preprod" environment with the deploy credentials and the service token, and the
-      Worker secrets listed in preprod/secrets.json. For an app that
-      declares a column, contact or free text, it sets the secret PREPROD_OWNER_EMAIL from
-      the config. It also restricts the GitHub environments "preprod" and "production" to jobs
-      from the main branch. No Access app is created: the whole-host one must exist.
+      "preprod" environment with the account id, this app's own pre-prod deploy token (keychain
+      cloudflare-preprod-token-<repo name>, never the live one; the entry is deleted once
+      GitHub has it) and the service token, for an app with a database the "preprod-data"
+      environment with the data token (keychain cloudflare-preprod-data-token; set over the
+      one that is there, and the entry is kept), and the Worker secrets listed in
+      preprod/secrets.json. For an app that declares a column, contact or free text, it sets
+      the secret PREPROD_OWNER_EMAIL from the config. It also restricts the GitHub environments "preprod", "preprod-data" and
+      "production" to jobs from the main branch. No Access app is created: the whole-host one must exist.
       --access-vars sets ACCESS_AUD and ACCESS_TEAM_DOMAIN in "preprod" only.
   portfolio-app check-env [--domain <host>] [--clone <dir>] [--wrangler <path>…] [--path /<prefix>…]
                           [--allow-cron "<expr>"…] [--allowed-destination <email>…]
@@ -135,8 +141,9 @@ pre-prod (preprod.<domain>, every app behind one sign-in app; the README has the
       empty list. The file may also list a column whose values hold an at sign and are not
       addresses, as "notAddress" with a reason and a pattern; the form of that entry is
       checked here (the rules: "Contact columns" in the README).
-      With --repo it also asks GitHub (through gh) whether the environments "preprod" and
-      "production" take jobs from the main branch only, and refuses when either does not;
+      With --repo it also asks GitHub (through gh) whether the environments "preprod",
+      "production" and, for an app with a database, "preprod-data" take jobs from the main
+      branch only, and refuses when one does not;
       --files-only skips that. The check-env action names the job's own repo by default.
   portfolio-app check-access --env preprod [--domain <host>]
   portfolio-app check-access --env production --path /<path> [--protected-path <path>…]
@@ -149,8 +156,9 @@ pre-prod (preprod.<domain>, every app behind one sign-in app; the README has the
       Asks Cloudflare, on the three endpoints a deploy asks and five rounds in a row (about
       12 seconds a Worker), whether every Worker the job is about to deploy exists, and
       refuses at the first round in which one does not, naming the bootstrap command
-      that creates it. It runs before migrate, so nothing is migrated for a deploy that
-      would have to create a Worker. Reads only: it never creates anything.
+      that creates it. In production it runs before migrate, so nothing is migrated for a
+      deploy that would have to create a Worker; in preprod the preprod-data job has already
+      migrated the disposable copy. Reads only: it never creates anything.
   portfolio-app migrate --env <preprod|production> [--clone <dir>] [--wrangler <path>…]
       Applies pending D1 migrations: bookmark, apply, foreign-key check, and which tables'
       row counts changed. In
@@ -177,11 +185,21 @@ pre-prod (preprod.<domain>, every app behind one sign-in app; the README has the
       Exits 0 only when Cloudflare says every Worker of the app is running that commit.
   portfolio-app status --env <env> [--clone <dir>] [--wrangler <path>…]
       Prints the commit each Worker is running. Reads only.
+  portfolio-app check-bindings [--repo <owner/name>] [--clone <dir>] [--wrangler <path>…]
+      Asks Cloudflare what each pre-prod Worker is wired to, and refuses anything that is not
+      the pre-prod twin of the live config's binding, a workers.dev or preview address that is
+      on, and a route or Custom Domain off preprod.<zone>. Reads only.
+  portfolio-app audit-read [--d1-key <token name>…]
+      Reads the account's audit log (48 hours back) and reports every call a token named
+      preprod-… made that no deploy job makes: preprod-data may call D1 only; preprod-<app>
+      its own -preprod Workers, the Access layout and the zone's routes; --d1-key names one
+      that may also call D1. Exits 1 on any such call. Reads only. Needs a read-only token with
+      Account API Tokens Read and Audit Logs Read in CLOUDFLARE_API_TOKEN.
   portfolio-app release-gate --repo <owner/name> --sha <commit> [--version vX.Y.Z] [--clone <dir>]
                           [--wrangler <path>…]
       Before a release, and before anything is deployed. Exits 0 only when the commit is on
       the default branch, GitHub's newest preprod deployment of it succeeded, every pre-prod
-      Worker is running it now, and the version the release is started with is one live's
+      Worker is running it now and is wired to pre-prod alone (check-bindings), and the version the release is started with is one live's
       record of the release could take: pre-prod's release record holds the commit under
       exactly that version, and live's holds it so or can take it. Without --version it
       passes only while live's record holds no version. The version rule is the one flags
@@ -209,9 +227,10 @@ pre-prod (preprod.<domain>, every app behind one sign-in app; the README has the
       The Workers never wait for the store. Exits 1 when something is left to do, and says what.
   portfolio-app verify --env preprod [--path /<prefix>] [--domain <host>] [--team <team>]
       Exits 0 only when the pre-prod hostname redirects to Cloudflare Access.
-  The commands a deploy job runs take the deploy token from CLOUDFLARE_API_TOKEN and the
-  account from CLOUDFLARE_ACCOUNT_ID, or from the keychain and the config when those are
-  not set. Only bootstrap, bootstrap-site and flags restore read the setup token.
+  The commands a deploy job runs take the token of the job's GitHub environment from
+  CLOUDFLARE_API_TOKEN and the account from CLOUDFLARE_ACCOUNT_ID, or the live deploy token
+  from the keychain and the account from the config when those are not set.
+  Only bootstrap, bootstrap-site and flags restore read the setup token.
 
 feature switches (one key-value store for each app and environment; the README has the whole contract):
   portfolio-app flags check [--clone <dir>]
@@ -378,7 +397,7 @@ function siteSettings(values, run) {
   return { domain: config.domain, team: values.team ?? config.team, allowedEmails: config.allowedEmails };
 }
 
-/** The narrow deploy token and the account, as `cf`. */
+/** The token `deployCredentials` gives and the account, as `cf`. */
 function deployCf(values, { fetch, run, env }) {
   const { token, accountId } = deployCredentials({ run, env }, () => loadConfig(values.config ?? defaultConfigPath(), run));
   return { fetch, token, accountId };
@@ -432,13 +451,14 @@ async function checkEnvCommand(values, { run, log }) {
   for (const line of contacts.lines) log(`${line.ok ? "✓" : "✗"} ${line.reason}`);
   if (result.ok && !contacts.ok) log("the configs pass, but the contact columns are NOT declared — refusing: a seed would copy other people's addresses into pre-prod as they are");
   const filesOk = result.ok && contacts.ok;
-  // With the repo named, the two GitHub environments must take jobs from main only.
+  // With the repo named, the GitHub environments must take jobs from main only.
   if (!values.repo || values["files-only"]) {
-    if (!values["files-only"]) log(`· the GitHub environments were not read (pass --repo <owner/name> to also require that "${PREPROD}" and "${PRODUCTION}" take jobs from ${RELEASE_BRANCH} only)`);
+    if (!values["files-only"]) log(`· the GitHub environments were not read (pass --repo <owner/name> to also require that "${PREPROD}", "${PRODUCTION}" and, for an app with a database, "${PREPROD_DATA}" take jobs from ${RELEASE_BRANCH} only)`);
     return filesOk ? 0 : 1;
   }
   const repo = repoArg(values.repo, "check-env");
-  const branches = checkBranchRestriction(run, repo);
+  const database = liveDatabases(configs).length > 0;
+  const branches = checkBranchRestriction(run, repo, restrictedEnvironments({ database }));
   for (const line of branches.lines) log(`${line.ok ? "✓" : "✗"} ${line.reason}`);
   if (filesOk && !branches.ok) log("the configs pass, but the GitHub environments are NOT restricted — refusing");
   return filesOk && branches.ok ? 0 : 1;
@@ -501,7 +521,7 @@ function productionAccessArgs(values) {
   return { scope, protectedPaths, publicDestinations, isPublic: values.public };
 }
 
-/** What migrate and seed hand to wrangler: the deploy token in the child's environment. */
+/** What migrate and seed hand to wrangler: the token of `deployCf` in the child's environment. */
 function dataContext(values, deps, contacts = null) {
   const cf = deployCf(values, deps);
   return { run: deps.run, env: { CLOUDFLARE_API_TOKEN: cf.token, CLOUDFLARE_ACCOUNT_ID: cf.accountId }, log: deps.log, cf, contacts };
@@ -557,7 +577,7 @@ async function verifyDeployCommand(values, deps) {
 }
 
 /**
- * The guard a deploy job runs before migrate: every Worker it is about to deploy must exist
+ * The guard a deploy job runs before it deploys (in production before migrate too): every Worker it is about to deploy must exist
  * already. A deploy must never be what creates a Worker (workers.mjs has the why).
  */
 async function checkWorkersCommand(values, deps) {
@@ -571,7 +591,7 @@ async function checkWorkersCommand(values, deps) {
     deps.log(`${environment}: every Worker this job deploys exists, so the deploy creates none`);
     return 0;
   }
-  deps.log(`${environment}: refusing, before anything is migrated or deployed. A deploy must not be what creates a Worker: Cloudflare can answer "This Worker does not exist" about one it has just created, and wrangler stops there, after the database was migrated.`);
+  deps.log(`${environment}: refusing, before anything is deployed. A deploy must not be what creates a Worker: Cloudflare can answer "This Worker does not exist" about one it has just created, and wrangler stops there, after the database was migrated.`);
   deps.log(`Create it from the owner's machine, which waits until Cloudflare reports it, then run this job again:`);
   deps.log(environment === PREPROD
     ? `  portfolio-app bootstrap --env ${PREPROD} --repo ${repo} --clone <dir> --apply`
@@ -588,6 +608,25 @@ async function statusCommand(values, deps) {
   deps.log(`${environment}:`);
   for (const line of formatStatus(runnings)) deps.log(`  ${line}`);
   return 0;
+}
+
+/** `check-bindings`: what each pre-prod Worker is wired to now, asked of Cloudflare. Reads only. */
+async function checkBindingsCommand(values, deps) {
+  const { cloneDir, configs } = workerConfigs(values, deps.run);
+  const repo = () => flagsRepo(values, deps.run, cloneDir, "check-bindings");
+  const { ok, results } = await checkBindings(deployCf(values, deps), { configs, repo });
+  for (const r of results) deps.log(`${r.ok ? "✓" : "✗"} ${r.reason}`);
+  deps.log(ok ? `every ${PREPROD} Worker is wired to ${PREPROD} alone` : `a ${PREPROD} Worker reaches beyond ${PREPROD} — refusing`);
+  return ok ? 0 : 1;
+}
+
+/** `audit-read`: the calls the pre-prod tokens made in the last 48 hours, against what a deploy job calls. Reads only. */
+async function auditReadCommand(values, deps) {
+  const now = (deps.now ?? Date.now)();
+  const window = { since: new Date(now - 48 * 3600000).toISOString(), before: new Date(now).toISOString() };
+  const found = await auditRead(deployCf(values, deps), { ...window, d1Keys: values["d1-key"] ?? [] });
+  deps.log(formatAuditRead(found, window));
+  return found.ok ? 0 : 1;
 }
 
 /**
@@ -613,6 +652,11 @@ async function releaseGateCommand(values, deps) {
  */
 async function askReleaseGate({ cf, run, repo, configs, open }, { sha, version }) {
   const { checks } = await releaseGate({ cf, run }, { repo, sha, workers: workersOf(configs, PREPROD).map((w) => w.worker) });
+  try {
+    checks.push(...(await checkBindings(cf, { configs, repo: () => repo })).results);
+  } catch (err) {
+    checks.push({ ok: false, reason: `what the ${PREPROD} Workers are wired to could not be read, so it is not known to be ${PREPROD} alone: ${withoutAccount(err.message)}` });
+  }
   const versioned = await versionGate({ cf, repo, configs, open }, { sha, version });
   const all = [...checks, ...versioned.checks];
   return { ok: all.every((c) => c.ok), as: versioned.as, checks: all };
@@ -1650,9 +1694,10 @@ async function bootstrapPreprodCommand(values, deps) {
   const lazyDeployCf = () => (deployToken ??= deployCf(values, deps));
   const opts = { repo, cloneDir, wranglers: values.wrangler ?? [], accessVars: values["access-vars"], config };
   const actions = await planPreprodBootstrap({ cf, deployCf: lazyDeployCf, run }, opts);
-  // Both environments hold the deploy credentials, so both take jobs from main only.
-  const creating = actions.some((a) => a.kind === "gh-environment" && a.state === "create") ? [PREPROD] : [];
-  const branches = planBranchRestriction(run, repo, { creating });
+  // Each of these environments holds a Cloudflare credential, so each takes jobs from main only.
+  const creating = actions.filter((a) => a.kind === "gh-environment" && a.state === "create").map((a) => a.environment);
+  const database = actions.some((a) => a.environment === PREPROD_DATA);
+  const branches = planBranchRestriction(run, repo, { creating, environments: restrictedEnvironments({ database }) });
   const hasConflict = actions.some((a) => a.state === "conflict");
   log(formatPreprodPlan(actions, { repo, apply: values.apply && !hasConflict }));
   log(`Branch restriction (GitHub environments of ${repo})`);
@@ -1661,8 +1706,9 @@ async function bootstrapPreprodCommand(values, deps) {
   if (hasConflict || store?.conflict) return 2;
   if (!values.apply) return 0;
   log("applying:");
-  await applyPreprodBootstrap({ cf, deployCf: lazyDeployCf, run, randomBytes: deps.randomBytes ?? randomBytes, sleep: deps.sleep ?? sleep, now: deps.now, log }, actions, opts);
-  applyBranchRestriction({ run, log }, branches, repo);
+  const restrict = (environment) => applyBranchRestriction({ run, log }, branches.filter((a) => a.environment === environment), repo);
+  await applyPreprodBootstrap({ cf, deployCf: lazyDeployCf, run, restrict, randomBytes: deps.randomBytes ?? randomBytes, sleep: deps.sleep ?? sleep, now: deps.now, log }, actions, opts);
+  restrict(PRODUCTION);
   if (store) {
     await applyFlagStore({ cf, log }, store.actions);
     await applyStoreBackup({ cf, log }, store.actions);
@@ -1825,6 +1871,7 @@ export const OPTIONS = {
   lost: { type: "string", multiple: true },
   checked: { type: "string" },
   run: { type: "string" },
+  "d1-key": { type: "string", multiple: true },
   "flags-only": { type: "boolean", default: false },
   "files-only": { type: "boolean", default: false },
 };
@@ -1847,6 +1894,8 @@ const COMMANDS = {
   "release-gate": releaseGateCommand,
   "release-tag": releaseTagCommand,
   rollback: rollbackCommand,
+  "check-bindings": checkBindingsCommand,
+  "audit-read": auditReadCommand,
 };
 
 /**

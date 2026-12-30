@@ -19,6 +19,12 @@
 //   zones              GET /zones?name=<domain>
 //   Worker routes      GET/POST /zones/{zone_id}/workers/routes — `{ pattern, script }`;
 //                      DELETE /zones/{zone_id}/workers/routes/{route_id}
+//   check-bindings     GET …/scripts/{name}/settings (`bindings`), GET /accounts/{id}/workers/domains,
+//                      GET /zones (API schema, read 2026-12-30)
+//   audit log          GET /accounts/{id}/logs/audit?since=&before=&limit=&cursor= — `actor.token.id`,
+//                      `actor.token.name` (often absent), `actor.ip_address`, `action.time` (real
+//                      records, 2026-12-30); `raw.method`, `raw.uri`, `raw.status_code` (API schema)
+//   account tokens     GET /accounts/{id}/tokens — `[{ id, name }]`
 //   Worker scripts     GET /accounts/{id}/workers/scripts — a route can only name a
 //                      deployed script (creating one for a missing script is refused)
 
@@ -153,6 +159,8 @@ export function withoutDestination(app, uri) {
   return app.domain === uri ? { ...rest, domain: destinations[0].uri } : rest;
 }
 
+export const listD1 = (cf) => cfListAll(cf, `/accounts/${cf.accountId}/d1/database`, { per_page: "100" });
+
 export async function findD1(cf, name) {
   const dbs = await cfListAll(cf, `/accounts/${cf.accountId}/d1/database`, { name, per_page: "100" });
   return dbs.find((db) => db.name === name) ?? null;
@@ -195,6 +203,32 @@ export async function createWorkerRoute(cf, zoneId, { pattern, script }) {
 
 export async function deleteWorkerRoute(cf, zoneId, routeId) {
   await cfRequest(cf, "DELETE", `/zones/${zoneId}/workers/routes/${encodeURIComponent(routeId)}`);
+}
+
+export const listZones = (cf) => cfListAll(cf, "/zones", { per_page: "50" });
+
+/** The account's Custom Domains: `[{ hostname, service, zone_name }]`. */
+export async function listWorkerDomains(cf) {
+  return (await cfRequest(cf, "GET", `/accounts/${cf.accountId}/workers/domains`)).result ?? [];
+}
+
+/** The account-owned tokens, `[{ id, name }]`; a user's own tokens are not among them. Takes `Account API Tokens Read`. */
+export const listAccountTokens = (cf) => cfListAll(cf, `/accounts/${cf.accountId}/tokens`, { per_page: "50" });
+
+/** Every audit record from `since` to `before`, following the cursor to the end; a cursor that comes back again is an error, not an end. */
+export async function listAuditLogs(cf, { since, before }) {
+  const records = [];
+  const seen = new Set();
+  for (let cursor = null; ;) {
+    const qs = new URLSearchParams({ since, before, limit: "1000", ...(cursor ? { cursor } : {}) });
+    const json = await cfRequest(cf, "GET", `/accounts/${cf.accountId}/logs/audit?${qs}`);
+    const batch = json.result ?? [];
+    records.push(...batch);
+    cursor = json.result_info?.cursor || null;
+    if (!cursor || batch.length === 0) return records;
+    if (seen.has(cursor)) throw new Error("the audit log was not read to its end: Cloudflare gave the same cursor twice");
+    seen.add(cursor);
+  }
 }
 
 export async function workerExists(cf, name) {
@@ -262,6 +296,12 @@ export async function activeDeployment(cf, script) {
 
 export async function getWorkerVersion(cf, script, versionId) {
   return (await cfRequest(cf, "GET", `${scriptPath(cf, script)}/versions/${encodeURIComponent(versionId)}`)).result;
+}
+
+/** The settings of a Worker's newest version, its bindings among them, or null when the Worker does not exist. */
+export async function getWorkerSettings(cf, script) {
+  const json = await orNoWorker(() => cfRequest(cf, "GET", `${scriptPath(cf, script)}/settings`));
+  return json ? json.result ?? {} : null;
 }
 
 /** The newest versions first, each with its annotations; null when the Worker does not exist. A rollback reaches the 100 newest. */

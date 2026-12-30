@@ -16,8 +16,11 @@
 //             pre-prod deploy does not create it (workers.mjs has the why and the rules; a
 //             Worker that exists is never uploaded to, and one that still serves the
 //             placeholder is waited for again)
-//   GitHub    the `preprod` environment, the two deploy credentials, and the service token's
-//             two values when the keychain holds them; with --access-vars, ACCESS_AUD (the
+//   GitHub    the `preprod` environment, the account id and this app's own pre-prod deploy
+//             token (keychain `cloudflare-preprod-token-<repo name>`, never the live deploy
+//             token; the keychain entry is deleted once GitHub has it); for an app with a
+//             database, the `preprod-data` environment with the data token, the account id and
+//             PREPROD_OWNER_EMAIL; and the service token's two values when the keychain holds them; with --access-vars, ACCESS_AUD (the
 //             whole-host app's) and ACCESS_TEAM_DOMAIN, in `preprod` only; for an app that
 //             declares a column, contact or free text, PREPROD_OWNER_EMAIL, the one address a
 //             seed leaves as it is (contacts.mjs), taken from the config and never printed
@@ -51,7 +54,7 @@ import {
 import { inspectHostAccess } from "./check-access.mjs";
 import { loadWorkerConfigs } from "./configs.mjs";
 import { CONTACTS_FILE, OWNER_EMAIL_SECRET, coverageProblems, declaresColumns, liveDatabases, ownerAddress, readContactColumns } from "./contacts.mjs";
-import { PREPROD, SERVICE_TOKEN_KEYCHAIN, SERVICE_TOKEN_NAME, SERVICE_TOKEN_SECRETS, preprodHost, twinName } from "./env.mjs";
+import { PREPROD, PREPROD_DATA, PREPROD_DATA_TOKEN_ACCOUNT, SERVICE_TOKEN_KEYCHAIN, SERVICE_TOKEN_NAME, SERVICE_TOKEN_SECRETS, preprodHost, preprodTokenAccount, twinName } from "./env.mjs";
 import {
   DEPLOY_TOKEN_ACCOUNT,
   KEYCHAIN_SERVICE,
@@ -63,6 +66,7 @@ import {
   ghSetSecret,
   ghSetVariable,
   ghVariables,
+  keychainDelete,
   keychainHas,
   keychainRead,
 } from "./local.mjs";
@@ -157,48 +161,115 @@ async function planR2({ cf }, { file, config }, known) {
  * column, contact or free text; the plan says where the value comes from and never the value. A repo with a database
  * and no declaration is told that `check-env` and `seed` refuse it, which is theirs to enforce.
  */
-function planOwnerEmail({ present, cloneDir, configs, config }, line) {
+function planOwnerEmail({ present, environment, cloneDir, configs, config }, line) {
   const listed = readContactColumns(cloneDir);
   const problems = coverageProblems(listed, liveDatabases(configs));
-  if (problems.length > 0) return problems.map((problem) => line("gh-secret", "warn", `${problem}. check-env, seed and migrate --env ${PREPROD} refuse until it is there`));
+  // Said once: the same repo is planned for each environment that holds the secret.
+  if (problems.length > 0) return environment === PREPROD ? problems.map((problem) => line("gh-secret", "warn", `${problem}. check-env, seed and migrate --env ${PREPROD} refuse until it is there`)) : [];
   if (!declaresColumns(listed)) return [];
-  if (present.includes(OWNER_EMAIL_SECRET)) return [line("gh-secret", "ok", `secret ${OWNER_EMAIL_SECRET} is set`, { name: OWNER_EMAIL_SECRET })];
+  if (present.includes(OWNER_EMAIL_SECRET)) return [line("gh-secret", "ok", `secret ${OWNER_EMAIL_SECRET} is set in ${environment}`, { name: OWNER_EMAIL_SECRET })];
   const owner = ownerAddress(config);
   if (owner.problem) return [line("gh-secret", "conflict", `${OWNER_EMAIL_SECRET} cannot be set (${CONTACTS_FILE} declares columns whose addresses are replaced, so a seed needs the owner's address): ${owner.problem}`)];
-  return [line("gh-secret", "create", `set secret ${OWNER_EMAIL_SECRET} from ${owner.source}: the one address a seed leaves as it is`, { name: OWNER_EMAIL_SECRET, ownerEmail: true })];
+  return [line("gh-secret", "create", `set secret ${OWNER_EMAIL_SECRET} in ${environment} from ${owner.source}: the one address a seed leaves as it is`, { name: OWNER_EMAIL_SECRET, ownerEmail: true })];
 }
 
-function planGithub({ run }, { repo, accessVars, config, cloneDir }, accessActions, configs) {
-  const line = (kind, state, summary, extra = {}) => ({ step: "github", kind, state, summary, ...extra });
-  const actions = [];
-  const envExists = ghEnvironmentExists(run, repo, PREPROD);
-  actions.push(envExists ? line("gh-environment", "ok", `environment ${PREPROD} exists`) : line("gh-environment", "create", `create environment ${PREPROD}`));
-  const present = envExists ? ghSecretNames(run, repo, PREPROD) : [];
-  const secret = (name, source, keychainAccount) => {
-    if (present.includes(name)) return line("gh-secret", "ok", `secret ${name} is set`, { name });
-    if (keychainAccount && !keychainHas(run, keychainAccount)) {
-      return line("gh-secret", "conflict", `no keychain entry service="${KEYCHAIN_SERVICE}" account="${keychainAccount}" to set ${name} from`, { name });
-    }
-    return line("gh-secret", "create", `set secret ${name} from ${source}`, { name, keychainAccount });
-  };
-  actions.push(secret("CLOUDFLARE_API_TOKEN", `keychain ${KEYCHAIN_SERVICE}/${DEPLOY_TOKEN_ACCOUNT} (the narrow deploy token)`, DEPLOY_TOKEN_ACCOUNT));
-  actions.push(secret("CLOUDFLARE_ACCOUNT_ID", "config accountId", null));
-  if (keychainHas(run, SERVICE_TOKEN_KEYCHAIN.id) && keychainHas(run, SERVICE_TOKEN_KEYCHAIN.secret)) {
-    actions.push(secret(SERVICE_TOKEN_SECRETS.id, `keychain ${KEYCHAIN_SERVICE}/${SERVICE_TOKEN_KEYCHAIN.id} (the service token "${SERVICE_TOKEN_NAME}")`, SERVICE_TOKEN_KEYCHAIN.id));
-    actions.push(secret(SERVICE_TOKEN_SECRETS.secret, `keychain ${KEYCHAIN_SERVICE}/${SERVICE_TOKEN_KEYCHAIN.secret}`, SERVICE_TOKEN_KEYCHAIN.secret));
-  } else {
-    actions.push(line("gh-secret", "info", `the keychain holds no service token "${SERVICE_TOKEN_NAME}" (bootstrap-site --env ${PREPROD} makes it), so ${SERVICE_TOKEN_SECRETS.id} and ${SERVICE_TOKEN_SECRETS.secret} are not set: the repo's hosted checks of pre-prod are skipped until they are`));
+const keychain = (account) => `keychain ${KEYCHAIN_SERVICE}/${account}`;
+const addCommand = (account) => `security add-generic-password -U -s ${KEYCHAIN_SERVICE} -a ${account} -w`;
+
+/**
+ * Why the keychain entry `account` must not be sent to GitHub as a pre-prod token, or null:
+ * it holds the setup token, the live deploy token, or the token of the other pre-prod kind.
+ * The values are compared here and never printed.
+ */
+function wrongToken(run, account, setupToken) {
+  const value = keychainRead(run, account);
+  if (value === setupToken) return "the setup token";
+  for (const [other, what] of [[DEPLOY_TOKEN_ACCOUNT, "the live deploy token"], [PREPROD_DATA_TOKEN_ACCOUNT, "the data token"]]) {
+    if (other !== account && keychainHas(run, other) && keychainRead(run, other) === value) return what;
   }
-  if (configs) actions.push(...planOwnerEmail({ present, cloneDir, configs, config }, line));
+  return null;
+}
+
+/**
+ * `preprod`'s CLOUDFLARE_API_TOKEN: the app's own pre-prod deploy token, never the live one.
+ * A keychain entry is a token not yet handed over: it is set, also over a secret that is
+ * there (GitHub does not show which token a secret holds), and the entry is then deleted, so
+ * that a later run cannot put an outdated value back over a renewed one. With no entry the
+ * secret is left as it is. A missing token is no conflict: the token names this app's
+ * pre-prod Workers, which this same run may be the one to create.
+ */
+function planDeployToken({ run, setupToken }, { repo, present }, line) {
+  const name = "CLOUDFLARE_API_TOKEN";
+  const account = preprodTokenAccount(repo);
+  const has = present.includes(name);
+  if (keychainHas(run, account)) {
+    const wrong = wrongToken(run, account, setupToken);
+    if (wrong) return line("gh-secret", "conflict", `${keychain(account)} holds ${wrong}; only this app's own pre-prod token goes into ${PREPROD}`, { name });
+    return line("gh-secret", "create", `set secret ${name} from ${keychain(account)} (this app's pre-prod deploy token)${has ? ", replacing the one that is set" : ""}, then delete that keychain entry`, { name, keychainAccount: account, consume: true });
+  }
+  if (has) return line("gh-secret", "ok", `secret ${name} is set and is left as it is (${keychain(account)} holds no new token; a secret cannot be read back, and one set by an earlier version of the tool is the live deploy token)`, { name });
+  return line("gh-secret", "warn", `${PREPROD} gets no ${name}: ${keychain(account)} does not exist, and the live deploy token is never set here. Create this app's pre-prod token in the Cloudflare dashboard, run ${addCommand(account)}, then this command again`, { name });
+}
+
+/**
+ * `preprod-data`'s CLOUDFLARE_API_TOKEN: the one data token all apps share. A keychain entry is
+ * set, also over a secret that is there, and is kept for the next app; so an outdated entry
+ * would be set over a newer secret.
+ */
+function planDataToken({ run, setupToken }, { present }, line) {
+  const name = "CLOUDFLARE_API_TOKEN";
+  const account = PREPROD_DATA_TOKEN_ACCOUNT;
+  const has = present.includes(name);
+  if (!keychainHas(run, account)) {
+    if (has) return line("gh-secret", "ok", `secret ${name} is set in ${PREPROD_DATA} and is left as it is (${keychain(account)} does not exist)`, { name });
+    return line("gh-secret", "warn", `${PREPROD_DATA} gets no ${name}: ${keychain(account)} does not exist. Create the data token (D1 Edit and Account Analytics Read, nothing else), run ${addCommand(account)}, then this command again`, { name });
+  }
+  const wrong = wrongToken(run, account, setupToken);
+  if (wrong) return line("gh-secret", "conflict", `${keychain(account)} holds ${wrong}; only the data token goes into ${PREPROD_DATA}`, { name });
+  return line("gh-secret", "create", `set secret ${name} in ${PREPROD_DATA} from ${keychain(account)} (the data token)${has ? ", replacing the one that is set" : ""}; the keychain entry is kept`, { name, keychainAccount: account });
+}
+
+function planGithub({ run, cf }, { repo, accessVars, config, cloneDir }, accessActions, configs) {
+  const actions = [];
+  const environment = (name) => {
+    const line = (kind, state, summary, extra = {}) => ({ step: "github", kind, state, summary, environment: name, ...extra });
+    const exists = ghEnvironmentExists(run, repo, name);
+    actions.push(exists ? line("gh-environment", "ok", `environment ${name} exists`) : line("gh-environment", "create", `create environment ${name}`));
+    const present = exists ? ghSecretNames(run, repo, name) : [];
+    const secret = (secretName, source, keychainAccount) => {
+      if (present.includes(secretName)) return line("gh-secret", "ok", `secret ${secretName} is set`, { name: secretName });
+      return line("gh-secret", "create", `set secret ${secretName} from ${source}`, { name: secretName, keychainAccount });
+    };
+    return { line, exists, present, secret };
+  };
+  const tokens = { run, setupToken: cf.token };
+
+  const preprod = environment(PREPROD);
+  actions.push(planDeployToken(tokens, { repo, present: preprod.present }, preprod.line));
+  actions.push(preprod.secret("CLOUDFLARE_ACCOUNT_ID", "config accountId", null));
+  if (keychainHas(run, SERVICE_TOKEN_KEYCHAIN.id) && keychainHas(run, SERVICE_TOKEN_KEYCHAIN.secret)) {
+    actions.push(preprod.secret(SERVICE_TOKEN_SECRETS.id, `${keychain(SERVICE_TOKEN_KEYCHAIN.id)} (the service token "${SERVICE_TOKEN_NAME}")`, SERVICE_TOKEN_KEYCHAIN.id));
+    actions.push(preprod.secret(SERVICE_TOKEN_SECRETS.secret, keychain(SERVICE_TOKEN_KEYCHAIN.secret), SERVICE_TOKEN_KEYCHAIN.secret));
+  } else {
+    actions.push(preprod.line("gh-secret", "info", `the keychain holds no service token "${SERVICE_TOKEN_NAME}" (bootstrap-site --env ${PREPROD} makes it), so ${SERVICE_TOKEN_SECRETS.id} and ${SERVICE_TOKEN_SECRETS.secret} are not set: the repo's hosted checks of pre-prod are skipped until they are`));
+  }
+  if (configs) actions.push(...planOwnerEmail({ present: preprod.present, environment: PREPROD, cloneDir, configs, config }, preprod.line));
   if (accessVars) {
     const app = accessActions.find((a) => a.kind === "app");
-    const vars = envExists ? ghVariables(run, repo, PREPROD) : {};
+    const vars = preprod.exists ? ghVariables(run, repo, PREPROD) : {};
     const variable = (name, value) => (value === null
-      ? line("gh-variable", "conflict", `${name} cannot be set: ${app ? `Cloudflare's answer for "${app.name}" had no AUD tag; read it from the app in the Zero Trust dashboard` : "there is no whole-host sign-in app to take it from"}`)
-      : vars[name] === value ? line("gh-variable", "ok", `variable ${name} is already ${value}`)
-        : line("gh-variable", "create", `set variable ${name} to ${value}${name in vars ? ` (now ${vars[name]})` : ""}`, { name, value }));
+      ? preprod.line("gh-variable", "conflict", `${name} cannot be set: ${app ? `Cloudflare's answer for "${app.name}" had no AUD tag; read it from the app in the Zero Trust dashboard` : "there is no whole-host sign-in app to take it from"}`)
+      : vars[name] === value ? preprod.line("gh-variable", "ok", `variable ${name} is already ${value}`)
+        : preprod.line("gh-variable", "create", `set variable ${name} to ${value}${name in vars ? ` (now ${vars[name]})` : ""}`, { name, value }));
     actions.push(variable("ACCESS_AUD", app?.aud ?? null));
     actions.push(variable("ACCESS_TEAM_DOMAIN", `${config.team}.cloudflareaccess.com`));
+  }
+  // The job that makes pre-prod's copy of the data has an environment of its own: only an app with a database has one.
+  if (configs && liveDatabases(configs).length > 0) {
+    const data = environment(PREPROD_DATA);
+    actions.push(planDataToken(tokens, { present: data.present }, data.line));
+    actions.push(data.secret("CLOUDFLARE_ACCOUNT_ID", "config accountId", null));
+    actions.push(...planOwnerEmail({ present: data.present, environment: PREPROD_DATA, cloneDir, configs, config }, data.line));
   }
   return actions;
 }
@@ -322,8 +393,12 @@ export function formatPreprodPlan(actions, { repo, apply }) {
   return lines.join("\n");
 }
 
-/** Carries out the "create" actions in plan order. Refuses while any conflict stands. */
-export async function applyPreprodBootstrap({ cf, deployCf, run, randomBytes, sleep, now, log }, actions, { repo, config }) {
+/**
+ * Carries out the "create" actions in plan order. Refuses while any conflict stands.
+ * `restrict(environment)` limits a GitHub environment to its branch; it is called for each
+ * environment, new or not, before anything is set in it.
+ */
+export async function applyPreprodBootstrap({ cf, deployCf, run, restrict, randomBytes, sleep, now, log }, actions, { repo, config }) {
   const conflicts = actions.filter((a) => a.state === "conflict");
   if (conflicts.length > 0) throw new Error(`refusing to apply: ${conflicts.length} conflict(s) in the plan`);
   const ids = new Map(actions.filter((a) => a.kind === "d1-database" && a.databaseId).map((a) => [a.name, a.databaseId]));
@@ -338,6 +413,14 @@ export async function applyPreprodBootstrap({ cf, deployCf, run, randomBytes, sl
       if ((await applyWorker({ cf: deployCf(), sleep, now, log }, action)).created) createdWorkers.add(action.name);
       continue;
     }
+    if (action.kind === "gh-environment") {
+      if (action.state === "create") {
+        ghCreateEnvironment(run, repo, action.environment);
+        log(`  + created environment ${action.environment} on ${repo}`);
+      }
+      restrict(action.environment);
+      continue;
+    }
     if (action.state !== "create") continue;
     if (action.kind === "d1-database") {
       const created = await createD1(cf, action.name);
@@ -349,13 +432,18 @@ export async function applyPreprodBootstrap({ cf, deployCf, run, randomBytes, sl
     } else if (action.kind === "r2-bucket") {
       await createR2Bucket(cf, action.name);
       log(`  + created R2 bucket "${action.name}"`);
-    } else if (action.kind === "gh-environment") {
-      ghCreateEnvironment(run, repo, PREPROD);
-      log(`  + created environment ${PREPROD} on ${repo}`);
     } else if (action.kind === "gh-secret") {
       const value = action.ownerEmail ? ownerAddress(config).value : action.keychainAccount ? keychainRead(run, action.keychainAccount) : config.accountId;
-      ghSetSecret(run, repo, action.name, value, PREPROD);
-      log(`  + set secret ${action.name} on ${repo}/${PREPROD}`);
+      ghSetSecret(run, repo, action.name, value, action.environment);
+      log(`  + set secret ${action.name} on ${repo}/${action.environment}`);
+      if (action.consume) {
+        try {
+          keychainDelete(run, action.keychainAccount);
+          log(`  + deleted ${keychain(action.keychainAccount)}: GitHub has the token`);
+        } catch (err) {
+          log(`  ! ${err.message}. Delete it by hand: a later run would set it again, over whatever token is set by then`);
+        }
+      }
     } else if (action.kind === "gh-variable") {
       ghSetVariable(run, repo, action.name, action.value, PREPROD);
       log(`  + set variable ${action.name} on ${repo}/${PREPROD} to ${action.value}`);
