@@ -274,25 +274,26 @@ test("a mail that cannot be sent does not stop the others, and the run fails", a
   assert.deepEqual(sent.map((m) => m.template), ["renew"]);
 });
 
-test("a busy window keeps within 50 calls: what needs no run is alerted, the rest is mailed as unchecked", async () => {
+test("a busy window keeps within 1,000 calls: what needs no run is alerted, the rest is mailed as unchecked", async () => {
   const asked = [];
   const github = async (url) => {
     const path = url.replace("https://api.github.com", "").split("?")[0];
     asked.push(path);
     if (path === "/meta") return answer({ actions: ["203.0.113.0/24"] });
-    if (path.endsWith("/deployments")) return answer(Array.from({ length: 40 }, (_, id) => ({ id, created_at: "2026-12-30T02:00:00Z", updated_at: "2026-12-30T02:10:00Z" })));
+    if (path.endsWith("/deployments")) return answer(Array.from({ length: 100 }, (_, id) => ({ id, created_at: "2026-12-30T02:00:00Z", updated_at: "2026-12-30T02:10:00Z" })));
     const status = /deployments\/(\d+)\/statuses$/.exec(path);
-    if (status) return answer([{ log_url: `https://x/runs/9/job/${status[1]}` }]);
+    if (status) return answer(Array.from({ length: 10 }, (_, attempt) => ({ log_url: `https://x/runs/9/job/${Number(status[1]) * 10 + attempt}` })));
     return answer({ started_at: "2026-12-30T02:00:00Z", completed_at: "2026-12-30T02:10:00Z" });
   };
   const busy = await oneRun(DAILY_HOUR, { github, records: [
     record(APP_ID, "2026-12-30T02:01:00Z", { path: "/accounts/acct/workers/scripts/one-preprod" }),
     record(APP_ID, "2026-12-30T02:02:00Z", { ip: OTHER }),
   ] });
-  await assert.rejects(busy.done, /1 call\(s\) by preprod-one, .* could not be checked against GitHub's runs: the run reached its limit of 50 calls/);
+  await assert.rejects(busy.done, /1 call\(s\) by preprod-one, .* could not be checked against GitHub's runs: the run reached its limit of 1000 calls/);
   assert.deepEqual(busy.sent.map((m) => m.subject), ["Yearly key renewal is due in 5 days", "ALERT: preprod-one used outside a real run", "The key watch is broken"]);
   assert.deepEqual(busy.sent[1].data.findings.map((f) => [f.ip, f.why]), [[OTHER, "the address is not one of GitHub's runners'."]]);
-  assert.ok(busy.calls.length + 2 * busy.sent.length <= 50, `${busy.calls.length} reads`);
+  assert.ok(busy.calls.length + 2 * busy.sent.length <= 1_000, `${busy.calls.length} reads`);
+  assert.ok(busy.calls.length > 900, `${busy.calls.length} reads`);
 
   asked.length = 0;
   await (await oneRun(9, { github })).done;

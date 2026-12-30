@@ -9,8 +9,8 @@ import { listAccountTokens, withoutAccount } from "../lib/cloudflare.mjs";
 export const BUCKET = "site-settings-backup";
 /** The name of the token whose id the S3 list call signs with. */
 export const BACKUP_TOKEN_NAME = "backup-watch";
-/** The subrequests one invocation may make on Workers Free. */
-const CALL_LIMIT = 50;
+/** The calls one run may make. The watch needs Workers Paid (10,000 subrequests by default); it keeps to 1,000. */
+const CALL_LIMIT = 1_000;
 /** What one mail costs: the renderer, then the send. */
 const MAIL_CALLS = 2;
 
