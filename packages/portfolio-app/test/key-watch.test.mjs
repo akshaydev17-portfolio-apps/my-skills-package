@@ -128,6 +128,9 @@ test("renewal: mails at 5 and 2 days, on the day, every 3 days after, and at no 
   assert.equal(mail.data.ends, "Mon 31 Jan 2028");
   assert.equal(mail.data.new_end, "Wed 31 Jan 2029");
   assert.equal(mail.data.command, "portfolio-app keys renew");
+  const subject = (now) => renewalMails({ keys: keys(), now: at(now), owner: "owner" })[0].subject;
+  assert.equal(subject("2028-01-31T05:30:00Z"), "Yearly key renewal is due today");
+  assert.equal(subject("2028-02-03T05:30:00Z"), "Yearly key renewal is overdue");
 });
 
 test("backup: silent while each store has a complete snapshot under 26 hours old; the backup Worker's own names are read", () => {

@@ -194,7 +194,7 @@ export function renewalMails({ keys, now, owner }) {
   next.setUTCFullYear(next.getUTCFullYear() + 1);
   return [{
     template: "renew",
-    subject: first.days > 0 ? `Yearly key renewal is due in ${first.days} days` : "Yearly key renewal is overdue",
+    subject: `Yearly key renewal is ${first.days > 0 ? `due in ${first.days} days` : first.days === 0 ? "due today" : "overdue"}`,
     data: {
       owner, cloudflare_url: TOKENS_PAGE, days: first.days, ends: day(first.expires), new_end: day(next.getTime()),
       command: "portfolio-app keys renew", keys: ending.map((k) => ({ name: k.name, used_by: usedBy(k) })),
