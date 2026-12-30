@@ -30,8 +30,7 @@
 
 import { PREPROD, PREPROD_SUFFIX } from "./env.mjs";
 
-export { STATE_KEY, NOTES_KEY } from "../../reader/flags-provider.mjs";
-export const RELEASES_KEY = "releases";
+export { STATE_KEY, NOTES_KEY, RELEASES_KEY } from "../../reader/flags-provider.mjs";
 export const LOG_PREFIX = "log/";
 export const CHECKS_PREFIX = "checks/";
 /** The binding every Worker of an app reads its switches through. */

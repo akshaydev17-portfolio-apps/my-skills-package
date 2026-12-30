@@ -26,11 +26,14 @@
 // The same object serves the app's release-notes page: `releaseNotes()` gives the lines that
 // may be shown, and `releaseNoteBlocks()` gives them as the blocks the page draws, each with
 // its heading: "v1.1.0 · 14 January 2027" for a version, and "Before v1.0.0" last.
+// `liveVersion(commit)` gives the version the page may mark as running: see versionAtOrBelow.
 
 /** The key holding the one document Workers read: `{ flags: { "<name>": { on: true|false } } }`. */
 export const STATE_KEY = "state";
 /** The key holding the document a release-notes page serves. */
 export const NOTES_KEY = "release-notes";
+/** The key holding the release record. The reader takes one version number from it and nothing else. */
+export const RELEASES_KEY = "releases";
 /** A release's version: `v`, three plain numbers, two dots, and nothing else. */
 export const VERSION = /^v(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})$/;
 /** The shortest time Workers KV lets a read be cached at the edge, in seconds. */
@@ -130,6 +133,28 @@ export function publicReleaseNotes(doc, flags, kept = new Set()) {
   const recorded = first && Array.isArray(doc.before.notes) ? doc.before.notes.filter(isLine) : [];
   const notes = [...new Set([...recorded, ...unversioned])];
   return { entries, ...(notes.length > 0 ? { before: { version: first, notes } } : {}), updated: typeof doc.updated === "string" ? doc.updated : null };
+}
+
+/**
+ * The newest numbered version at or below the running `commit`, from the release record, or
+ * null when it cannot be known. A commit recorded with a version gives that one. A commit
+ * recorded without one gives the highest version of the releases recorded before it ("before"
+ * is the record's order, never git's). Null for a commit the record does not hold (git's
+ * history is not here, so what lies below it is not known), for one with nothing numbered
+ * before it, for anything that is not a full lowercase sha, and for anything that is not a
+ * release record.
+ *
+ * The record's own `live` field is not read: a plain rollback moves the Workers and writes
+ * nothing to the store.
+ */
+export function versionAtOrBelow(record, commit) {
+  if (typeof commit !== "string" || !/^[0-9a-f]{40}$/.test(commit)) return null;
+  if (!isObject(record) || record.version !== 1 || !Array.isArray(record.releases)) return null;
+  const position = record.releases.findIndex((r) => isObject(r) && r.sha === commit);
+  if (position === -1) return null;
+  const own = record.releases[position].version;
+  if (own !== undefined) return isVersion(own) ? own : null;
+  return record.releases.slice(0, position).map((r) => r?.version).filter(isVersion).sort(compareVersions).at(-1) ?? null;
 }
 
 const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
@@ -269,6 +294,23 @@ export function createFlagsProvider({ declared, store, cacheTtl = CACHE_TTL_SECO
     return publicReleaseNotes(doc, flags, retiredOn(declared));
   }
 
+  /**
+   * The `live` option of site-shell's releaseNotes(): the newest numbered version at or below
+   * `commit`, or null when it cannot be known (versionAtOrBelow; also no store, or one that
+   * cannot be read). `commit` is the commit the app is running: `env.VERSION.tag`, with a
+   * `version_metadata` binding named VERSION. Never a fixed or a recorded value. Nothing of an
+   * earlier read is kept.
+   */
+  async function liveVersion(commit) {
+    if (!store || typeof store.get !== "function") return null;
+    try {
+      return versionAtOrBelow(await store.get(RELEASES_KEY, { type: "json", cacheTtl: Math.max(cacheTtl, 60) }), commit);
+    } catch (err) {
+      warn(`the release record could not be read (${String(err?.message ?? err)})`);
+      return null;
+    }
+  }
+
   return {
     metadata: { name: "portfolio-app-flags" },
     runsOn: "server",
@@ -278,6 +320,7 @@ export function createFlagsProvider({ declared, store, cacheTtl = CACHE_TTL_SECO
     resolveNumberEvaluation: wrongType("number"),
     resolveObjectEvaluation: wrongType("object"),
     releaseNotes,
+    liveVersion,
     /**
      * The same notes as the blocks a page draws, in order, each with its heading: what the
      * exported `releaseNoteBlocks` makes of `releaseNotes()`. A page that also shows when the

@@ -2896,7 +2896,7 @@ What a store holds:
 |---|---|---|
 | `state` | `{ "version": 1, "flags": { "<name>": { "on": true, "since": "<time>", "entry": "<log id>" } }, "updated": "<time>" }` | the Workers, through the reader; the tool |
 | `release-notes` | the document behind the release-notes page: each line with its day and, for a release that has a version, that version and its day; once there is a first version, that version and the lines from before versions | the Workers, through the reader; the tool |
-| `releases` | the release record: every release in the order it was first recorded, its version if it has one, its notes (a withdrawn one with when and why), which release is live, and the lines from before versions | the tool |
+| `releases` | the release record: every release in the order it was first recorded, its version if it has one, its notes (a withdrawn one with when and why), which release is live, and the lines from before versions | the tool; the Workers, through the reader, which gives out one version number from it ([the "Live" mark](#the-live-mark)) |
 | `log/<time>-<id>` | one entry for each flip, recorded check, release, rollback, withdrawn note, set of lines from before versions, restore from a snapshot and rewrite of what the store did not show whole, written once | the tool |
 | `checks/<commit>` | pre-prod's store only: the checks recorded for that commit, each with when, by whom, which checks, the run's address and the switches that were on | the tool, before a switch goes on in live and in `flags report` |
 | `versions/<key>/<entry>~<after>` | a copy of `state`, `release-notes`, `releases` or `checks/<commit>` as log entry `<entry>` wrote it, written once ([below](#a-read-of-the-store-can-be-behind-a-write)) | the tool, at every read of that document |
@@ -3061,7 +3061,7 @@ Honest limits:
   compared by eye ([Moving an app from version 8](#moving-an-app-from-version-8-to-the-next-major-version)).
 - A copy is never deleted, like everything else in a store: each write of a document adds one
   key, and the names of a document's copies are listed whole at every read, 1,000 to a request.
-- The Workers still read the keys `state` and `release-notes`. How long they take to serve a
+- The Workers still read the keys `state`, `release-notes` and `releases`. How long they take to serve a
   write is unchanged: [The reader](#the-reader-an-openfeature-provider).
 - What the tests show, and what only a real store can: [below](#what-is-not-built-yet).
 
@@ -3743,6 +3743,46 @@ environment that has no version yet has one block for each day instead, newest f
 provider; `releaseNotes()` still returns the document above, for a page that shows `updated`.
 An app takes both by copying the provider file, as it does the reader
 ([The reader](#the-reader-an-openfeature-provider)).
+
+<a id="the-live-mark"></a>
+**The "Live" mark.** site-shell's `releaseNotes()` takes an optional `live`, the version
+production is running, and marks the newest listed version that is not newer than it
+([site-themes README, "The Live mark"](https://github.com/akshaydev17-portfolio-apps/site-themes#the-live-mark)).
+The reader works it out:
+
+```js
+const live = await provider.liveVersion(env.VERSION?.tag); // "v1.1.0", or null
+return env.SHELL.releaseNotes(data, { app, path, live });
+```
+
+It looks the commit up in the release record and answers with the newest numbered version at or
+below it: the commit's own, else the highest one recorded before it. It answers `null`, and no
+version is marked, when:
+
+- no commit is given, or it is not a full sha (a Worker version made without `--tag`);
+- the record does not hold the commit: just after a release and before `flags release` records
+  it, or a deploy that is never recorded. This holds even when an older, numbered release is
+  below it, since the Worker has no git history to tell;
+- the commit is recorded without a version and no release recorded before it has one;
+- there is no store, it cannot be read, or what it holds is not a release record.
+
+The record's own "live" field is not used: a plain `rollback` moves the Workers and writes
+nothing to the store. After one, the older commit is looked up and the mark moves down to its
+version. A change to the record shows within a minute or two, as a note does.
+
+**What each app does** (no app does it yet):
+
+1. Copy the new provider file, and change the sha256 it holds in the same pull request.
+2. Draw the page with `env.SHELL.releaseNotes()`, if it does not already.
+3. Give the Worker that serves the page `"version_metadata": { "binding": "VERSION" }`, at the
+   top level and again in `env.preprod` (bindings are not copied there). Its deploy already has
+   to tag the version with the commit (`wrangler deploy --tag`).
+4. Pass `live` as above. Never pass a version written in the app or taken from the notes.
+
+The quiz's page Worker (`frontend/wrangler.jsonc`) has no `version_metadata` binding, so it
+needs step 3; the atlas's has it. In an app with several Workers, the commit is that of the
+Worker answering the page: if a release or rollback left them on different commits, the mark
+follows that one. Pre-prod's page marks nothing, whatever is passed; site-shell sees to that.
 
 **A store from before versions.** Until the environment records its first version, its notes are
 served exactly as they were, each as `{ "date", "note" }`, and drawn under their own day. When

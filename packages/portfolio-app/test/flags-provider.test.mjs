@@ -12,7 +12,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { CACHE_TTL_SECONDS, NOTES_KEY, STATE_KEY, createFlagsProvider, longDate, publicReleaseNotes, releaseNoteBlocks, resolveFlags } from "../skills/portfolio-app/reader/flags-provider.mjs";
+import { CACHE_TTL_SECONDS, NOTES_KEY, RELEASES_KEY, STATE_KEY, createFlagsProvider, longDate, publicReleaseNotes, releaseNoteBlocks, resolveFlags } from "../skills/portfolio-app/reader/flags-provider.mjs";
 import { nextNotes, nextState } from "../skills/portfolio-app/scripts/lib/flags.mjs";
 import { emptyRecord, goLive } from "../skills/portfolio-app/scripts/lib/release-record.mjs";
 import { parseFlagsFile } from "../skills/portfolio-app/scripts/lib/flags-file.mjs";
@@ -260,6 +260,39 @@ test("the provider serves a version's lines with that version and its day, and e
   // A line whose version is not one, or that lacks the version's day, is a line with no version.
   store.values[NOTES_KEY] = { ...doc, entries: [{ date: "2027-01-15", kind: "change", note: "x", version: "next", released: "2027-01-14" }, { date: "2027-01-16", kind: "change", note: "y", version: "v1.1.0" }] };
   assert.deepEqual(await p.releaseNoteBlocks(), [{ kind: "before", heading: "Before v1.0.0", version: "v1.0.0", date: null, notes: ["What came before.", "x", "y"] }]);
+});
+
+const commit = (letter) => letter.repeat(40);
+/** A record as the tool writes it: each step is a release of `sha`, in order. */
+const recordOf = (...steps) => steps.reduce((record, [sha, version]) => goLive(record, { sha: commit(sha), version, at: "2027-01-20T12:00:00Z", entry: "e" }).record, emptyRecord());
+const liveOf = (record, sha) => provider(fakeStore({ [RELEASES_KEY]: record })).liveVersion(sha);
+
+test("liveVersion: the newest numbered version at or below the running commit", async () => {
+  const record = recordOf(["a"], ["b", "v1.0.0"], ["c"], ["d", "v1.10.0"]);
+  assert.equal(await liveOf(record, commit("d")), "v1.10.0");
+  assert.equal(await liveOf(record, commit("c")), "v1.0.0", "a release with no version of its own leaves it on the one below");
+  // A plain rollback writes nothing: the record still names d as live, and b is what runs.
+  assert.equal(record.live, commit("d"));
+  assert.equal(await liveOf(record, commit("b")), "v1.0.0");
+  // A commit's own version counts, not a higher one that an earlier place in the list was given since.
+  const again = goLive(recordOf(["a"], ["b", "v1.0.0"]), { sha: commit("a"), version: "v1.1.0", at: "2027-01-21T12:00:00Z", entry: "f" }).record;
+  assert.equal(await liveOf(again, commit("b")), "v1.0.0");
+});
+
+test("liveVersion: null whenever it cannot be known", async () => {
+  const record = recordOf(["a"], ["b", "v1.0.0"]);
+  assert.equal(await liveOf(record, commit("a")), null, "nothing numbered at or below it");
+  assert.equal(await liveOf(record, commit("e")), null, "not recorded");
+  for (const sha of [undefined, null, "", "bbbbbbb", commit("B"), 7]) assert.equal(await liveOf(record, sha), null, String(sha));
+  for (const junk of [undefined, "junk", {}, { releases: record.releases }, { version: 2, releases: record.releases }, { version: 1, releases: [null] }]) assert.equal(await liveOf(junk, commit("b")), null);
+  assert.equal(await liveOf({ version: 1, releases: [record.releases[1], { sha: commit("c"), version: "1.1" }] }, commit("c")), null, "a version of another form");
+  assert.equal(await provider(undefined).liveVersion(commit("b")), null);
+  const store = fakeStore({ [RELEASES_KEY]: record });
+  const p = provider(store);
+  assert.equal(await p.liveVersion(commit("b")), "v1.0.0");
+  assert.deepEqual(store.reads.at(-1), { key: RELEASES_KEY, options: { type: "json", cacheTtl: 60 } });
+  store.fail = "down";
+  assert.equal(await p.liveVersion(commit("b")), null, "an earlier read is not reused");
 });
 
 test("the reader works alone, with no import and nothing of Node, so an app can copy it as it is", () => {
