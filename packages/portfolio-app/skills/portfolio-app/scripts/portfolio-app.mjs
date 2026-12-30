@@ -289,7 +289,10 @@ feature switches (one key-value store for each app and environment; the README h
                            record-check and rollback --broken: go on from the store as it is,
                            without what that entry wrote. Record again, with the same command,
                            what still holds. The entry is not asked about again, also when the
-                           command has nothing else to change.
+                           command has nothing else to change. The same option goes past a copy
+                           that a refusal says is not listed, when waiting does not help; there
+                           release-gate and release-tag take it too, and record nothing. flags
+                           off --broken in production and rollback --broken go past it unasked.
 
 exit codes: 0 ok · 1 verify failed or a step failed · 2 usage error or plan conflict`;
 
@@ -586,7 +589,7 @@ async function releaseGateCommand(values, deps) {
   const version = values.version === undefined ? undefined : versionArg(values.version);
   const { configs } = workerConfigs(values, deps.run);
   const cf = deployCf(values, deps);
-  const { ok, as, checks } = await askReleaseGate({ cf, run: deps.run, repo, configs, open: opener(deps, cf) }, { sha, version });
+  const { ok, as, checks } = await askReleaseGate({ cf, run: deps.run, repo, configs, open: opener(deps, cf, { lost: lostArg(values) }) }, { sha, version });
   for (const c of checks) deps.log(`${c.ok ? "✓" : "✗"} ${c.reason}`);
   deps.log(ok ? `${sha} may be released to ${PRODUCTION}${as ? ` as ${as}` : ", without a version"}` : `${sha} may NOT be released — refusing`);
   return ok ? 0 : 1;
@@ -659,7 +662,7 @@ async function releaseTagCommand(values, deps) {
   if (running.sha !== sha) return refuse([`live is not running ${sha}: ${running.sha ? `it is running ${running.sha}` : running.problem}. A release is tagged after it has finished.`]);
   deps.log(`  ✓ live is running ${sha}`);
 
-  const problems = await versionProblems({ cf, repo, configs, open: opener(deps, cf) }, { sha, version, released: true });
+  const problems = await versionProblems({ cf, repo, configs, open: opener(deps, cf, { lost: lostArg(values) }) }, { sha, version, released: true });
   if (problems.length > 0) return refuse(problems);
   deps.log(`  ✓ recorded as ${version} in pre-prod, and live's record holds it so or can take it`);
 
@@ -751,7 +754,7 @@ async function brokenRollbackCommand(values, deps, { environment, sha }) {
   const repo = flagsRepo(values, deps.run, cloneDir, "rollback --broken");
   const cf = deployCf(values, deps);
   const lost = lostArg(values);
-  const ctx = { environment, cloneDir, configs, repo, cf, open: opener(deps, cf, { lost, environment }) };
+  const ctx = { environment, cloneDir, configs, repo, cf, open: opener(deps, cf, { lost, environment, pastGaps: true }) };
   const actions = await planRollback(cf, workersOf(configs, environment).map((w) => w.worker), sha);
   const before = await runningOrUnknown(ctx, deps.run);
   const conflict = actions.some((a) => a.state === "conflict");
@@ -882,7 +885,8 @@ async function flagsContext(values, deps, command) {
   const repo = flagsRepo(values, deps.run, cloneDir, `flags ${command}`);
   const cf = deployCf(values, deps);
   const store = await findStore(cf, { repo, environment, configs });
-  const open = opener(deps, cf, { lost: lostArg(values), environment });
+  const pastGaps = command === "off" && values.broken !== undefined && environment === PRODUCTION;
+  const open = opener(deps, cf, { lost: lostArg(values), environment, pastGaps });
   return { environment, cloneDir, configs, repo, cf, store, open, docs: open(store, environment) };
 }
 
@@ -895,11 +899,12 @@ function lostArg(values) {
 
 /**
  * How a command opens the documents of a store (flags-docs.mjs): `(store, environment) => docs`.
- * `lost` is what the caller gave with `--lost`, for the store of `environment`, the one the
- * command writes: in another it could not record the answer. What the operator must see while a
+ * `lost` is what the caller gave with `--lost`. It answers for a lost write only in the store of
+ * `environment`, the one the command writes, and for a gap in the copies in any. `pastGaps` is
+ * for an emergency, which goes on past a gap without it. What the operator must see while a
  * document is read goes to stderr, on a `!` line.
  */
-const opener = (deps, cf, { lost = [], environment: own } = {}) => (store, environment) => openStore(cf, store.id, { environment, lost: environment === own ? lost : [], sleep: deps.sleep ?? sleep, warn: (line) => deps.error(`! ${line}`) });
+const opener = (deps, cf, { lost = [], environment: own, pastGaps = false } = {}) => (store, environment) => openStore(cf, store.id, { environment, lost, ours: environment === own, pastGaps, sleep: deps.sleep ?? sleep, warn: (line) => deps.error(`! ${line}`) });
 
 /** After a refusal over a write that is not in a document: each such log entry, as `flags log --entry` prints it. */
 async function printLost(err, deps) {
@@ -994,7 +999,7 @@ async function unshownSwitchOff(ctx) {
 /**
  * The end of a command that found nothing to change, `said` being that. Nothing is written when
  * the store shows the newest write of each document whole. Otherwise (a write the store took in
- * part, or one gone past with `--lost`) those documents are written again, with an entry of kind
+ * part, or an entry gone past) those documents are written again, with an entry of kind
  * `rewrite`, and the command is done when the store shows it. The after-report of `switchedOff`, a
  * switch-off that takes effect only now, is printed before that wait.
  */
@@ -1004,7 +1009,7 @@ async function finishUnchanged(ctx, deps, { said, state, record, notes, running,
     deps.log(`${said}; nothing was written`);
     return 0;
   }
-  deps.log(`${said}, but ${owed.map(({ key }) => `"${key}"`).join(", ")} must be written again: the store does not show the newest write whole, or --lost was given for it`);
+  deps.log(`${said}, but ${owed.map(({ key }) => `"${key}"`).join(", ")} must be written again: the store does not show the newest write whole, or this command went on past an entry`);
   const written = await writeEntry(writer(ctx, deps), { store: ctx.store, environment: ctx.environment, kind: "rewrite", state, record, notes, declaration: running.sound, request, commit: running.commit });
   logWritten(ctx, deps, written);
   if (switchedOff) for (const line of ["", ...formatAfterReport({ ...switchedOff, at: written.entry.at }, { repo: ctx.repo }), ""]) deps.log(line);
@@ -1027,6 +1032,7 @@ async function reportWrite(ctx, deps, written) {
 function logWritten(ctx, deps, { entry }) {
   deps.log(`  recorded as ${entry.id} by ${entry.by}${entry.word ? `, on the owner's word: "${entry.word}"` : ""}; ${envName(ctx.environment)} was running ${entry.commit ?? "an unknown commit"}`);
   for (const id of entry.lost ?? []) deps.log(`  went on without what ${id} wrote`);
+  for (const id of entry.unsure ?? []) deps.log(`  went on not knowing whether what ${id} wrote is in the store`);
   for (const note of entry.withdrawn ?? []) deps.log(`  no longer served: ${note}`);
   for (const note of entry.restored ?? []) deps.log(`  served again: ${note}`);
 }

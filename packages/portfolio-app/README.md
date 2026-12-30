@@ -2279,7 +2279,8 @@ alone a patch. What `v8.0.0` let through and this version does not:
   did not show each other, `release-gate` and `release-tag` included, until one is run with
   `--lost`;
 - the same commands, when the store's list of a document's copies is still incomplete after 180
-  seconds: run them again in a few minutes.
+  seconds: run them again in a few minutes, or with `--lost` when that does not help. An
+  emergency switch-off in live and `rollback --broken` go on without it.
 
 The version's number is set when it is cut.
 
@@ -2295,7 +2296,8 @@ app's jobs will notice:
   write by then. The check or the rollback is recorded all the same; run the job again, or read
   `flags log`.
 - `release-gate` makes one more request for each release record it reads (the names of its
-  copies), and lists them again, for up to three minutes, while that list is incomplete.
+  copies), and lists them again, for up to three minutes for each opening of a store, while that
+  list is incomplete.
 - a step that meets two writes that did not see each other fails and names the entry. The
   answer, `--lost`, is given from the fleet's machine.
 
@@ -2465,7 +2467,7 @@ What a store holds:
 | `log/<time>-<id>` | one entry for each flip, recorded check, release, rollback, withdrawn note, set of lines from before versions and rewrite of what the store did not show whole, written once | the tool |
 | `checks/<commit>` | pre-prod's store only: the checks recorded for that commit, each with when, by whom, which checks, the run's address and the switches that were on | the tool, before a switch goes on in live and in `flags report` |
 | `versions/<key>/<entry>~<after>` | a copy of `state`, `release-notes`, `releases` or `checks/<commit>` as log entry `<entry>` wrote it, written once ([below](#a-read-of-the-store-can-be-behind-a-write)) | the tool, at every read of that document |
-| `versions/<key>/<entry>~lost~<by>` | that the write of `<entry>` to that document is not in it, and that the command of entry `<by>` went on knowing so (`--lost`) | the tool |
+| `versions/<key>/<entry>~lost~<by>` | that the write of `<entry>` to that document is not in it, or that its copy was never listed, and that the command of entry `<by>` went on knowing so (`--lost`, or an emergency) | the tool |
 
 The store is not the app's database and not part of a Worker version. A database restore, a
 re-seed of pre-prod and a rollback of a Worker leave every switch and the whole log as they were;
@@ -2544,7 +2546,24 @@ from the list too. The tool has seen that nowhere, and Cloudflare promises nothi
 for a list made through the API. A list that lacks a copy another copy was written from is
 incomplete, and says nothing about which copy is the newest: the tool lists again for up to 180
 seconds, then says that the list is incomplete, and a command that decides from the document
-refuses until it is run again. That is never called a lost write.
+refuses. That is never called a lost write. Run the command again in a few minutes.
+
+A copy that the store refused twice is never listed, and then waiting does not help. No such gap
+stops a store for good:
+
+- `flags off --broken` in live and `rollback --broken` never refuse for a gap. After the wait
+  they go on from the write the key carries, and say so on a `!` line;
+- every other command that refuses names the missing entry. With `--lost <that entry>` it goes on
+  from the write the key carries. `release-gate` and `release-tag` take it too. They write
+  nothing, so they do not record the answer, and in a job they have no such input: run a command
+  that writes that document with it, from the fleet's machine, and the gate passes after it;
+- `release-notes` stop nothing: they are worked out again.
+
+The write that follows records it. The log entry holds `unsure`, the missing entry and any other
+newest copy that may have been written before it, and each gets a `~lost~` name, so no later
+command meets the gap. **Read the entries it names with `flags log --entry <id>`**: whether the
+store holds what they wrote is not known. A command in one environment that reads the other's
+store goes past a gap there with `--lost` too, and cannot record that there.
 
 For a write to be lost it needs both the key's answer and the list to be behind at the
 place the second command runs: another machine, within about a minute of the first command's
@@ -2572,7 +2591,7 @@ portfolio-app: live's switch states (the store's "state") were written twice fro
 store as it is, its log entry holds `lost`, and with its copy it writes
 `versions/<key>/<lost entry>~lost~<entry>`, so that entry is not asked about again. It does so
 for every document the command decided from, also when the command has nothing else to change.
-It answers for the store the command writes and for no other: a loss in pre-prod's record is
+For a lost write it answers for the store the command writes and for no other: a loss in pre-prod's record is
 answered by a command with `--env preprod`. The tool
 does not merge the two writes: the operator reads what the lost entry recorded and runs again,
 with `--lost`, the command that records what still holds. In the example that is the
@@ -2588,7 +2607,8 @@ store is migrated. Its release record is not compared with its log.
 **Every writer of a store must be on this version.** An older version reads the keys alone and
 writes them back with no entry id and no copy, so it can still write from an older answer. When
 this version finds a key with no entry id in a store that has copies, it cannot tell an older
-answer from a write by an older version. It waits, for up to 180 seconds; if the key still has
+answer from a write by an older version. It waits, for up to 180 seconds in all for the
+documents one command reads, not for each; if the key still has
 none it goes by the key, and says so on a `!` line. Move the fleet machine's tool and the app's
 `uses:` lines to this version together ([Moving an app from version 8](#moving-an-app-from-version-8-to-the-next-major-version)).
 
@@ -3437,7 +3457,8 @@ here reached GitHub or Cloudflare:
   that the fault does not recur on it, cut-off first command included; that no command says it
   is done before the store shows its write, or after three minutes without it; that two writes
   which did not see each other are refused by name and answered with `--lost`, or found
-  by the second while it waits; that a list with a gap is waited for and not called a loss; that
+  by the second while it waits; that a list with a gap is waited for and not called a loss, and that a
+  gap which never closes stops no emergency and is answered once with `--lost`; that
   a write taken in part is finished by the same command. It does not show that the real store
   behaves so. Not known until a store is used: how long a read through the API stays behind
   (seen once, about a minute); whether a list through the API can be behind at all; whether a

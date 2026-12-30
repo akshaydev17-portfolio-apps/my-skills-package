@@ -362,6 +362,7 @@ export function formatEntry(entry) {
   for (const note of entry.withdrawn ?? []) lines.push(`    withdrawn note: ${note}`);
   for (const note of entry.restored ?? []) lines.push(`    note served again: ${note}`);
   for (const id of entry.lost ?? []) lines.push(`    went on without what ${id} wrote`);
+  for (const id of entry.unsure ?? []) lines.push(`    went on not knowing whether what ${id} wrote is in the store`);
   if (entry.reason) lines.push(`    reason: ${entry.reason}`);
   if (entry.word) lines.push(`    on the owner's word: "${entry.word}"`);
   if (entry.broken) lines.push(`    broken: "${entry.broken}"  seen: ${entry.seen}`);
@@ -468,7 +469,7 @@ export function rollbackSwitchOffs(state, then, shown = new Set()) {
  * report the owner is owed. `also`, given the finished entry, returns further `{ key, value }`
  * pairs for the same request. `withNotes: false` leaves the release notes unread and unwritten
  * (a recorded check changes nothing a page serves). A document the store does not show whole,
- * or that was read past a `--lost` entry, is written along whether or not it changes. The kind
+ * or that was read past a `--lost` entry or a gap in its copies, is written along whether or not it changes. The kind
  * `rewrite` is an entry that does that alone.
  */
 export async function writeEntry({ cf, docs, randomBytes, now }, { store, environment, kind, state, notes, record, declaration, changes = [], request, commit, nextRecord = null, logged = {}, owed = false, also = null, withNotes = true }) {
@@ -489,7 +490,8 @@ export async function writeEntry({ cf, docs, randomBytes, now }, { store, enviro
   written.push(...docs.owed().filter((doc) => !written.some((w) => w.key === doc.key)));
   const wrote = written.map((w) => w.key);
   const past = [...new Set(wrote.flatMap((key) => docs.pastOf(key)))];
-  Object.assign(entry, { wrote }, past.length > 0 ? { lost: past } : {});
+  const unsure = [...new Set(wrote.flatMap((key) => docs.unsureOf(key)))];
+  Object.assign(entry, { wrote }, past.length > 0 ? { lost: past } : {}, unsure.length > 0 ? { unsure } : {});
   try {
     await writeKeys(cf, store.id, [{ key: entryKey(id), value: entry }, ...written.flatMap((w) => docs.pairs(w.key, w.value, id))]);
   } catch (err) {

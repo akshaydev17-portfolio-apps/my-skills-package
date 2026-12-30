@@ -37,6 +37,9 @@
 //
 // A copy whose `<after>` is not in the list says that the list is behind. Which copies are the
 // newest is then not known: the tool lists again, and never calls a write lost from such a list.
+// A copy the store never took leaves such a gap for good. `--lost <the missing entry>` goes on
+// from the write the key carries, and an emergency goes on from it without being told to; the
+// next write marks the gap, and what may have been written before it, as gone past.
 //
 // A bulk write can be taken in part. The copy then holds a write that the key the Workers read
 // does not. A command that decides from a document writes it again whenever the store does not
@@ -76,7 +79,7 @@ export function describeKey(key) {
  * entry id to `{ after, name }`; `heads` the ids no copy was written from and no command went on
  * past, oldest id first. One head is the document as it was last written. Two are two writes
  * that did not see each other, unless there are `gaps`: ids a copy was written from that are not
- * among the copies, so the list is behind and an old copy can look like a head. `known` is the
+ * among the copies and that no command went on past, so the list is behind and an old copy can look like a head. `known` is the
  * writes, `{ id, after }`, known from elsewhere than the list; their copies may not be listed yet.
  */
 export function readChain(key, names, known = []) {
@@ -95,7 +98,7 @@ export function readChain(key, names, known = []) {
   return {
     copies,
     heads: [...copies.keys()].filter((id) => !built.has(id) && !past.has(id)).sort(),
-    gaps: [...built].filter((id) => id !== null && !copies.has(id)).sort(),
+    gaps: [...built].filter((id) => id !== null && !copies.has(id) && !past.has(id)).sort(),
   };
 }
 
@@ -122,7 +125,10 @@ export class LostWrite extends Error {
 
 /**
  * The documents of one store, for one command. `environment` is for messages; `lost` the entries
- * the caller gave with `--lost`; `sleep` waits; `warn` takes a line the operator must see.
+ * the caller gave with `--lost`; `ours` whether this is the store the command writes, the only
+ * one where it can answer for a lost write; `pastGaps` marks an emergency, which no gap in the
+ * copies stops; `sleep` waits; `warn` takes a line the operator must see. What the reads of one
+ * command wait for, they wait for together: SEEN_WAIT in all, not for each document.
  *
  *   read(key, { lenient })   the document, or null when the store has none. It remembers which
  *                            copy that was, so that `pairs` can say what the next is written from.
@@ -134,10 +140,10 @@ export class LostWrite extends Error {
  *   behind()                 `[{ key, id }]`: the keys that answered with an older write than the
  *                            newest one, which is that of entry `id`.
  */
-export function openStore(cf, storeId, { environment, lost = [], sleep, warn = () => {} }) {
+export function openStore(cf, storeId, { environment, lost = [], ours = true, pastGaps = false, sleep, warn = () => {} }) {
   const read = new Map();
+  let waited = 0;
   const env = environment === "preprod" ? "pre-prod" : "live";
-  const tries = Math.ceil(SEEN_WAIT.forMs / SEEN_WAIT.everyMs);
 
   async function readCopy(key, name) {
     for (let n = 0; ; n++) {
@@ -148,47 +154,51 @@ export function openStore(cf, storeId, { environment, lost = [], sleep, warn = (
     }
   }
 
-  /** The key and its chain, once the key carries an entry id and the list has no gap, or as they are after SEEN_WAIT. A key without an id is an older copy, or a write by an older version of the tool; only time tells them apart. */
+  /** The key and its chain, once the key carries an entry id and the list has no gap, or as they are once the reads have waited SEEN_WAIT. A key without an id is an older copy, or a write by an older version of the tool; only time tells them apart. */
   async function lookUp(key) {
     const told = new Set();
     const say = (what, line) => {
       if (!told.has(what)) warn(`${env}'s ${describeKey(key)}: ${line}`);
       told.add(what);
     };
-    for (let n = 0; ; n++) {
+    for (;;) {
       const fixed = await readKey(cf, storeId, key);
       const chain = readChain(key, await listKeys(cf, storeId, versionsOf(key)), stampOf(fixed));
       const unstamped = chain.copies.size > 0 && isObject(fixed) && !isId(fixed.entry);
-      if (n >= tries || (!unstamped && chain.gaps.length === 0)) return { fixed, ...chain };
-      if (unstamped) say("key", `the store's "${key}" carries no entry id, though this tool has written it since. Waiting up to ${SEEN_WAIT.forMs / 1000} seconds to tell an older copy from a write by an older version of the tool`);
-      else say("list", `the store's list of its copies is incomplete. Waiting up to ${SEEN_WAIT.forMs / 1000} seconds for the rest`);
+      if (waited >= SEEN_WAIT.forMs || (!unstamped && chain.gaps.length === 0)) return { fixed, ...chain };
+      if (unstamped) say("key", `the store's "${key}" carries no entry id, though this tool has written it since. Waiting up to ${(SEEN_WAIT.forMs - waited) / 1000} seconds to tell an older copy from a write by an older version of the tool`);
+      else say("list", `the store's list of its copies is incomplete. Waiting up to ${(SEEN_WAIT.forMs - waited) / 1000} seconds for the rest`);
+      waited += SEEN_WAIT.everyMs;
       await sleep(SEEN_WAIT.everyMs);
     }
   }
 
   async function readDoc(key, { lenient = false } = {}) {
     const { fixed, copies, heads, gaps } = await lookUp(key);
+    let unsure = [];
     const [stamped = null] = stampOf(fixed);
     if (copies.size === 0) {
-      read.set(key, { id: null, past: [], owed: false, behind: false });
+      read.set(key, { id: null, past: [], unsure: [], owed: false, behind: false });
       return fixed;
     }
-    if (heads.length === 0) throw new Error(`the copies of ${env}'s ${describeKey(key)} under "${versionsOf(key)}" name no newest one; they were changed outside this tool`);
-    // The store's own key says which write it holds, when that is one of the newest.
-    const served = stamped && heads.includes(stamped.id) ? stamped.id : heads.at(-1);
+    if (heads.length === 0 && !stamped) throw new Error(`the copies of ${env}'s ${describeKey(key)} under "${versionsOf(key)}" name no newest one; they were changed outside this tool`);
+    // The store's own key says which write it holds, when that is one of the newest or the newest is not known.
+    const served = stamped && (heads.includes(stamped.id) || gaps.length > 0 || heads.length === 0) ? stamped.id : heads.at(-1);
     // A command that only shows the document answers nothing; the release notes are worked out again at every write.
     const decides = !lenient || key === NOTES_KEY;
-    const kept = decides ? heads.filter((id) => !lost.includes(id)) : heads;
-    let head = kept[0];
+    const kept = decides && ours && heads.length > 1 ? heads.filter((id) => !lost.includes(id)) : heads;
+    let head = kept[0] ?? served;
     if (gaps.length > 0) {
-      const what = `the store's list of the copies of ${env}'s ${describeKey(key)} is incomplete: what log entry ${gaps.join(" and ")} wrote was built on and is not listed, so which copy is the newest is not known. A copy written a moment ago somewhere else can be late in the list; nothing is known to be lost`;
-      if (!lenient) throw new Error(`${what}. Nothing was written. Run the command again in a few minutes`);
-      warn(`${what}. This command goes by the store as it is`);
+      unsure = [...heads.filter((id) => id !== served), ...gaps];
+      const what = `the store's list of the copies of ${env}'s ${describeKey(key)} is incomplete: what log entry ${gaps.join(" and ")} wrote was built on and is not listed, so which copy is the newest is not known. The store's "${key}" holds what log entry ${served} wrote${unsure.length > gaps.length ? `; whether what ${unsure.filter((id) => !gaps.includes(id)).join(" and ")} wrote is in it is not known` : ""}`;
+      const told = gaps.every((id) => lost.includes(id));
+      if (!lenient && !pastGaps && !told) throw new Error(`${what}. A copy written a moment ago somewhere else can be late in the list; nothing is known to be lost. Nothing was written. Run the command again in a few minutes. If it says the same then, the store never took that copy: ${gaps.map((id) => `--lost ${id}`).join(" ")} goes on from what ${served} wrote`);
+      warn(`${what}. This command goes on from what the store's "${key}" holds${pastGaps ? ": an emergency does not stop for this" : ""}`);
       head = served;
-    } else if (kept.length !== 1) {
+    } else if (heads.length > 0 && kept.length !== 1) {
       const others = heads.filter((id) => id !== served);
       const what = `${env}'s ${describeKey(key)} (the store's "${key}") ${key === "state" || key === "release-notes" ? "were" : "was"} written ${heads.length === 2 ? "twice" : "more than twice"} from copies that did not show each other, so not every write is in ${key === "state" || key === "release-notes" ? "them" : "it"}. The store holds what log entry ${served} wrote. Not in it: what ${others.join(" and ")} wrote`;
-      if (kept.length === 0) throw new Error(`${what}. --lost names every one of them; name the ones to go on without`);
+      if (kept.length === 0 && !lenient) throw new Error(`${what}. --lost names every one of them; name the ones to go on without`);
       if (!lenient) {
         throw new LostWrite(`${what}. Read ${others.length > 1 ? "them" : "it"} below, then run the command that records again what still holds, with ${others.map((id) => `--lost ${id}`).join(" ")}: it goes on from the store as it is, and ${others.length > 1 ? "those entries are" : "that entry is"} not asked about again. Nothing was written`, { cf, storeId, lost: others });
       }
@@ -203,7 +213,9 @@ export function openStore(cf, storeId, { environment, lost = [], sleep, warn = (
     const value = foreign || !behind ? fixed : await readCopy(key, name);
     const past = gaps.length > 0 ? [] : heads.filter((id) => id !== head);
     const unlisted = name === null ? { key: versionKey(key, head, after), value } : null;
-    read.set(key, { id: head, value, past, behind, unlisted, owed: decides && gaps.length === 0 && (behind || past.length > 0 || unlisted !== null) });
+    // An unstamped key beside a copy of the notes may lack that copy's lines; they are worked out again, so writing them is safe.
+    const derived = foreign && key === NOTES_KEY;
+    read.set(key, { id: head, value, past, unsure, behind, unlisted, owed: decides && (behind || derived || past.length > 0 || unsure.length > 0 || unlisted !== null) });
     return value;
   }
 
@@ -215,7 +227,7 @@ export function openStore(cf, storeId, { environment, lost = [], sleep, warn = (
       { key, value: doc },
       { key: versionKey(key, id, from.id), value: doc },
       ...(from.unlisted ? [from.unlisted] : []),
-      ...from.past.map((gone) => ({ key: lostKey(key, gone, id), value: { version: 1, key, lost: gone, by: id } })),
+      ...[...from.past, ...from.unsure].map((gone) => ({ key: lostKey(key, gone, id), value: { version: 1, key, lost: gone, by: id } })),
     ];
   }
 
@@ -231,9 +243,12 @@ export function openStore(cf, storeId, { environment, lost = [], sleep, warn = (
       const from = read.get(key);
       const names = await listKeys(cf, storeId, versionsOf(key));
       const fixed = await readKey(cf, storeId, key);
-      const { copies, heads, gaps } = readChain(key, names, [{ id, after: from.id }, ...stampOf(fixed)]);
+      const chain = readChain(key, names, [{ id, after: from.id }, ...stampOf(fixed)]);
+      const { copies } = chain;
+      const passed = [...from.past, ...from.unsure];
+      const [heads, gaps] = [chain.heads, chain.gaps].map((ids) => ids.filter((other) => !passed.includes(other)));
       missing.push(...gaps.map((gap) => `${versionsOf(key)}${gap}`));
-      if (gaps.length === 0) for (const head of heads) if (!from.past.includes(head) && !descends(copies, head, id)) others.add(head);
+      if (gaps.length === 0) for (const head of heads) if (!descends(copies, head, id)) others.add(head);
       // A later write made from this one shows it as well as the key does.
       if (names.some((name) => name.endsWith(`~${id}`) && !name.endsWith(`~lost~${id}`))) continue;
       if (copies.get(id).name === null) missing.push(`${versionsOf(key)}${id}`);
@@ -256,5 +271,7 @@ export function openStore(cf, storeId, { environment, lost = [], sleep, warn = (
     read: readDoc, pairs, confirm, owed, behind,
     /** The entries whose write to `key` this command goes on without. */
     pastOf: (key) => read.get(key)?.past ?? [],
+    /** The entries of which this command does not know whether their write to `key` is in it: a gap in the copies, and what may have been written before it. */
+    unsureOf: (key) => read.get(key)?.unsure ?? [],
   };
 }

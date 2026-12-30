@@ -555,9 +555,27 @@ const PARTLY = [
   }, "state", LIVE_STORE,
     (w) => run(w, ["rollback", "--env", "production", "--to", SHA_A, ...BROKEN, "--by", "first-mate", "--apply"]),
     (w) => assert.deepEqual(onNames(w, LIVE_STORE), [])],
+  ["flags on, on a store v8 wrote", async () => {
+    const w = flagsWorld();
+    await ok(flags(w, "preprod", "on", named(["mp-attendance"])));
+    asWrittenBefore(w, PREPROD_STORE);
+    return w;
+  }, "release-notes", PREPROD_STORE,
+    (w) => flags(w, "preprod", "on", named(["bill-search"])),
+    (w) => assert.deepEqual(stored(w, PREPROD_STORE, "release-notes").entries.map((e) => e.flag).sort(), ["bill-search", "mp-attendance"]),
+    "\"release-notes\" was last written by an older version of the tool"],
+  ["flags withdraw-note, on a store v8 wrote", async () => {
+    const w = flagsWorld();
+    await ok(flags(w, "preprod", "release", ["--sha", SHA_B, "--note", PAGE]));
+    asWrittenBefore(w, PREPROD_STORE);
+    return w;
+  }, "release-notes", PREPROD_STORE,
+    (w) => flags(w, "preprod", "withdraw-note", ["--note", PAGE, "--reason", "it was wrong"]),
+    (w) => assert.deepEqual(stored(w, PREPROD_STORE, "release-notes").entries, []),
+    "\"release-notes\" was last written by an older version of the tool"],
 ];
 
-for (const [name, world, key, store, command, holds] of PARTLY) {
+for (const [name, world, key, store, command, holds, says = `the store's "${key}" does not hold the newest write`] of PARTLY) {
   test(`${name}, when the store took the write but for "${key}": the views say the key is older, and the same command run again writes it`, async () => {
     const w = await world();
     const env = store === LIVE_STORE ? "production" : "preprod";
@@ -569,7 +587,7 @@ for (const [name, world, key, store, command, holds] of PARTLY) {
     delayed(w);
 
     const shown = await ok(run(w, ["flags", key === "state" ? "status" : "notes", "--env", env]));
-    assert.match(shown.out, new RegExp(`^! the store's "${key}" does not hold the newest write`, "m"));
+    assert.match(shown.out, new RegExp(`^! .*${says}`, "m"));
 
     const again = await ok(command(w));
     holds(w, again);
@@ -590,6 +608,131 @@ test("a copy the store did not take is written with the next write, so the list 
   assert.match(again.out, /nothing to change, but "state" must be written again/);
   assert.deepEqual(stored(world, PREPROD_STORE, versionKey("state", id, doc.after)), doc);
   await ok(flags(world, "preprod", "on", named(["bill-search"])));
+});
+
+// --- a copy the store never takes ---------------------------------------------------------------
+
+/** Runs `command` twice while the store refuses the copy of `key` that the first run makes, both times. Returns that entry's id, the gap. */
+async function refusedTwice(world, store, key, command) {
+  const listed = Object.keys(world.site.kv.values[store]);
+  // The name of the copy is not known before the run: whatever new copy of the key comes first is refused, and refused again.
+  let name = null;
+  Object.defineProperty(world.site, "kvUnsuccessful", { configurable: true, value: { includes(asked) {
+    if (name === null && asked.startsWith(versionsOf(key)) && !listed.includes(asked)) name = asked;
+    return asked === name;
+  } } });
+  for (const _ of [1, 2]) assert.match((await command(world)).out, /the store did not take "versions\//);
+  delete world.site.kvUnsuccessful;
+  return name.slice(versionsOf(key).length).split("~")[0];
+}
+
+const WENT_ON = (id) => new RegExp(`went on not knowing whether what ${id} wrote is in the store`);
+const INCOMPLETE = /list of the copies of .* is incomplete/;
+
+test("switch states whose copy was refused twice: an emergency switch-off goes on after one wait, says so and records it, and no command meets the gap again", async () => {
+  const world = flagsWorld();
+  await ok(flags(world, "production", "on", [...named(["bill-search", "mp-attendance"]), ...WORD]));
+  const gap = await refusedTwice(world, LIVE_STORE, "state", (w) => flags(w, "production", "off", [...named(["bill-search"]), ...BROKEN]));
+
+  const refused = await flags(world, "production", "off", [...named(["mp-attendance"]), ...WORD]);
+  assert.equal(refused.code, 1, refused.out);
+  assert.match(refused.out, INCOMPLETE);
+  assert.match(refused.out, new RegExp(`--lost ${gap} goes on from what`));
+  assert.deepEqual(kvWrites(refused), []);
+
+  const off = await ok(flags(world, "production", "off", [...named(["mp-attendance"]), ...BROKEN]));
+  assert.equal(off.slept, SEEN_WAIT.forMs);
+  assert.match(off.out, /^! .*is incomplete.*an emergency does not stop for this$/m);
+  assert.match(off.out, WENT_ON(gap));
+  assert.ok(lastEntry(world, LIVE_STORE).unsure.includes(gap));
+  assert.deepEqual(onNames(world, LIVE_STORE), []);
+  const next = await ok(flags(world, "production", "on", [...named(["mp-attendance"]), ...WORD]));
+  assert.equal(next.slept, 0);
+  assert.doesNotMatch(next.out, /^!/m);
+});
+
+test("switch states whose copy was refused twice: any other command goes on with --lost, once", async () => {
+  const world = flagsWorld();
+  await ok(flags(world, "preprod", "on", named(["bill-search"])));
+  const gap = await refusedTwice(world, PREPROD_STORE, "state", (w) => flags(w, "preprod", "on", named(["mp-attendance"])));
+  assert.equal((await flags(world, "preprod", "on", named(["mp-attendance-chart"]))).code, 1);
+  const answered = await ok(flags(world, "preprod", "on", [...named(["mp-attendance-chart"]), "--lost", gap]));
+  assert.match(answered.out, WENT_ON(gap));
+  assert.deepEqual(onNames(world, PREPROD_STORE), ["bill-search", "mp-attendance", "mp-attendance-chart"]);
+  const next = await ok(flags(world, "preprod", "off", named(["bill-search"])));
+  assert.equal(next.slept, 0);
+  assert.doesNotMatch(next.out, /^!/m);
+});
+
+test("rollback --broken on switch states and a record whose copies were refused twice: it switches off and records", async () => {
+  for (const key of ["state", "releases"]) {
+    const world = flagsWorld();
+    await ok(flags(world, "production", "release", ["--sha", SHA_A, ...WORD, "--note", "a"]));
+    world.site.workers.demo = worker([workerVersion("v-b", SHA_B, 2), ...world.site.workers.demo.versions]);
+    await ok(flags(world, "production", "release", ["--sha", SHA_B, ...WORD, "--note", "b"]));
+    const gap = await refusedTwice(world, LIVE_STORE, key, (w) => flags(w, "production", "release", ["--sha", SHA_B, ...WORD, "--note", "c", "--flag", "bill-search"]));
+    const r = await ok(run(world, ["rollback", "--env", "production", "--to", SHA_A, ...BROKEN, "--by", "first-mate", "--apply"]));
+    assert.match(r.out, WENT_ON(gap));
+    assert.deepEqual(onNames(world, LIVE_STORE), []);
+    assert.equal(stored(world, LIVE_STORE, "releases").live, SHA_A);
+  }
+});
+
+test("a release record whose copy was refused twice: the gate goes on with --lost and writes nothing; a command that writes records the answer, and the gate then passes by itself", async () => {
+  const world = flagsWorld();
+  world.local.github.onBranch.push(SHA_B);
+  world.local.github.deployments.push({ id: 7, sha: SHA_B, environment: "preprod", created_at: "2026-12-28T10:00:00Z", statuses: ["success", "in_progress"] });
+  await ok(flags(world, "preprod", "before-notes", notes([LINES[0]])));
+  const release = (w, extra = []) => flags(w, "preprod", "release", ["--sha", SHA_B, "--version", "v1.0.0", "--note", PAGE, ...extra]);
+  const gap = await refusedTwice(world, PREPROD_STORE, "releases", (w) => release(w));
+  const gate = (extra = []) => run(world, ["release-gate", "--sha", SHA_B, "--version", "v1.0.0", ...extra]);
+  const refused = await gate();
+  assert.equal(refused.code, 1, refused.out);
+  assert.match(refused.out, new RegExp(`--lost ${gap}`));
+  assert.deepEqual(kvWrites(await ok(gate(["--lost", gap]))), []);
+
+  assert.equal((await release(world)).code, 1);
+  assert.match((await ok(flags(world, "preprod", "before-notes", [...notes([LINES[0]]), "--lost", gap]))).out, WENT_ON(gap));
+  const record = stored(world, PREPROD_STORE, "releases");
+  assert.deepEqual([record.before.map((n) => n.note), record.releases[0].version], [[LINES[0]], "v1.0.0"]);
+  assert.equal((await ok(gate())).slept, 0);
+  assert.equal((await ok(release(world))).slept, 0);
+});
+
+test("--lost on the gate does not go past a write that was lost", async () => {
+  const world = flagsWorld();
+  const [lost] = await twoPlaces(world, "preprod",
+    (w, cut) => flags(w, "preprod", "before-notes", notes(LINES), cut),
+    (w) => flags(w, "preprod", "release", ["--sha", SHA_B, "--version", "v1.0.0", "--note", PAGE]));
+  const gate = await run(world, ["release-gate", "--sha", SHA_B, "--version", "v1.0.0", "--lost", lost.id]);
+  assert.equal(gate.code, 1);
+  assert.match(gate.out, /did not show each other/);
+});
+
+test("release notes whose copy was refused twice stop nothing: the next write works them out, records the gap and is confirmed", async () => {
+  const world = flagsWorld();
+  await ok(flags(world, "preprod", "on", named(["bill-search"])));
+  const gap = await refusedTwice(world, PREPROD_STORE, "release-notes", (w) => flags(w, "preprod", "on", named(["mp-attendance"])));
+  const r = await ok(flags(world, "preprod", "on", named(["mp-attendance-chart"])));
+  assert.match(r.out, INCOMPLETE);
+  assert.match(r.out, WENT_ON(gap));
+  assert.deepEqual(stored(world, PREPROD_STORE, "release-notes").entries.map((e) => e.flag).sort(), ["bill-search", "mp-attendance", "mp-attendance-chart"]);
+  const next = await ok(flags(world, "preprod", "off", named(["bill-search"])));
+  assert.equal(next.slept, 0);
+  assert.doesNotMatch(next.out, /^!/m);
+});
+
+test("three documents an older version wrote over: an emergency switch-off waits once for all of them", async () => {
+  const world = flagsWorld();
+  await ok(flags(world, "production", "release", ["--sha", SHA_A, ...WORD, "--note", PAGE, "--flag", "bill-search"]));
+  const values = world.site.kv.values[LIVE_STORE];
+  for (const key of ["state", "releases", "release-notes"]) {
+    const { entry: _entry, after: _after, ...doc } = JSON.parse(values[key]);
+    values[key] = JSON.stringify(doc);
+  }
+  const r = await ok(flags(world, "production", "off", [...named(["bill-search"]), ...BROKEN]));
+  assert.equal(r.slept, SEEN_WAIT.forMs);
+  assert.deepEqual(onNames(world, LIVE_STORE), []);
 });
 
 // --- --lost, when nothing else changes ----------------------------------------------------------
@@ -667,7 +810,8 @@ test("a list that stays behind is called incomplete, never a lost write", async 
   const gate = await run(world, ["release-gate", "--sha", SHA_B, "--version", "v1.0.0"]);
   assert.equal(gate.code, 1, gate.out);
   assert.match(gate.out, /the store's list of the copies of pre-prod's release record is incomplete.*nothing is known to be lost.*Run the command again in a few minutes/);
-  assert.doesNotMatch(gate.out, /did not show each other|--lost/);
+  assert.doesNotMatch(gate.out, /did not show each other/);
+  assert.match(gate.out, new RegExp(`--lost ${logEntries(world, PREPROD_STORE)[1].id} goes on from`));
   const shown = await servedNotes(world, "preprod");
   assert.match(shown.out, /^! the store's list of the copies of pre-prod's release record is incomplete/m);
   assert.doesNotMatch(shown.out, /did not show each other|--lost/);
