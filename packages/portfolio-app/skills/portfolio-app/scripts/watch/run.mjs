@@ -2,7 +2,7 @@
 // be made is itself mailed, and the others still run.
 
 import { LOG_LAG, READ_BACK, DAILY_HOUR, DATA_ENVIRONMENT, addressRanges, backupMails, leakFindings, leakMails, renewalMails } from "./checks.mjs";
-import { KEY_PREFIX } from "../lib/audit-read.mjs";
+import { KEY_PREFIX, readLog } from "../lib/audit-read.mjs";
 import { bucketNames, environmentJobs, runnerRanges } from "./sources.mjs";
 import { listAccountTokens, withoutAccount } from "../lib/cloudflare.mjs";
 
@@ -42,7 +42,7 @@ export async function run(settings, deps) {
     const before = now - LOG_LAG;
     const since = before - READ_BACK;
     const iso = (ms) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, "Z");
-    const records = await deps.listAuditLogs(cf, { since: iso(since), before: iso(before) });
+    const { log, judged: records } = await readLog(deps.listAuditLogs, cf, { since: iso(since), before: iso(before) });
     // A key deleted since its call is no longer listed; its records may still name it.
     for (const { actor } of records) {
       const { id, name } = actor?.token ?? {};
@@ -65,7 +65,7 @@ export async function run(settings, deps) {
       }
     }
     const fromGitHub = addressRanges(await runnerRanges(fetch, githubToken));
-    return leakMails({ findings: leakFindings({ records, keys, jobs, fromGitHub, allowed: deps.allowed }), keys, owner });
+    return leakMails({ findings: leakFindings({ records, log, keys, jobs, fromGitHub, allowed: deps.allowed }), keys, owner });
   });
 
   if (new Date(now).getUTCHours() === DAILY_HOUR) {
@@ -85,7 +85,15 @@ export async function run(settings, deps) {
       data: { heading: "The key watch is broken", summary: "Until this is fixed, do not read silence as safety.", lines: failures },
     });
   }
-  for (const mail of mails) await deliver(mail);
-  if (failures.length > 0) throw new Error(`key watch: ${failures.join("; ")}`);
+  const unsent = [];
+  for (const mail of mails) {
+    try {
+      await deliver(mail);
+    } catch (err) {
+      unsent.push(`sending "${mail.subject}": ${withoutAccount(err.message)}`);
+    }
+  }
+  const problems = [...failures, ...unsent];
+  if (problems.length > 0) throw new Error(`key watch: ${problems.join("; ")}`);
   return mails;
 }

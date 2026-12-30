@@ -69,13 +69,13 @@ const shortPath = (path) => path.replace(/^\/accounts\/[^/]+/, "").replace(/[0-9
 /**
  * The calls watched keys made that no real run accounts for.
  *
- * `records` are audit records as Cloudflare sends them (the key is `actor.token.id`; its name
- * is often absent). `keys` maps a token id to `{ name, environment, repos, d1 }`. `jobs` are
+ * `records` are the audit records to judge, as Cloudflare sends them (the key is `actor.token.id`;
+ * its name is often absent); a roll that excuses a verify is looked for in `log`. `keys` maps a token id to `{ name, environment, repos, d1 }`. `jobs` are
  * `{ repo, environment, start, end }` in milliseconds. `fromGitHub(address)` says whether an
  * address is one of GitHub's runners'. `allowed(name, method, path, options)` is audit-read's
  * `withinRule`.
  */
-export function leakFindings({ records, keys, jobs, fromGitHub, allowed }) {
+export function leakFindings({ records, log = records, keys, jobs, fromGitHub, allowed }) {
   const d1Keys = [...keys.values()].filter((k) => k.d1).map((k) => k.name);
   const calls = records
     .map((r) => ({
@@ -100,7 +100,7 @@ export function leakFindings({ records, keys, jobs, fromGitHub, allowed }) {
       for (const c of list) {
         const verify = c.method === "GET" && /\/tokens\/verify$/.test(c.path);
         // The one exception to the job rule, shared with `audit-read`: `keys renew` verifying what it rolled.
-        if (verify && verifiesOwnRoll(c.record, records)) continue;
+        if (verify && verifiesOwnRoll(c.record, log)) continue;
         const open = during(c);
         if (open.length === 0) {
           flag(c, verify ? "a check of the key, with no run and no renewal to explain it." : `no ${key.environment} job was running at that time.`);

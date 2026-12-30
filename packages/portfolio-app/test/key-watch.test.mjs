@@ -213,7 +213,7 @@ test("GitHub: the jobs of an environment, both attempts of a re-run, old deploym
 });
 
 /** One whole run against stand-ins, at `hour` UTC. */
-async function oneRun(hour, { records = [], fail, tokens = [
+async function oneRun(hour, { records = [], fail, refuse, tokens = [
   { id: APP_ID, name: "preprod-one", expires_on: "2027-01-04T00:00:00Z" },
   { id: "b".repeat(32), name: "backup-watch" },
 ] } = {}) {
@@ -230,7 +230,10 @@ async function oneRun(hour, { records = [], fail, tokens = [
   const settings = { githubOwner: "o", keys: { "preprod-one": { repos: ["one"], environment: "preprod" } }, stores: ["s-flags"] };
   const done = run(settings, {
     cf: { fetch, token: "t", accountId: "acct" }, fetch, now: at(`2026-12-30T${String(hour).padStart(2, "0")}:30:00Z`),
-    githubToken: "g", backupToken: "b", allowed, deliver: async (mail) => sent.push(mail),
+    githubToken: "g", backupToken: "b", allowed, deliver: async (mail) => {
+      if (mail.subject === refuse) throw new Error("refused");
+      sent.push(mail);
+    },
     listAuditLogs: async (_cf, asked) => { window = asked; if (fail) throw new Error(fail); return records; },
   });
   return { done, sent, calls, window: () => window };
@@ -239,7 +242,7 @@ async function oneRun(hour, { records = [], fail, tokens = [
 test("a run reads back 8 hours up to 30 minutes ago, checks renewal and backups once a day, and only reads", async () => {
   const night = await oneRun(9);
   await night.done;
-  assert.deepEqual(night.window(), { since: "2026-12-30T01:00:00Z", before: "2026-12-30T09:00:00Z" });
+  assert.deepEqual(night.window(), { since: "2026-12-30T00:45:00Z", before: "2026-12-30T09:00:00Z" });
   assert.deepEqual(night.sent, []);
   assert.ok(night.calls.every((m) => m === "GET"));
 
@@ -253,6 +256,23 @@ test("a check that cannot be made is mailed, the others still run, and the run f
   await assert.rejects(broken.done, /the leak check/);
   assert.deepEqual(broken.sent.map((m) => m.subject), ["Yearly key renewal is due in 5 days", "The key watch is broken"]);
   assert.ok(!JSON.stringify(broken.sent).includes("f".repeat(32)), "no account id in a mail");
+});
+
+test("a roll just before the window excuses its verify, and no call before the window is judged", async () => {
+  const { done, sent } = await oneRun(9, { records: [
+    roll(APP_ID, "2026-12-30T00:59:58Z", OTHER),
+    verify(APP_ID, "2026-12-30T01:00:03Z", { ip: OTHER }),
+    record(APP_ID, "2026-12-30T00:50:00Z", { ip: OTHER }),
+  ] });
+  await done;
+  assert.deepEqual(sent, []);
+});
+
+test("a mail that cannot be sent does not stop the others, and the run fails", async () => {
+  const stray = record(APP_ID, "2026-12-30T04:00:00Z", { ip: OTHER });
+  const { done, sent } = await oneRun(DAILY_HOUR, { records: [stray], refuse: "ALERT: preprod-one used outside a real run" });
+  await assert.rejects(done, /sending "ALERT: preprod-one used outside a real run": refused/);
+  assert.deepEqual(sent.map((m) => m.template), ["renew"]);
 });
 
 test("a key deleted since its call is still reported by the record's name; a call with no token id, or no key to check, is mailed", async () => {

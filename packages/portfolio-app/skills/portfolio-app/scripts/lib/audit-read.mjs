@@ -59,6 +59,18 @@ export function verifiesOwnRoll(record, records) {
   });
 }
 
+/**
+ * The log from `since` to `before` (RFC 3339): `judged` is its records from `since` on, and `log`
+ * also holds those of the 15 minutes before, so a roll there still accounts for its verify.
+ * `list` is `listAuditLogs`.
+ */
+export async function readLog(list, cf, { since, before }) {
+  const from = Date.parse(since);
+  const earlier = new Date(from - ROLL_VERIFY_WINDOW).toISOString().replace(/\.\d{3}Z$/, "Z");
+  const log = await list(cf, { since: earlier, before });
+  return { log, judged: log.filter((r) => !(Date.parse(r.action?.time) < from)) };
+}
+
 const hidden = (path) => path.replace(/^\/accounts\/[^/]+/, "/accounts/<account>");
 
 /**
@@ -78,12 +90,12 @@ export async function auditRead(cf, { since, before, d1Keys = [] }) {
     throw new Error(`${err.message}. audit-read matches calls by token id and needs the account's token list: run it with a read-only token that has Account API Tokens Read and Audit Logs Read, in CLOUDFLARE_API_TOKEN`);
   }
   const names = new Map(tokens.map((t) => [t.id, t.name]));
-  const records = await listAuditLogs(cf, { since, before });
+  const { log, judged } = await readLog(listAuditLogs, cf, { since, before });
   const keys = {};
   let unidentified = 0;
   let unlisted = 0;
   const findings = new Map();
-  for (const record of records) {
+  for (const record of judged) {
     const id = record.actor?.token?.id;
     if (!id) {
       if (record.actor?.context === "api_token") unidentified += 1;
@@ -98,7 +110,7 @@ export async function auditRead(cf, { since, before, d1Keys = [] }) {
     keys[key] = (keys[key] ?? 0) + 1;
     const method = String(record.raw?.method ?? "").toUpperCase();
     const path = logPath(record.raw?.uri);
-    if (withinRule(key, method, path, { d1Keys }) || verifiesOwnRoll(record, records)) continue;
+    if (withinRule(key, method, path, { d1Keys }) || verifiesOwnRoll(record, log)) continue;
     const found = { key, method, path: hidden(path), status: record.raw?.status_code ?? null, ip: record.actor.ip_address ?? null };
     const same = JSON.stringify(found);
     const time = record.action?.time ?? null;
@@ -111,7 +123,7 @@ export async function auditRead(cf, { since, before, d1Keys = [] }) {
     }
   }
   const known = [...names.values()].filter((name) => name?.startsWith(KEY_PREFIX)).length;
-  return { ok: findings.size === 0 && unidentified === 0 && known > 0, total: records.length, keys, unidentified, unlisted, known, findings: [...findings.values()] };
+  return { ok: findings.size === 0 && unidentified === 0 && known > 0, total: judged.length, keys, unidentified, unlisted, known, findings: [...findings.values()] };
 }
 
 export function formatAuditRead({ ok, total, keys, unidentified, unlisted, known, findings }, { since, before }) {

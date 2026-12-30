@@ -2681,8 +2681,9 @@ snapshots stay in the bucket, and the watch says nothing more about it.
 
 ### What the leak check accepts
 
-It reads 8 hours of the account's audit log, ending 30 minutes before the run, so each
-record is read twice and a finding can be mailed twice. A call by a `preprod-` key is accepted
+It judges 8 hours of the account's audit log, ending 30 minutes before the run, so each
+record is judged twice and a finding can be mailed twice. It also reads the 15 minutes before
+those 8 hours, only to find a roll that accounts for a verify. A call by a `preprod-` key is accepted
 only if it was made while a job of that key's GitHub environment ran in one of its repos, from
 an address in GitHub's published Actions ranges, from one address for each job, and is a call
 `audit-read`'s rule allows. A `tokens/verify` is accepted inside such a job, or within 15
