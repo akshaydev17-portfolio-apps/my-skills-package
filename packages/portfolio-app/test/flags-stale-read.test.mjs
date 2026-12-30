@@ -18,7 +18,6 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { main } from "../skills/portfolio-app/scripts/portfolio-app.mjs";
 import { SEEN_WAIT, lostKey, openStore, readChain, versionKey, versionsOf } from "../skills/portfolio-app/scripts/lib/flags-docs.mjs";
-import { missingFrom } from "../skills/portfolio-app/scripts/lib/release-record.mjs";
 import { ACCOUNT, DEPLOY_TOKEN } from "./helpers.mjs";
 import { SHA_A, SHA_B, worker, workerVersion } from "./preprod-helpers.mjs";
 import { DECLARED, LIVE_STORE, PREPROD_STORE, REPO, asWrittenBefore, cli, cloneOf, delayed, flagsFetch, flagsJson, flagsWorld, isWrite, logEntries, seedCheck, stored, wait, writeConfig } from "./flags-helpers.mjs";
@@ -250,7 +249,7 @@ for (const [name, { world = flagsWorld, first, second, holds }] of AFTER_ANOTHER
     wait(w, 4 * SECONDS);
     const r = await ok(second(w));
     holds(w, r);
-    assert.doesNotMatch(r.out, /did not show each other|does not hold what its log does/, "nothing was lost, so nothing is refused or warned of");
+    assert.doesNotMatch(r.out, /did not show each other/, "nothing was lost, so nothing is refused or warned of");
   });
 }
 
@@ -339,15 +338,21 @@ test("a command run again after a refusal, and after a write it did not see, wri
   await ok(flags(world, "preprod", "release", ["--sha", SHA_B, "--note", PAGE]));
   assert.deepEqual(stored(world, PREPROD_STORE, "releases").releases.map((r) => r.sha), [SHA_B]);
 
-  // Written, not seen, run again at once: the lines are there already, and nothing is written twice.
+  // Written, not seen, run again at once: the lines are there already, and none is recorded twice.
+  // The key still answers without them, so it is written again and seen before the command is done.
   await cutOff(flags(world, "preprod", "before-notes", notes(LINES), { cutOff: true }));
   const again = await ok(flags(world, "preprod", "before-notes", notes(LINES)));
-  assert.match(again.out, /= already recorded: Every state's bills are listed\.\n.*\nnothing to record; nothing was written$/);
-  assert.deepEqual(kvWrites(again), []);
+  assert.match(again.out, /= already recorded: Every state's bills are listed\.\n.*\nnothing to record, but .*"releases".* must be written again/);
+  assert.match(again.out, /done$/);
+  assert.equal(lastEntry(world, PREPROD_STORE).kind, "rewrite");
+  const third = await ok(flags(world, "preprod", "before-notes", notes(LINES)));
+  assert.match(third.out, /nothing to record; nothing was written$/);
+  assert.deepEqual(kvWrites(third), []);
   const flip = await cutOff(flags(world, "preprod", "on", named(["bill-search"]), { cutOff: true }));
   assert.equal(kvWrites(flip).length, 1);
   const flipAgain = await ok(flags(world, "preprod", "on", named(["bill-search"])));
-  assert.match(flipAgain.out, /= bill-search: already on\nnothing to change; nothing was written$/);
+  assert.match(flipAgain.out, /= bill-search: already on\nnothing to change, but "state", "release-notes" must be written again/);
+  assert.match(flipAgain.out, /done$/);
   assert.deepEqual(stored(world, PREPROD_STORE, "releases").before.map((n) => n.note), LINES);
 });
 
@@ -361,6 +366,8 @@ test("a command run again after a refusal, and after a write it did not see, wri
  * prevent. It is found afterwards, from the names. Returns the two log entries.
  */
 async function twoPlaces(world, env, first, second) {
+  // What the world was set up with is old: it is listed everywhere.
+  delete world.site.kv.made;
   delayed(world, { listElsewhere: 120 * SECONDS });
   world.site.kv.at = "there";
   await ok(run(world, ["flags", "notes", "--env", env]));
@@ -368,7 +375,8 @@ async function twoPlaces(world, env, first, second) {
   await cutOff(first(world, { cutOff: true }));
   wait(world, 4 * SECONDS);
   world.site.kv.at = "there";
-  await ok(second(world));
+  // Whether the second sees the first while it waits is another test's: here it has to have written.
+  assert.equal(kvWrites(await second(world)).length, 1);
   wait(world, 120 * SECONDS);
   return logEntries(world, env === "production" ? LIVE_STORE : PREPROD_STORE).slice(-2);
 }
@@ -483,7 +491,9 @@ test("release notes written twice from copies that did not show each other stop 
   world.site.kv.at = "here";
   await cutOff(flags(world, "preprod", "on", named(["bill-search"]), { cutOff: true }));
   world.site.kv.at = "there";
-  await ok(flags(world, "preprod", "on", named(["mp-attendance"])));
+  const second = await flags(world, "preprod", "on", named(["mp-attendance"]));
+  assert.equal(second.code, 1, second.out);
+  assert.match(second.out, /did not see each other.*Run the same command again: it works the release notes out again from both/, "the second finds the other while it waits, and says so");
   wait(world, 120 * SECONDS);
   const doc = stored(world, PREPROD_STORE, "release-notes");
   assert.deepEqual(doc.entries.map((e) => e.flag).sort(), ["bill-search", "mp-attendance"], "the notes are worked out from the states, so both lines are there");
@@ -496,59 +506,177 @@ test("release notes written twice from copies that did not show each other stop 
   assert.doesNotMatch((await ok(flags(world, "preprod", "off", named(["mp-attendance-chart"])))).out, /^!/m);
 });
 
-// --- a store written before the tool kept copies -----------------------------------------------
+// --- a write the store took in part --------------------------------------------------------------
 
-/** Pre-prod's store as the v8.0.0 tool left the Election Atlas's on 2026-12-29: the log holds both entries, the record lost the lines. */
-async function asOnThatDay() {
+const PARTLY = [
+  ["flags off --broken", async () => {
+    const w = flagsWorld();
+    await ok(flags(w, "production", "on", [...named(["bill-search"]), ...WORD]));
+    return w;
+  }, "state", LIVE_STORE,
+    (w) => flags(w, "production", "off", [...named(["bill-search"]), ...BROKEN]),
+    (w, r) => {
+      assert.deepEqual(onNames(w, LIVE_STORE), []);
+      assert.match(r.out, /AFTER-REPORT[^]*1\. Switched off at .*: bill-search\n/, "the report, which the first run never printed");
+    }],
+  ["flags on", () => flagsWorld(), "release-notes", PREPROD_STORE,
+    (w) => flags(w, "preprod", "on", named(["bill-search"])),
+    (w) => assert.deepEqual(stored(w, PREPROD_STORE, "release-notes").entries.map((e) => e.flag), ["bill-search"])],
+  ["flags before-notes", () => flagsWorld(), "releases", PREPROD_STORE,
+    (w) => flags(w, "preprod", "before-notes", notes(LINES)),
+    (w) => assert.deepEqual(stored(w, PREPROD_STORE, "releases").before.map((n) => n.note), LINES)],
+  ["flags release", () => flagsWorld(), "release-notes", PREPROD_STORE,
+    (w) => flags(w, "preprod", "release", ["--sha", SHA_B, "--version", "v1.0.0", "--note", PAGE]),
+    (w) => assert.deepEqual(stored(w, PREPROD_STORE, "release-notes").entries.map((e) => e.note), [PAGE])],
+  ["flags withdraw-note", async () => {
+    const w = flagsWorld();
+    await ok(flags(w, "preprod", "release", ["--sha", SHA_B, "--note", PAGE]));
+    return w;
+  }, "release-notes", PREPROD_STORE,
+    (w) => flags(w, "preprod", "withdraw-note", ["--note", PAGE, "--reason", "it was wrong"]),
+    (w) => assert.deepEqual(stored(w, PREPROD_STORE, "release-notes").entries, [])],
+  ["flags rolled-back", async () => {
+    const w = flagsWorld();
+    runs(w, "preprod", SHA_A);
+    await ok(flags(w, "preprod", "release", ["--sha", SHA_A, "--note", "a"]));
+    runs(w, "preprod", SHA_B);
+    await ok(flags(w, "preprod", "release", ["--sha", SHA_B, "--note", "b"]));
+    runs(w, "preprod", SHA_A);
+    return w;
+  }, "release-notes", PREPROD_STORE,
+    (w) => flags(w, "preprod", "rolled-back", ["--to", SHA_A]),
+    (w) => assert.deepEqual(stored(w, PREPROD_STORE, "release-notes").entries.map((e) => e.note), ["a"])],
+  ["rollback --broken", async () => {
+    const w = flagsWorld();
+    await ok(flags(w, "production", "release", ["--sha", SHA_A, ...WORD, "--note", "a"]));
+    w.site.workers.demo = worker([workerVersion("v-b", SHA_B, 2), ...w.site.workers.demo.versions]);
+    await ok(flags(w, "production", "release", ["--sha", SHA_B, ...WORD, "--note", "b", "--flag", "bill-search"]));
+    return w;
+  }, "state", LIVE_STORE,
+    (w) => run(w, ["rollback", "--env", "production", "--to", SHA_A, ...BROKEN, "--by", "first-mate", "--apply"]),
+    (w) => assert.deepEqual(onNames(w, LIVE_STORE), [])],
+];
+
+for (const [name, world, key, store, command, holds] of PARTLY) {
+  test(`${name}, when the store took the write but for "${key}": the views say the key is older, and the same command run again writes it`, async () => {
+    const w = await world();
+    const env = store === LIVE_STORE ? "production" : "preprod";
+    w.site.kvUnsuccessful = [key];
+    const refused = await command(w);
+    assert.equal(refused.code, 1, refused.out);
+    assert.match(refused.out, new RegExp(`the store did not take "${key}"`));
+    delete w.site.kvUnsuccessful;
+    delayed(w);
+
+    const shown = await ok(run(w, ["flags", key === "state" ? "status" : "notes", "--env", env]));
+    assert.match(shown.out, new RegExp(`^! the store's "${key}" does not hold the newest write`, "m"));
+
+    const again = await ok(command(w));
+    holds(w, again);
+    assert.equal(stored(w, store, key).entry, lastEntry(w, store).id, "the key holds the newest write");
+    wait(w, 60 * SECONDS);
+    assert.doesNotMatch((await ok(run(w, ["flags", key === "state" ? "status" : "notes", "--env", env]))).out, /does not hold the newest write/);
+  });
+}
+
+test("a copy the store did not take is written with the next write, so the list has no gap", async () => {
+  const world = flagsWorld();
+  await ok(flags(world, "preprod", "on", named(["mp-attendance"])));
+  const id = "2027-01-20T12:00:00Z-000000ff";
+  const values = world.site.kv.values[PREPROD_STORE];
+  const doc = { ...stored(world, PREPROD_STORE, "state"), after: stored(world, PREPROD_STORE, "state").entry, entry: id };
+  values.state = JSON.stringify(doc);
+  const again = await ok(flags(world, "preprod", "on", named(["mp-attendance"])));
+  assert.match(again.out, /nothing to change, but "state" must be written again/);
+  assert.deepEqual(stored(world, PREPROD_STORE, versionKey("state", id, doc.after)), doc);
+  await ok(flags(world, "preprod", "on", named(["bill-search"])));
+});
+
+// --- --lost, when nothing else changes ----------------------------------------------------------
+
+test("the same switch-off from two machines: --lost is recorded though the switch is off already, and no command refuses after it", async () => {
+  const world = flagsWorld({ on: { production: ["mp-attendance"] } });
+  const off = (w, cut) => flags(w, "production", "off", [...named(["mp-attendance"]), ...BROKEN], cut);
+  const [lost] = await twoPlaces(world, "production", off, off);
+  assert.equal((await off(world)).code, 1);
+  const answered = await ok(flags(world, "production", "off", [...named(["mp-attendance"]), ...BROKEN, "--lost", lost.id]));
+  assert.match(answered.out, new RegExp(`went on without what ${lost.id} wrote`));
+  assert.deepEqual(lastEntry(world, LIVE_STORE).lost, [lost.id]);
+  assert.match((await ok(off(world))).out, /nothing to change; nothing was written$/);
+});
+
+test("the same lines recorded from two machines: before-notes with --lost records the answer, and the gate no longer refuses for it", async () => {
+  const world = flagsWorld();
+  const record = (w, cut) => flags(w, "preprod", "before-notes", notes(LINES), cut);
+  const [lost] = await twoPlaces(world, "preprod", record, record);
+  assert.equal((await record(world)).code, 1);
+  await ok(flags(world, "preprod", "before-notes", [...notes(LINES), "--lost", lost.id]));
+  assert.match((await ok(record(world))).out, /nothing to record; nothing was written$/);
+  assert.deepEqual(stored(world, PREPROD_STORE, "releases").before.map((n) => n.note), LINES);
+});
+
+test("--lost for the switch states on a command that does not turn a switch is recorded with its write", async () => {
+  const world = flagsWorld({ on: { production: ["mp-attendance"] } });
+  const off = (w, cut) => flags(w, "production", "off", [...named(["mp-attendance"]), ...BROKEN], cut);
+  const [lost] = await twoPlaces(world, "production", off, off);
+  await ok(flags(world, "production", "before-notes", [...notes(LINES), ...WORD, "--lost", lost.id]));
+  const entry = lastEntry(world, LIVE_STORE);
+  assert.deepEqual([entry.kind, entry.lost], ["before-notes", [lost.id]]);
+  assert.ok(entry.wrote.includes("state"));
+  assert.match((await ok(off(world))).out, /nothing was written$/);
+});
+
+// --- another write seen while waiting, and a list that is behind --------------------------------
+
+test("a release that did not see lines recorded four seconds before: it finds them while it waits, names the entry, and does not say it is recorded", async () => {
+  const world = delayed(flagsWorld(), { list: 20 * SECONDS });
+  await cutOff(flags(world, "preprod", "before-notes", notes(LINES), { cutOff: true }));
+  const [first] = logEntries(world, PREPROD_STORE);
+  wait(world, 4 * SECONDS);
+  const r = await flags(world, "preprod", "release", ["--sha", SHA_B, "--version", "v1.0.0", "--note", PAGE]);
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, new RegExp(`✗ it was written, but what ${first.id} wrote and this write did not see each other`));
+  assert.match(r.out, /from before the first version: Every state's bills are listed\./);
+  assert.match(r.out, /written, but not confirmed$/);
+  assert.doesNotMatch(r.out, /is recorded as/);
+});
+
+/** A record written three times here, and read at a place whose list shows the first copy and the last. */
+async function listWithAGap(listedAfter) {
   const world = flagsWorld();
   world.local.github.onBranch.push(SHA_B);
   world.local.github.deployments.push({ id: 7, sha: SHA_B, environment: "preprod", created_at: "2026-12-28T10:00:00Z", statuses: ["success", "in_progress"] });
-  await ok(flags(world, "preprod", "before-notes", notes(LINES)));
+  await ok(flags(world, "preprod", "before-notes", notes([LINES[0]])));
+  delayed(world, { listElsewhere: listedAfter });
+  wait(world, listedAfter);
+  await ok(flags(world, "preprod", "before-notes", notes([LINES[1]])));
   await ok(flags(world, "preprod", "release", ["--sha", SHA_B, "--version", "v1.0.0", "--note", PAGE]));
-  asWrittenBefore(world, PREPROD_STORE);
-  const values = world.site.kv.values[PREPROD_STORE];
-  const { before: _before, ...record } = JSON.parse(values.releases);
-  values.releases = JSON.stringify(record);
-  const { before: _block, ...doc } = JSON.parse(values["release-notes"]);
-  values["release-notes"] = JSON.stringify(doc);
+  world.site.kv.at = "there";
   return world;
 }
 
-test("a record that already lost an entry its log holds, in a store written before the copies: refused loudly, shown with a warning, and recorded again with --lost", async () => {
-  const world = await asOnThatDay();
-  const [lost] = logEntries(world, PREPROD_STORE);
-  const SAYS = new RegExp(`pre-prod's release record does not hold what its log does: lines from before versions \\(log entry ${lost.id}\\)\\. A later command wrote the record from a copy read before that entry showed`);
-  const before = JSON.stringify(world.site.kv.values);
-  for (const refused of [
-    await flags(world, "preprod", "release", ["--sha", SHA_B, "--version", "v1.0.0", "--note", "Another line."]),
-    await flags(world, "preprod", "before-notes", notes(LINES)),
-    await flags(world, "preprod", "withdraw-note", ["--note", PAGE, "--reason", "it was wrong"]),
-    await run(world, ["release-gate", "--sha", SHA_B, "--version", "v1.0.0"]),
-  ]) {
-    assert.equal(refused.code, 1, refused.out);
-    assert.match(refused.out, SAYS);
-    assert.match(refused.out, new RegExp(`--lost ${lost.id}`));
-  }
-  assert.equal(JSON.stringify(world.site.kv.values), before, "none of them wrote");
-  const shown = await servedNotes(world, "preprod");
-  assert.match(shown.out, new RegExp(`^! pre-prod's release record does not hold what its log does: .*--lost ${lost.id}$`, "m"));
-  assert.deepEqual(shown.notes.before, undefined, "the page is shown as it is: without the block");
-  await ok(flags(world, "preprod", "on", named(["bill-search"])));
-
-  // Recorded again, as it was on that day by running before-notes once more.
-  const again = await ok(flags(world, "preprod", "before-notes", [...notes(LINES), "--lost", lost.id]));
-  assert.match(again.out, new RegExp(`^  went on without what ${lost.id} wrote$`, "m"));
-  const entry = lastEntry(world, PREPROD_STORE);
-  assert.deepEqual(entry.lost, [lost.id], "the log says which entry the command went on without");
-  assert.ok(stored(world, PREPROD_STORE, lostKey("releases", lost.id, entry.id)), "and so does the store, beside the record's first copy");
-  assert.deepEqual((await servedNotes(world, "preprod")).notes.before, { version: "v1.0.0", notes: LINES });
-  // From here the record has a copy, and the log is not asked again.
-  const next = await ok(flags(world, "preprod", "release", ["--sha", SHA_B, "--version", "v1.0.0", "--note", "Another line."]));
-  assert.ok(next.http.calls.every((c) => !/\/keys\?prefix=log/.test(c.url)));
-  await ok(run(world, ["release-gate", "--sha", SHA_B, "--version", "v1.0.0"]));
+test("release-gate where the list is behind the key: it lists again, and passes once the list is whole", async () => {
+  const world = await listWithAGap(150 * SECONDS);
+  const gate = await ok(run(world, ["release-gate", "--sha", SHA_B, "--version", "v1.0.0"]));
+  assert.ok(gate.slept > 0);
+  assert.doesNotMatch(gate.out, /did not show each other/);
 });
 
-test("a store written before the copies that lost nothing is read as it is, and its first write here starts the copies", async () => {
+test("a list that stays behind is called incomplete, never a lost write", async () => {
+  const world = await listWithAGap(3600 * SECONDS);
+  const gate = await run(world, ["release-gate", "--sha", SHA_B, "--version", "v1.0.0"]);
+  assert.equal(gate.code, 1, gate.out);
+  assert.match(gate.out, /the store's list of the copies of pre-prod's release record is incomplete.*nothing is known to be lost.*Run the command again in a few minutes/);
+  assert.doesNotMatch(gate.out, /did not show each other|--lost/);
+  const shown = await servedNotes(world, "preprod");
+  assert.match(shown.out, /^! the store's list of the copies of pre-prod's release record is incomplete/m);
+  assert.doesNotMatch(shown.out, /did not show each other|--lost/);
+  assert.deepEqual(shown.notes.entries.map((e) => e.note), [PAGE]);
+});
+
+// --- a store written before the tool kept copies -----------------------------------------------
+
+test("a store written before the copies is read as it is, and its first write here starts the copies", async () => {
   const world = flagsWorld();
   await ok(flags(world, "preprod", "before-notes", notes(LINES)));
   await ok(flags(world, "preprod", "release", ["--sha", SHA_B, "--version", "v1.0.0", "--note", PAGE]));
@@ -561,50 +689,11 @@ test("a store written before the copies that lost nothing is read as it is, and 
   assert.doesNotMatch(read.out, /^!/m);
   assert.equal(JSON.stringify(world.site.kv.values[PREPROD_STORE]), whole, "a command that shows writes nothing");
   const first = await ok(flags(world, "preprod", "release", ["--sha", SHA_B, "--version", "v1.0.0", "--note", "Another line."]));
-  assert.ok(first.http.calls.some((c) => /\/keys\?prefix=log/.test(c.url)), "it read the log, to see that the record holds what the log does");
+  assert.ok(first.http.calls.every((c) => !/\/keys\?prefix=log/.test(c.url)), "the log is not read for it");
   const entry = lastEntry(world, PREPROD_STORE);
   assert.deepEqual(Object.keys(world.site.kv.values[PREPROD_STORE]).filter((k) => k.startsWith("versions/")).sort(),
     [versionKey("release-notes", entry.id, null), versionKey("releases", entry.id, null)], "each copy is the first of its key");
   assert.deepEqual(stored(world, PREPROD_STORE, "state").entry, undefined, "a key this command did not write is as it was");
-});
-
-test("a log entry that cannot be read, in a store written before the copies: a command that decides from the record refuses, and --lost goes on without asking that entry", async () => {
-  const world = flagsWorld();
-  await ok(flags(world, "preprod", "before-notes", notes(LINES)));
-  await ok(flags(world, "preprod", "release", ["--sha", SHA_B, "--version", "v1.0.0", "--note", PAGE]));
-  asWrittenBefore(world, PREPROD_STORE);
-  const [first] = logEntries(world, PREPROD_STORE);
-  world.site.kv.values[PREPROD_STORE][`log/${first.id}`] = "{ not JSON";
-  const whole = JSON.stringify(world.site.kv.values[PREPROD_STORE]);
-  const release = (extra = []) => flags(world, "preprod", "release", ["--sha", SHA_B, "--version", "v1.0.0", "--note", "Another line.", ...extra]);
-
-  const refused = await release();
-  assert.equal(refused.code, 1, refused.out);
-  assert.match(refused.out, new RegExp(`pre-prod's log entry ${first.id} could not be read \\(the store's "log/${first.id}" is not JSON; it was written by something other than this tool\\), so what it recorded is not known\\. Run the command again; if the entry cannot be read at all, --lost ${first.id} goes on without asking it\\. pre-prod's release record was written before the tool kept a copy of each write, so only the log says whether a write is missing from it\\. Nothing was written`));
-  assert.equal(JSON.stringify(world.site.kv.values[PREPROD_STORE]), whole);
-  const gate = await run(world, ["release-gate", "--sha", SHA_B, "--version", "v1.0.0"]);
-  assert.equal(gate.code, 1, gate.out);
-
-  const shown = await ok(run(world, ["flags", "notes", "--env", "preprod"]));
-  assert.match(shown.out, new RegExp(`^! pre-prod's log entry ${first.id} could not be read .*Whether pre-prod's release record holds what its log does is not known$`, "m"));
-  assert.equal(JSON.stringify(world.site.kv.values[PREPROD_STORE]), whole);
-
-  const went = await ok(release(["--lost", first.id]));
-  assert.match(went.out, new RegExp(`^  went on without what ${first.id} wrote$`, "m"));
-  const newest = Object.keys(world.site.kv.values[PREPROD_STORE]).filter((k) => k.startsWith("log/")).sort().at(-1);
-  assert.deepEqual(stored(world, PREPROD_STORE, newest).lost, [first.id], "the log says so");
-  assert.deepEqual((await servedNotes(world, "preprod")).notes.before, { version: "v1.0.0", notes: LINES }, "the record as it was is gone on from");
-});
-
-test("what a log entry recorded for good is found missing from a record, and nothing else is", () => {
-  const record = { version: 1, live: SHA_B, releases: [{ sha: SHA_A, at: "t", notes: [{ note: "a", at: "t", withdrawn: { with: "note" } }, { note: "b", at: "t", withdrawn: { with: "rollback" } }] }], before: [{ note: "old", at: "t", withdrawn: { with: "note" } }] };
-  assert.deepEqual(missingFrom(record, { kind: "before-notes", before: ["old", "older"] }), ["lines from before versions"]);
-  assert.deepEqual(missingFrom(record, { kind: "release", released: SHA_A, notes: ["a", "b", "c"] }), [`notes of the release of ${SHA_A}`]);
-  assert.deepEqual(missingFrom(record, { kind: "release", released: SHA_B, release_version: "v1.0.0", notes: ["d"] }), [`the release of ${SHA_B} as v1.0.0`]);
-  assert.deepEqual(missingFrom(record, { kind: "note-withdrawn", withdrawn: ["a"] }), []);
-  assert.deepEqual(missingFrom(record, { kind: "note-withdrawn", withdrawn: ["old"] }), []);
-  assert.deepEqual(missingFrom(record, { kind: "note-withdrawn", withdrawn: ["b"] }), ["that a note was withdrawn"], "a rollback's withdrawal is not the note's own");
-  for (const kind of ["flip", "emergency-off", "check", "rollback"]) assert.deepEqual(missingFrom(record, { kind, released: "x", notes: ["y"], withdrawn: ["z"], before: ["w"] }), [], kind);
 });
 
 // --- two versions of the tool on one store ------------------------------------------------------
@@ -650,7 +739,10 @@ test("the newest copy is the one no other was written from, whatever the clocks 
   // Without that word b stays one of the newest for good, however many writes follow c.
   assert.deepEqual(readChain("state", names([a, null], [b, a], [c, a], [d, c])).heads, [b, d].sort());
   // The key itself may carry a write whose copy is not listed yet.
-  assert.deepEqual(readChain("state", names([a, null]), { id: b, after: a }).heads, [b]);
+  assert.deepEqual(readChain("state", names([a, null]), [{ id: b, after: a }]).heads, [b]);
+  // c was written from b, whose copy is not listed: the list is behind, and a is no lost write.
+  assert.deepEqual(readChain("state", names([a, null], [c, b])).gaps, [b]);
+  assert.deepEqual(readChain("state", names([a, null], [b, a], [c, b])).gaps, []);
   assert.deepEqual(readChain("state", ["versions/state/not-an-entry~0", "versions/state-other/x"]).heads, []);
 });
 

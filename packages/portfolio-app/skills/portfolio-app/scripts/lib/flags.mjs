@@ -467,7 +467,9 @@ export function rollbackSwitchOffs(state, then, shown = new Set()) {
  * (goLive, withdrawNote, addBefore). `logged` is what else the entry holds. `owed` marks a rollback whose
  * report the owner is owed. `also`, given the finished entry, returns further `{ key, value }`
  * pairs for the same request. `withNotes: false` leaves the release notes unread and unwritten
- * (a recorded check changes nothing a page serves).
+ * (a recorded check changes nothing a page serves). A document the store does not show whole,
+ * or that was read past a `--lost` entry, is written along whether or not it changes. The kind
+ * `rewrite` is an entry that does that alone.
  */
 export async function writeEntry({ cf, docs, randomBytes, now }, { store, environment, kind, state, notes, record, declaration, changes = [], request, commit, nextRecord = null, logged = {}, owed = false, also = null, withNotes = true }) {
   const entry = draftEntry({ randomBytes, now }, { environment, kind, state, declaration, changes, request, commit, logged, owed });
@@ -484,6 +486,7 @@ export async function writeEntry({ cf, docs, randomBytes, now }, { store, enviro
     if (noted.changed) written.push({ key: NOTES_KEY, value: noted.doc });
   }
   if (also) written.push(...also(entry));
+  written.push(...docs.owed().filter((doc) => !written.some((w) => w.key === doc.key)));
   const wrote = written.map((w) => w.key);
   const past = [...new Set(wrote.flatMap((key) => docs.pastOf(key)))];
   Object.assign(entry, { wrote }, past.length > 0 ? { lost: past } : {});

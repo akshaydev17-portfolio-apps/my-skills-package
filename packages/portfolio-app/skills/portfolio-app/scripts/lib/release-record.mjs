@@ -19,77 +19,15 @@
 // "Earlier" and "later" are this list's order, never git's.
 
 import { compareVersions, isVersion } from "../../reader/flags-provider.mjs";
-import { LostWrite } from "./flags-docs.mjs";
 import { RELEASES_KEY } from "./flags-store.mjs";
 
 export const emptyRecord = () => ({ version: 1, live: null, releases: [] });
 
-/**
- * The release record of the store `docs` (flags-docs.mjs). It refuses a record that does not
- * hold what the log holds, unless `lenient`: then `warn` is told, and the record is given as it
- * is, for a command that only shows it.
- *
- * A record that has no copy was last written before the tool kept them, and only the log can
- * say whether a write is missing from it: every entry of the log is read for that, each time,
- * until a command of this version writes the record. `askLog: false` leaves that out, for a
- * command that takes nothing from the record but the lines of the notes. A store with no
- * record at all is not asked either: it has recorded nothing that could be missing.
- */
-export async function readRecord(docs, { lenient = false, warn = () => {}, askLog = true } = {}) {
-  const value = await docs.read(RELEASES_KEY, { lenient });
-  const record = value ?? emptyRecord();
+/** The release record of the store `docs` (flags-docs.mjs), or the empty one when nothing was ever recorded. `lenient` is for a command that does not decide from it. */
+export async function readRecord(docs, { lenient = false } = {}) {
+  const record = (await docs.read(RELEASES_KEY, { lenient })) ?? emptyRecord();
   if (!Array.isArray(record.releases) || (record.before !== undefined && !Array.isArray(record.before))) throw new Error(`the store's "${RELEASES_KEY}" is not a release record; it was changed outside this tool`);
-  if (askLog && value !== null && docs.isLegacy(RELEASES_KEY)) {
-    const where = docs.environment === "preprod" ? "pre-prod" : "live";
-    let entries = [];
-    let unread = [];
-    try {
-      ({ entries, unread } = await docs.entries());
-    } catch (err) {
-      // A command that only shows the record shows it; one that decides from it does not go on unasked.
-      if (!lenient) throw new Error(`${err.message}. ${where}'s release record was written before the tool kept a copy of each write, so only the log says whether a write is missing from it. Nothing was written`);
-      warn(`${err.message}. Whether ${where}'s release record holds what its log does is not known`);
-    }
-    const missing = entries.map((entry) => ({ entry, missing: missingFrom(record, entry) })).filter((l) => l.missing.length > 0);
-    const lost = missing.filter((l) => !docs.lost.includes(l.entry.id));
-    // What the caller answered with --lost is said in the store with the next write of the record.
-    docs.goOnWithout(RELEASES_KEY, [...missing.filter((l) => docs.lost.includes(l.entry.id)).map((l) => l.entry.id), ...unread]);
-    if (lost.length > 0) {
-      const what = `${where}'s release record does not hold what its log does: ${lost.map((l) => `${l.missing.join(", ")} (log entry ${l.entry.id})`).join("; ")}. A later command wrote the record from a copy read before that entry showed. If the entry is under three minutes old the store may only be behind: wait, and run the command again`;
-      const ids = lost.map((l) => l.entry.id);
-      if (!lenient) throw new LostWrite(`${what}. Otherwise record it again, with ${ids.map((id) => `--lost ${id}`).join(" ")} on the command that does: it goes on from the record as it is. Nothing was written`, { cf: docs.cf, storeId: docs.storeId, key: RELEASES_KEY, lost: ids });
-      warn(`${what}. A command that decides from the record will refuse until it is recorded again, with ${ids.map((id) => `--lost ${id}`).join(" ")}`);
-    }
-  }
   return record;
-}
-
-/**
- * What log entry `entry` recorded that `record` does not hold, as a list of phrases; empty when
- * the record holds it, and for an entry that left nothing lasting in the record. A phrase says
- * what kind of thing is missing and not its words: the entry, which a refusal names and a
- * command run by hand prints, has them, and a gate's refusal in a job's log does not need them. Nothing leaves
- * the record, so these hold for every entry however old: a line from before versions is there,
- * withdrawn or not; so is a release's commit, and each note given with it; and a note withdrawn
- * by itself stays withdrawn. What a later entry may undo (which release is live, a version, a
- * note a rollback withdrew) is not asked here.
- */
-export function missingFrom(record, entry) {
-  const missing = [];
-  const before = record.before ?? [];
-  if (entry.kind === "before-notes") {
-    if ((entry.before ?? []).some((note) => !before.some((n) => n.note === note))) missing.push("lines from before versions");
-  }
-  if (entry.kind === "release") {
-    const release = record.releases.find((r) => r.sha === entry.released);
-    if (!release) missing.push(`the release of ${entry.released}${entry.release_version ? ` as ${entry.release_version}` : ""}`);
-    if (release && (entry.notes ?? []).some((note) => !release.notes.some((n) => n.note === note))) missing.push(`notes of the release of ${entry.released}`);
-  }
-  if (entry.kind === "note-withdrawn") {
-    const held = [...record.releases.flatMap((r) => r.notes), ...before];
-    if ((entry.withdrawn ?? []).some((note) => !held.some((n) => n.note === note && n.withdrawn?.with === "note"))) missing.push("that a note was withdrawn");
-  }
-  return missing;
 }
 
 const positionOf = (record, sha) => record.releases.findIndex((r) => r.sha === sha);
@@ -177,6 +115,9 @@ const isWithdrawable = (n, note) => n.note === note && n.withdrawn?.with !== "no
 
 /** Whether the record holds `note`, under a release or among the lines from before versions, and it was not withdrawn by itself already. */
 export const holdsNote = (record, note) => [...record.releases.flatMap((r) => r.notes), ...(record.before ?? [])].some((n) => isWithdrawable(n, note));
+
+/** Whether the record holds `note` as withdrawn by itself, and nowhere as one that still can be. */
+export const withdrewNote = (record, note) => !holdsNote(record, note) && [...record.releases.flatMap((r) => r.notes), ...(record.before ?? [])].some((n) => n.note === note);
 
 /** The record without `note` among what is served: `{ record, withdrawn, restored }`. Recording its release again does not bring it back. */
 export function withdrawNote(record, { note, why, at, entry }) {
