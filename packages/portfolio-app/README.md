@@ -17,7 +17,7 @@ commit each Worker runs that gates a release and drives a rollback.
 
 And it holds the shared part of feature switches (the [Feature switches](#feature-switches)
 section): the `flags.json` an app declares its switches in, the check its CI runs, a key-value
-store for each app and environment, the commands that turn a switch and record on whose word, the record that a switch passed its
+store for each app and environment, [their daily backup](#the-backup-of-the-switch-stores), the commands that turn a switch and record on whose word, the record that a switch passed its
 checks on pre-prod before it goes on in live, the view the owner reads before a release, the
 rollback of a broken release with its switches and its report, the record behind each app's
 release-notes page, and the OpenFeature provider an app's Worker reads switches through.
@@ -1922,9 +1922,9 @@ release's tag to the app's repository, so the job's token needs `contents: write
 checkout is made with `fetch-depth: 0` (the released commit, `origin/main` and the tags). It
 takes `sha` and `version` and always applies
 ([A release's version and its tag](#a-releases-version-and-its-tag)).
-There is no action for `bootstrap`,
-`bootstrap-site` or `flags restore`, which need the setup token, none for
-`verify`, and none for the commands that turn a switch, which must not run in a job that declares `preprod` or `production`. The one
+There is no action for `bootstrap`, `bootstrap-site` or `flags restore`, which need the setup
+token, none for `verify`, and none for the commands that turn a switch, which must not run in a
+job that declares `preprod` or `production`. The one
 action that changes a switch is `rollback` with `broken`, which can only switch off.
 
 `@v2.0.0` is a fixed tag: one version of the actions, on one commit. It cannot be moved or
@@ -2507,7 +2507,8 @@ portfolio-app bootstrap --env preprod --flags-only --repo <owner/name> --clone <
 ```
 
 The plan reads only. It lists the store (found, or to be created), whether each token can use
-it, and each Worker config's binding. A config that holds `REPLACE_AFTER_kv_create` (live) or
+it, each Worker config's binding, and whether [the backup](#the-backup-of-the-switch-stores)
+copies the store (`--apply` adds it to the backup Worker, if there is one). A config that holds `REPLACE_AFTER_kv_create` (live) or
 `REPLACE_AFTER_kv_create_preprod` (pre-prod) as the id gets the real id written over it by
 `--apply`; a config with no binding yet is told the line to add. A config bound to some other
 store is a conflict. `--flags-only` does this step and nothing else, so it can be run on an app
@@ -2538,7 +2539,7 @@ What a store holds:
 | `state` | `{ "version": 1, "flags": { "<name>": { "on": true, "since": "<time>", "entry": "<log id>" } }, "updated": "<time>" }` | the Workers, through the reader; the tool |
 | `release-notes` | the document behind the release-notes page: each line with its day and, for a release that has a version, that version and its day; once there is a first version, that version and the lines from before versions | the Workers, through the reader; the tool |
 | `releases` | the release record: every release in the order it was first recorded, its version if it has one, its notes (a withdrawn one with when and why), which release is live, and the lines from before versions | the tool |
-| `log/<time>-<id>` | one entry for each flip, recorded check, release, rollback, withdrawn note, set of lines from before versions and rewrite of what the store did not show whole, written once | the tool |
+| `log/<time>-<id>` | one entry for each flip, recorded check, release, rollback, withdrawn note, set of lines from before versions, restore from a snapshot and rewrite of what the store did not show whole, written once | the tool |
 | `checks/<commit>` | pre-prod's store only: the checks recorded for that commit, each with when, by whom, which checks, the run's address and the switches that were on | the tool, before a switch goes on in live and in `flags report` |
 | `versions/<key>/<entry>~<after>` | a copy of `state`, `release-notes`, `releases` or `checks/<commit>` as log entry `<entry>` wrote it, written once ([below](#a-read-of-the-store-can-be-behind-a-write)) | the tool, at every read of that document |
 | `versions/<key>/<entry>~lost~<by>` | that the write of `<entry>` to that document is not in it, or that its copy was never listed, and that the command of entry `<by>` went on knowing so (`--lost`, or an emergency) | the tool |
@@ -3590,7 +3591,8 @@ and its value is never written to a file, a log line or the plan output.
 
 The setup token's permissions, as the Cloudflare dashboard names them. Some reads name a missing
 permission: when the token may not read an R2 bucket (`--public` or `--env preprod`), the zone,
-its Worker routes or the Worker scripts (`--public`), or is refused the service tokens (`bootstrap-site`),
+its Worker routes or the Worker scripts (`--public`), or is refused the service tokens or what the
+backup reads: R2, the key-value stores, the Worker scripts (`bootstrap-site`),
 the plan shows a `✗` line naming the permission to add. A token missing Access or D1 permission fails the run (exit 1) with Cloudflare's error
 instead. Planning only reads, so a token that can read but not edit R2 Storage or Workers Routes
 passes the plan and is caught at `--apply`, possibly after D1 or R2 already exist; re-running

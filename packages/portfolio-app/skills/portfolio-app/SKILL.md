@@ -169,7 +169,7 @@ An unfinished feature is merged to `main` behind a switch that is off, so `main`
 | `release-tag --sha <commit> --version vX.Y.Z [--repo <owner/name>] [--clone <dir>] [--apply]` | The last step of an app's release job (action `release-tag`): creates the tag `vX.Y.Z` on the app's repository at the released commit. Refuses unless live runs the commit, it is on `main`, live's record holds it under that version or can take it, and pre-prod's holds it under that version now; never moves a tag. |
 | `flags withdraw-note --env <env> --note "…" --reason "…" --by <name>` | Takes one mistyped or wrong note off the release-notes page, a line from before versions included; the record keeps it with the reason. It never changes or frees a version. |
 | `flags notes --env <env>` | What the app's release-notes page serves. |
-| `flags log --env <env> [--entry <id>]` | The flips, recorded checks, releases, rollbacks, recorded and withdrawn notes; one entry's after-report. |
+| `flags log --env <env> [--entry <id>]` | The flips, recorded checks, releases, rollbacks, restores, recorded and withdrawn notes; one entry's after-report. |
 
 **The store can answer a read with what a key held before its last write**, for a minute or more (that is how `flags release`, four seconds after `flags before-notes`, once wrote a release record back without the first command's lines). So every command that writes keeps a copy of each document under a name that is used once, works from the newest copy whatever the key answers, and reads its own write back before its closing line. What that means when running them:
 

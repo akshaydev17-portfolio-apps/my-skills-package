@@ -16,7 +16,7 @@
 //   state            the one document Workers read: `{ version, flags: { <name>: { on, since, entry } }, updated }`
 //   release-notes    what the app's release-notes page serves: released features and approved notes only
 //   releases         the release record: every release in order, its version and notes, which one is live, and the lines from before versions (release-record.mjs)
-//   log/<when>-<id>  one entry for each flip, release, rollback, recorded or withdrawn note and recorded check; written once and never changed
+//   log/<when>-<id>  one entry for each flip, release, rollback, restore, recorded or withdrawn note and recorded check; written once and never changed
 //   checks/<commit>  pre-prod's store only: the checks recorded for that commit, and which switches were on (flags-checks.mjs)
 //   versions/<key>/<entry>~<after>   a copy of `state`, `release-notes`, `releases` or `checks/<commit>` as log entry <entry> wrote it; written once (flags-docs.mjs)
 //   versions/<key>/<entry>~lost~<by> that the write of <entry> to that key is not in it, and that the command of entry <by> went on knowing so

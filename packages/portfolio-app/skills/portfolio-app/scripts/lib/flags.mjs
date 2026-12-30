@@ -15,7 +15,10 @@
 //     prints the report the owner is owed.
 //   - A rollback of a broken live release switches off, in the same command, every switch that
 //     was not on when the version it returns to was last live, and prints the same report.
-//   - Every flip, release, rollback, recorded or withdrawn note and recorded check writes one log entry that is never changed afterwards.
+//   - A restore from a backup snapshot (restore.mjs) brings back every switch as it was then, with
+//     no recorded check asked for. Its plan names each one that goes on or off; live needs the
+//     owner's words.
+//   - Every flip, release, rollback, restore, recorded or withdrawn note and recorded check writes one log entry that is never changed afterwards.
 //   - The tool removes no switch. It lists the candidates; the owner decides.
 
 import { compareVersions, publicReleaseNotes, resolveFlags, retiredOn } from "../../reader/flags-provider.mjs";
