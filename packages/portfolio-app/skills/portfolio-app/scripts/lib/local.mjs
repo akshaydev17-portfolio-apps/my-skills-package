@@ -170,9 +170,10 @@ export function ghApi(run, path) {
 
 /**
  * The Cloudflare credentials a command that only reads, deploys or migrates works with: the
- * narrow deploy token, never the setup token. A deploy job has both in its environment
- * (`CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`); on the owner's machine they come from
- * the keychain and the config. `loadConfig` is called only when the environment lacks one.
+ * token of the job's GitHub environment and the account id (`CLOUDFLARE_API_TOKEN`,
+ * `CLOUDFLARE_ACCOUNT_ID`), or on the owner's machine the live deploy token from the keychain
+ * and the account id from the config. Never the setup token.
+ * `loadConfig` is called only when the environment lacks one.
  */
 export function deployCredentials({ run, env = {} }, loadConfig) {
   const token = env.CLOUDFLARE_API_TOKEN || keychainRead(run, DEPLOY_TOKEN_ACCOUNT);

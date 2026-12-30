@@ -211,15 +211,22 @@ function planDeployToken({ run, setupToken }, { repo, present }, line) {
   return line("gh-secret", "warn", `${PREPROD} gets no ${name}: ${keychain(account)} does not exist, and the live deploy token is never set here. Create this app's pre-prod token in the Cloudflare dashboard, run ${addCommand(account)}, then this command again`, { name });
 }
 
-/** `preprod-data`'s CLOUDFLARE_API_TOKEN: the one data token all apps share, so its keychain entry is kept. */
+/**
+ * `preprod-data`'s CLOUDFLARE_API_TOKEN: the one data token all apps share. A keychain entry is
+ * set, also over a secret that is there, and is kept for the next app; so an outdated entry
+ * would be set over a newer secret.
+ */
 function planDataToken({ run, setupToken }, { present }, line) {
   const name = "CLOUDFLARE_API_TOKEN";
   const account = PREPROD_DATA_TOKEN_ACCOUNT;
-  if (present.includes(name)) return line("gh-secret", "ok", `secret ${name} is set in ${PREPROD_DATA}`, { name });
-  if (!keychainHas(run, account)) return line("gh-secret", "warn", `${PREPROD_DATA} gets no ${name}: ${keychain(account)} does not exist. Create the data token (D1 Edit and Account Analytics Read, nothing else), run ${addCommand(account)}, then this command again`, { name });
+  const has = present.includes(name);
+  if (!keychainHas(run, account)) {
+    if (has) return line("gh-secret", "ok", `secret ${name} is set in ${PREPROD_DATA} and is left as it is (${keychain(account)} does not exist)`, { name });
+    return line("gh-secret", "warn", `${PREPROD_DATA} gets no ${name}: ${keychain(account)} does not exist. Create the data token (D1 Edit and Account Analytics Read, nothing else), run ${addCommand(account)}, then this command again`, { name });
+  }
   const wrong = wrongToken(run, account, setupToken);
   if (wrong) return line("gh-secret", "conflict", `${keychain(account)} holds ${wrong}; only the data token goes into ${PREPROD_DATA}`, { name });
-  return line("gh-secret", "create", `set secret ${name} in ${PREPROD_DATA} from ${keychain(account)} (the data token)`, { name, keychainAccount: account });
+  return line("gh-secret", "create", `set secret ${name} in ${PREPROD_DATA} from ${keychain(account)} (the data token)${has ? ", replacing the one that is set" : ""}; the keychain entry is kept`, { name, keychainAccount: account });
 }
 
 function planGithub({ run, cf }, { repo, accessVars, config, cloneDir }, accessActions, configs) {

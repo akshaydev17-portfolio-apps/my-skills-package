@@ -21,7 +21,6 @@ test("each token's rule", () => {
     ["preprod-quiz-app", "GET", `${acc}/access/apps`],
     ["preprod-quiz-app", "GET", "/zones"],
     ["preprod-quiz-app", "GET", "/zones/z/workers/routes"],
-    ["preprod-quiz-app", "GET", `${acc}/tokens/verify`],
     ["preprod-data", "POST", `${acc}/d1/database/u/export`],
     ["preprod-data", "POST", "/graphql"],
   ]) assert.ok(withinRule(key, method, path), `${key} ${method} ${path}`);
@@ -37,7 +36,7 @@ test("each token's rule", () => {
   assert.ok(withinRule("preprod-election-atlas", "POST", `${acc}/d1/database/u/query`, { d1Keys: ["preprod-election-atlas"] }));
 });
 
-async function cli(pages, argv = []) {
+async function cli(pages) {
   const urls = [];
   const out = [];
   const fetch = async (url, init) => {
@@ -46,7 +45,7 @@ async function cli(pages, argv = []) {
     const page = Number(new URL(url).searchParams.get("cursor") ?? 0);
     return { ok: true, status: 200, json: async () => ({ success: true, result: pages[page], result_info: { cursor: page + 1 < pages.length ? String(page + 1) : "" } }) };
   };
-  const code = await main(["audit-read", ...argv], { fetch, run: () => ({ code: 1, stdout: "", stderr: "" }), log: (l) => out.push(l), error: (l) => out.push(l),
+  const code = await main(["audit-read"], { fetch, run: () => ({ code: 1, stdout: "", stderr: "" }), log: (l) => out.push(l), error: (l) => out.push(l),
     env: { CLOUDFLARE_API_TOKEN: DEPLOY_TOKEN, CLOUDFLARE_ACCOUNT_ID: ACCOUNT }, now: () => Date.parse("2026-12-30T12:00:00Z") });
   const text = out.join("\n");
   assert.ok(!text.includes(ACCOUNT) && !text.includes(DEPLOY_TOKEN));
@@ -67,14 +66,13 @@ test("reads every page of the last 48 hours and passes when each pre-prod token 
 
 test("a call outside the rule is reported, refused or not, with its caller; repeats are counted", async () => {
   const outside = () => call("preprod-demo", "GET", `${base}/d1/database?page=1`, { status: 403 });
-  const r = await cli([[outside(), outside()]], ["--hours", "24"]);
+  const r = await cli([[outside(), outside()]]);
   assert.equal(r.code, 1, r.out);
   assert.match(r.out, /✗ preprod-demo called GET \/accounts\/<account>\/d1\/database \(answer 403\) from 192\.0\.2\.7, first at 2026-12-30T01:00:00Z, 2 times/);
 });
 
-test("a token call the log gives no name for is not taken as clean, and --hours must be a number", async () => {
+test("a token call the log gives no name for is not taken as clean", async () => {
   const r = await cli([[call(undefined, "GET", "/zones")]]);
   assert.equal(r.code, 1);
   assert.match(r.out, /1 call\(s\) were made with an API token the log names no name for/);
-  assert.equal((await cli([[]], ["--hours", "soon"])).code, 2);
 });

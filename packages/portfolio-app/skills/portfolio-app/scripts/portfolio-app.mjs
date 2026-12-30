@@ -124,10 +124,10 @@ pre-prod (preprod.<domain>, every app behind one sign-in app; the README has the
       "preprod" environment with the account id, this app's own pre-prod deploy token (keychain
       cloudflare-preprod-token-<repo name>, never the live one; the entry is deleted once
       GitHub has it) and the service token, for an app with a database the "preprod-data"
-      environment with the data token (keychain cloudflare-preprod-data-token), and the
-      Worker secrets listed in preprod/secrets.json. For an app that
-      declares a column, contact or free text, it sets the secret PREPROD_OWNER_EMAIL from
-      the config. It also restricts the GitHub environments "preprod", "preprod-data" and
+      environment with the data token (keychain cloudflare-preprod-data-token; set over the
+      one that is there, and the entry is kept), and the Worker secrets listed in
+      preprod/secrets.json. For an app that declares a column, contact or free text, it sets
+      the secret PREPROD_OWNER_EMAIL from the config. It also restricts the GitHub environments "preprod", "preprod-data" and
       "production" to jobs from the main branch. No Access app is created: the whole-host one must exist.
       --access-vars sets ACCESS_AUD and ACCESS_TEAM_DOMAIN in "preprod" only.
   portfolio-app check-env [--domain <host>] [--clone <dir>] [--wrangler <path>…] [--path /<prefix>…]
@@ -188,7 +188,7 @@ pre-prod (preprod.<domain>, every app behind one sign-in app; the README has the
       Asks Cloudflare what each pre-prod Worker is wired to, and refuses anything that is not
       the pre-prod twin of the live config's binding, a workers.dev or preview address that is
       on, and a route or Custom Domain off preprod.<zone>. Reads only.
-  portfolio-app audit-read [--hours <n>] [--d1-key <token name>…]
+  portfolio-app audit-read [--d1-key <token name>…]
       Reads the account's audit log (48 hours back) and reports every call a token named
       preprod-… made that no deploy job makes: preprod-data may call D1 only; preprod-<app>
       its own -preprod Workers, the Access layout and the zone's routes; --d1-key names one
@@ -225,9 +225,10 @@ pre-prod (preprod.<domain>, every app behind one sign-in app; the README has the
       The Workers never wait for the store. Exits 1 when something is left to do, and says what.
   portfolio-app verify --env preprod [--path /<prefix>] [--domain <host>] [--team <team>]
       Exits 0 only when the pre-prod hostname redirects to Cloudflare Access.
-  The commands a deploy job runs take the deploy token from CLOUDFLARE_API_TOKEN and the
-  account from CLOUDFLARE_ACCOUNT_ID, or from the keychain and the config when those are
-  not set. Only bootstrap, bootstrap-site and flags restore read the setup token.
+  The commands a deploy job runs take the token of the job's GitHub environment from
+  CLOUDFLARE_API_TOKEN and the account from CLOUDFLARE_ACCOUNT_ID, or the live deploy token
+  from the keychain and the account from the config when those are not set.
+  Only bootstrap, bootstrap-site and flags restore read the setup token.
 
 feature switches (one key-value store for each app and environment; the README has the whole contract):
   portfolio-app flags check [--clone <dir>]
@@ -617,12 +618,10 @@ async function checkBindingsCommand(values, deps) {
   return ok ? 0 : 1;
 }
 
-/** `audit-read`: the calls the pre-prod tokens made in the last `--hours`, against what a deploy job calls. Reads only. */
+/** `audit-read`: the calls the pre-prod tokens made in the last 48 hours, against what a deploy job calls. Reads only. */
 async function auditReadCommand(values, deps) {
-  const hours = values.hours === undefined ? 48 : Number(values.hours);
-  if (!Number.isInteger(hours) || hours < 1) throw new UsageError("--hours must be a whole number of hours, 1 or more");
   const now = (deps.now ?? Date.now)();
-  const window = { since: new Date(now - hours * 3600000).toISOString(), before: new Date(now).toISOString() };
+  const window = { since: new Date(now - 48 * 3600000).toISOString(), before: new Date(now).toISOString() };
   const found = await auditRead(deployCf(values, deps), { ...window, d1Keys: values["d1-key"] ?? [] });
   deps.log(formatAuditRead(found, window));
   return found.ok ? 0 : 1;
@@ -1869,7 +1868,6 @@ export const OPTIONS = {
   lost: { type: "string", multiple: true },
   checked: { type: "string" },
   run: { type: "string" },
-  hours: { type: "string" },
   "d1-key": { type: "string", multiple: true },
   "flags-only": { type: "boolean", default: false },
   "files-only": { type: "boolean", default: false },

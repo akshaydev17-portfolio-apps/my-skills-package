@@ -107,6 +107,7 @@ test("apply creates the twins and the preprod environment, and touches nothing n
   assert.equal(readFileSync(join(cloneDir, "backend/wrangler.jsonc"), "utf8"), ATLAS);
   for (const secret of [SETUP_TOKEN, DEPLOY_TOKEN, ACCOUNT]) assert.ok(!r.out.includes(secret));
 
+  delete world.local.keychain["cloudflare-preprod-data-token"];
   const again = await bootstrap(world, cloneDir);
   assert.equal(again.code, 0);
   assert.match(again.out, /nothing to create; --apply waits until Cloudflare reports 1 Worker\(s\)/, "the Worker still serves the placeholder");

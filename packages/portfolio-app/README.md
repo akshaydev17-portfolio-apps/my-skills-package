@@ -733,8 +733,11 @@ What `bootstrap --env preprod` does with them:
   deleted, so that a later run cannot put an outdated value over a renewed one. With no entry
   the secret is left as it is. GitHub shows no secret, so the tool cannot say which token a set
   secret holds.
-- **The data token stays in the keychain**, for the next app, and a `preprod-data` secret that
-  is set is left alone. After the token is renewed the entry is outdated until it is pasted again.
+- **The data token stays in the keychain**, because every app with a database needs the same one.
+  It is set as `preprod-data`'s `CLOUDFLARE_API_TOKEN`, also over a secret that is already there,
+  and the plan line says so. An outdated entry would therefore be set over a newer secret: after
+  the token is renewed, paste the current one or delete the entry. With no entry the secret is
+  left as it is.
 - **With no token there is a `!` line, not a conflict**, and the rest of the run goes on: a
   token names the app's `-preprod` Workers, which this same run may be the one to create. Make
   the token, paste it, run the command again.
@@ -909,9 +912,9 @@ answers can alternate, so a passing check takes about 12 seconds for each Worker
 wait for a Worker that is missing: bootstrap has done that waiting, and a Worker reported in
 some places only is exactly the state a deploy must not start in.
 
-**The token.** Every call of the Workers step and of `check-workers` is made with the narrow
-deploy token, the one the deploy itself asks with, so the answer is the one the deploy will
-get. By Cloudflare's API reference the reads of `workers/workers/{name}` and
+**The token.** Every call of the Workers step is made with the live deploy token. `check-workers`
+asks with the token of the job's environment, the one the deploy itself asks with, so its answer
+is the one the deploy will get. By Cloudflare's API reference the reads of `workers/workers/{name}` and
 `workers/scripts/{name}/subdomain` need *Workers Scripts Read*, which *Workers Scripts Edit*
 includes; the upload and the workers.dev write need *Workers Scripts Edit*. The reference does
 not document `workers/services/{name}` at all, so its permission is not stated anywhere.
@@ -1070,15 +1073,15 @@ It looks at the Workers the clone's configs name and at no other.
 ### `audit-read`: what the pre-prod tokens called
 
 ```sh
-portfolio-app audit-read [--hours <n>] [--d1-key <token name>…]
+portfolio-app audit-read [--d1-key <token name>…]
 ```
 
-Reads the account's audit log for the last 48 hours (or `--hours`) with the live deploy token and
+Reads the account's audit log for the last 48 hours with the live deploy token and
 reports every call a token named `preprod-…` made that no deploy job makes, with the caller's
 address, refused calls included. `preprod-data` may call the D1 paths and `/graphql`.
 `preprod-<app>` may call its own `<app>…-preprod` Workers, read the Access apps, policies and
 service tokens, and read the zones and a zone's routes. `--d1-key preprod-election-atlas` lets
-that one call D1 too. Every token may verify itself. A call by an API token the log gives no
+that one call D1 too. A call by an API token the log gives no
 name for also fails the run. Exit 0 only when there is nothing to report. It prints addresses:
 run it on the fleet's machine, not in a public job.
 
@@ -1092,8 +1095,8 @@ portfolio-app migrate --env <preprod|production> [--clone <dir>] [--wrangler <pa
 portfolio-app seed --env preprod [--clone <dir>] [--wrangler <path>…]
 ```
 
-Both run `npx wrangler@4.152.0`, the same version for every app, with the deploy token in the
-child's environment. In pre-prod, before anything else, they read each target database by its
+Both run `npx wrangler@4.152.0`, the same version for every app, with the job's
+`CLOUDFLARE_API_TOKEN` (on the owner's machine the live deploy token) in the child's environment. In pre-prod, before anything else, they read each target database by its
 id through the Cloudflare API and refuse unless its name is the derived `<db>-preprod`: a
 wrong id pasted into `env.preprod` stops there, not at a dropped table.
 
@@ -1816,14 +1819,20 @@ What the gate reads for this, and with what:
   Worker; the wiring rule also reads each pre-prod Worker's settings, the serving version, its
   workers.dev setting, the account's databases, stores and Custom Domains, and the zones and
   their routes.
-- **The credential.** The deploy token the step already has: `cloudflare-api-token`, the
-  `CLOUDFLARE_API_TOKEN` secret of the `production` environment the job declares. That is the
-  same narrow token pre-prod's jobs hold, and its key-value permission is for the account, so it
-  reads pre-prod's store from a job that declares `production`. `release-tag` makes these same
-  reads, with this token, in that job.
-- **No write, and no new permission.** Every request is a `GET`. An app with switches gave the
+- **The credential.** The live deploy token: `cloudflare-api-token`, the `CLOUDFLARE_API_TOKEN`
+  secret of the `production` environment the job declares. Pre-prod's jobs do not hold it: they
+  have the app's own token and the data token ([The pre-prod tokens](#the-pre-prod-tokens)). Its
+  key-value permission is for the account, so it reads pre-prod's store from a job that declares
+  `production`. `release-tag` reads the release records with this token too, in that job.
+- **No write.** Every request is a `GET`.
+- **What the token must be able to read.** For the wiring rule, for every app: `Workers Scripts`
+  Read (the Workers, their versions, the Custom Domains), and `Zone` Read and `Workers Routes`
+  Read on the site's zone. For an app whose pre-prod Worker is wired to a database, also `D1`
+  Read, and for one wired to a switch store, `Workers KV Storage` Read. An Edit permission covers
+  the Read of its kind. A read Cloudflare refuses here refuses the release.
+- **The version rule and key-value stores.** An app with switches gave the live
   deploy token `Workers KV Storage: Edit` when it got its stores, which covers the reads. An app
-  with no switch store needs nothing added either: when no version is given, no Worker config
+  with no switch store needs no key-value permission: when no version is given, no Worker config
   binds `FLAGS` in live and the token is refused the list of stores, the gate takes the app to
   have no release record and passes that rule, saying so. With a version, or with a `FLAGS`
   binding, a refused read refuses the release and names the permission.
@@ -1844,9 +1853,10 @@ GitHub makes such a record for any job that declares an environment, whatever th
 - no job but the deploy workflow's declares `environment: preprod`. A `seed`, `status` or
   `rollback` job there would add a newer `success` that hides a failed deploy or smoke check.
   Run those from the owner's machine, or in a job that declares `environment: production`, which
-  holds the same narrow deploy token. It does not hold `PREPROD_OWNER_EMAIL`: a `seed` of an app
-  that declares a contact column or a free-text column runs from the owner's machine, or as a step of the pre-prod
-  deploy job itself.
+  holds the live deploy token. It does not hold `PREPROD_OWNER_EMAIL`: a `seed` of an app
+  that declares a contact column or a free-text column runs from the owner's machine, or in the
+  deploy workflow's job that declares `environment: preprod-data` and holds the data token. The
+  app's own token in `preprod` has no database permission.
 
 **A release needs the owner's word; the gate is not enough.** Since 2026-12-29 a release to
 live runs only on the owner's explicit word for that release. `release-gate` passing means the
@@ -1862,9 +1872,10 @@ approval first, and reported to the owner after with the report that command pri
 because it only ever returns to a version the owner already approved, and switches off without
 turning anything on. Every other `--apply`
 needs the owner's approval of its plan, a rollback for any other reason or to any other version
-included. And the two GitHub environments that hold the deploy token,
-`preprod` and `production`, take jobs from the `main` branch only: `bootstrap --env preprod`
-sets both and the live `bootstrap` sets `production`, `check-env --repo` fails when it is
+included. And the GitHub environments that hold a Cloudflare token
+(`production` the live deploy token, `preprod` the app's own token and, for an app with a
+database, `preprod-data` the data token) take jobs from the `main` branch only:
+`bootstrap --env preprod` sets them all and the live `bootstrap` sets `production`, `check-env --repo` fails when it is
 missing, and it was set by hand on
 `election-atlas` and `site-themes` on 2026-12-29 (read back that day: a custom branch policy
 with the one entry `main` on all four environments).
@@ -2019,7 +2030,7 @@ environment's secret.
 `release-gate` needs `contents: read` and `deployments: read` on the job's token, and takes the
 release's `version` ([the gate's version rule](#the-gates-version-rule)): an app that records no
 versions leaves it out, and the step goes before the deploy. `check-env`
-reads the repo's two environments with the job's token unless `files-only` is `"true"`.
+reads the repo's GitHub environments with the job's token unless `files-only` is `"true"`.
 `flags-check` needs a checkout and no token. `rollback` takes `broken`, `seen` and `by` for a
 broken live release (all empty: the plain rollback). `flags-record-check` needs a checkout that
 holds the commit pre-prod runs, and is a step of the pre-prod deploy job
@@ -2434,11 +2445,18 @@ by eye, and record again what the log holds and the notes do not.**
 Pre-prod gets its own Cloudflare tokens ([The pre-prod tokens](#the-pre-prod-tokens)), and the
 tool looks at what the pre-prod Workers are wired to.
 
+**This version delivers only the tool's part of that plan:** the keys (which token `bootstrap`
+puts where), the `preprod-data` environment, the binding check and the audit read. Rolling the
+keys once a year, the reminder, the daily leak check, the backup of the live switch stores and
+the split of the Election Atlas's deploy job are separate tasks and are not in it. Rewinding a
+database is Cloudflare's own D1 Time Travel.
+
 **By RELEASING.md's rule that is a major version**: `release-gate` also refuses a pre-prod Worker
 that reaches beyond pre-prod, and `check-env --repo` refuses an app with a database whose
 `preprod-data` environment does not exist or takes jobs from another branch than `main`.
 `bootstrap --env preprod` sets another secret than before. `check-bindings` and `audit-read` are
-new commands. The version's number is set when it is cut.
+new commands. The live deploy token in `production` must be able to make the gate's new reads
+([what the gate reads](#the-gates-version-rule)). The version's number is set when it is cut.
 
 What an app does, in this order:
 
@@ -2662,7 +2680,7 @@ touches it, and the plan says so by name:
 - the **setup token** (keychain account `cloudflare-setup-token`) creates the store. Without the
   permission the plan shows a `✗`, exits 2 and creates nothing. `flags restore` works with it too;
 - the **deploy token** (keychain account `cloudflare-deploy-token`, and the
-  `CLOUDFLARE_API_TOKEN` secret of the two GitHub environments) turns switches, `rollback --broken` included, and deploys the
+  `CLOUDFLARE_API_TOKEN` secret of the GitHub environment `production`) turns switches, `rollback --broken` included, and deploys the
   Workers that bind the store. The plan shows a `!` when it cannot even list stores. A token
   that may read but not write passes the plan: that is found at the first flip, which then
   names the permission and the token again.
@@ -3731,7 +3749,7 @@ and its value is never written to a file, a log line or the plan output.
 | `portfolio-app` | `cloudflare-setup-token` | broad setup token; permissions below | Cloudflare API calls from this machine only |
 | `portfolio-app` | `cloudflare-deploy-token` | the narrow deploy token the sub-apps' CI deploys live with | sent to GitHub's `production` environment as `CLOUDFLARE_API_TOKEN`; and, on this machine, the pre-prod commands that read, migrate, set a pre-prod Worker's secrets or roll back, the Workers step of both bootstraps (it asks whether each Worker exists and creates a missing one as a placeholder, which takes `Workers Scripts: Edit`, as every deploy does), and the `flags` commands but `check` and `restore`. For an app with switches it also needs `Workers KV Storage: Edit`: the `flags` commands and `rollback --broken` write the store with it, and it deploys Workers that bind the store. `flags restore` does not use it |
 | `portfolio-app` | `cloudflare-preprod-token-<repo name>` | one app's [pre-prod deploy token](#the-pre-prod-tokens), pasted by hand | sent to that repo's `preprod` environment, then deleted by `bootstrap --env preprod --apply` |
-| `portfolio-app` | `cloudflare-preprod-data-token` | the [pre-prod data token](#the-pre-prod-tokens), pasted by hand | sent to a repo's `preprod-data` environment as `CLOUDFLARE_API_TOKEN` |
+| `portfolio-app` | `cloudflare-preprod-data-token` | the [pre-prod data token](#the-pre-prod-tokens), pasted by hand | sent to a repo's `preprod-data` environment as `CLOUDFLARE_API_TOKEN` by every `bootstrap --env preprod --apply`, over the one that is there, and kept: it must hold the current token |
 | `portfolio-app` | `preprod-checks-client-id`, `preprod-checks-client-secret` | the pre-prod service token's two values | written by `bootstrap-site --env preprod --apply`; sent to a repo's `preprod` environment as `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET` |
 
 The setup token's permissions, as the Cloudflare dashboard names them. Some reads name a missing

@@ -59,11 +59,31 @@ test("the app's own token replaces what preprod holds, then leaves the keychain;
   assert.ok(!(APP_KEY in w.local.keychain));
   assert.equal(w.local.keychain[DATA_KEY], DATA_TOKEN, "the shared data token stays for the next app");
 
-  w.local.keychain[DATA_KEY] = "a-newer-data-token";
   const again = await bootstrap(w, clone, "--apply");
   assert.match(again.out, /✓ secret CLOUDFLARE_API_TOKEN is set and is left as it is \(keychain portfolio-app\/cloudflare-preprod-token-demo holds no new token/);
-  assert.match(again.out, /✓ secret CLOUDFLARE_API_TOKEN is set in preprod-data/);
-  assert.deepEqual(secretsSet(again).filter((c) => c.args[2] === "CLOUDFLARE_API_TOKEN"), []);
+  assert.equal(environments(w).preprod.values.CLOUDFLARE_API_TOKEN, PREPROD_TOKEN);
+});
+
+test("a data token in the keychain replaces what preprod-data holds and stays there; with no entry the secret is left", async () => {
+  const w = world();
+  const clone = cloneWith(files());
+  await bootstrap(w, clone, "--apply");
+  assert.equal(environments(w)["preprod-data"].values.CLOUDFLARE_API_TOKEN, DATA_TOKEN);
+
+  w.local.keychain[DATA_KEY] = "a-newer-data-token";
+  const plan = await bootstrap(w, clone);
+  assert.match(plan.out, /\+ set secret CLOUDFLARE_API_TOKEN in preprod-data from keychain portfolio-app\/cloudflare-preprod-data-token \(the data token\), replacing the one that is set; the keychain entry is kept/);
+  assert.equal(environments(w)["preprod-data"].values.CLOUDFLARE_API_TOKEN, DATA_TOKEN, "a plan sets nothing");
+  const renewed = await bootstrap(w, clone, "--apply");
+  assert.equal(renewed.code, 0, renewed.out);
+  assert.equal(environments(w)["preprod-data"].values.CLOUDFLARE_API_TOKEN, "a-newer-data-token");
+  assert.equal(w.local.keychain[DATA_KEY], "a-newer-data-token");
+  assert.ok(!(renewed.out + plan.out).includes("a-newer-data-token"), "the token is not printed");
+
+  delete w.local.keychain[DATA_KEY];
+  const without = await bootstrap(w, clone, "--apply");
+  assert.match(without.out, /✓ secret CLOUDFLARE_API_TOKEN is set in preprod-data and is left as it is/);
+  assert.deepEqual(secretsSet(without).filter((c) => c.args[2] === "CLOUDFLARE_API_TOKEN"), []);
 });
 
 test("with no pre-prod token yet the live one is not put in its place, and the rest of the bootstrap still runs", async () => {

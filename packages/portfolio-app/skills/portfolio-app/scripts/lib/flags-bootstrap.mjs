@@ -59,7 +59,7 @@ export async function planFlagStore({ cf, deployCf }, { repo, environment, confi
     line("deploy-token", "ok", `the deploy token may read key-value stores (whether it may also write is known only at the first flip; it needs "${KV_PERMISSION}")`);
   } catch (err) {
     if (!refused(err)) throw err;
-    line("deploy-token", "warn", `the deploy token (keychain account ${DEPLOY_TOKEN_ACCOUNT}, and the CLOUDFLARE_API_TOKEN secret of the GitHub environments) may not read key-value stores — add "${KV_PERMISSION}" to it; until then no switch can be shown or turned, and a deploy of a Worker that binds the store may be refused`);
+    line("deploy-token", "warn", `the deploy token (keychain account ${DEPLOY_TOKEN_ACCOUNT}, and the CLOUDFLARE_API_TOKEN secret of the GitHub environment ${PRODUCTION}) may not read key-value stores — add "${KV_PERMISSION}" to it; until then no switch can be shown or turned, and a deploy of a Worker that binds the store may be refused`);
   }
   if (!known) return actions;
 

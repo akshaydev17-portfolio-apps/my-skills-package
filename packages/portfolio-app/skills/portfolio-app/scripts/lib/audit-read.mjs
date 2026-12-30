@@ -8,8 +8,8 @@
 // The tokens are known by name. `preprod-data` may call the account's D1 paths and the
 // analytics endpoint. `preprod-<app>` may call its own `<app>…-preprod` Workers, read the
 // Access layout and read the zone and its routes; one named with `--d1-key` may also call
-// what `preprod-data` may (the Election Atlas, until its deploy job is split). Every token
-// may ask to verify itself. Every other call by a `preprod-` token is reported, refused or not.
+// what `preprod-data` may (the Election Atlas, until its deploy job is split). Every other
+// call by a `preprod-` token is reported, refused or not.
 
 import { listAuditLogs } from "./cloudflare.mjs";
 
@@ -26,7 +26,6 @@ export const logPath = (uri) => String(uri ?? "").replace(/^https?:\/\/[^/]+/, "
 export function withinRule(key, method, path, { d1Keys = [] } = {}) {
   const read = method === "GET";
   const at = (pattern) => new RegExp(`^${pattern}$`).test(path);
-  if (read && at(`${ACCOUNT}/tokens/verify`)) return true;
   const database = at(`${ACCOUNT}/d1/.*`) || at("/graphql");
   if (key === DATA_KEY) return database;
   if (database && d1Keys.includes(key)) return true;

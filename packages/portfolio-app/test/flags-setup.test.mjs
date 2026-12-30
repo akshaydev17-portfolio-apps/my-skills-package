@@ -63,7 +63,7 @@ test("the plan says plainly which token lacks the key-value permission", async (
   noDeploy.site.kvDeny = { deploy: "all" };
   const warned = await bootstrap(noDeploy, clone);
   assert.equal(warned.code, 0, warned.out);
-  assert.match(warned.out, /! the deploy token \(keychain account cloudflare-deploy-token, and the CLOUDFLARE_API_TOKEN secret of the GitHub environments\) may not read key-value stores — add "Workers KV Storage: Edit" to it/);
+  assert.match(warned.out, /! the deploy token \(keychain account cloudflare-deploy-token, and the CLOUDFLARE_API_TOKEN secret of the GitHub environment production\) may not read key-value stores — add "Workers KV Storage: Edit" to it/);
   noSecrets(blocked.out + warned.out);
 });
 

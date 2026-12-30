@@ -664,6 +664,7 @@ test("bootstrap --env preprod creates both pre-prod Workers of a new app, with t
   assert.ok(applied.http.calls.filter(isWorkerCall).every((c) => c.token === "deploy"), "every Worker call carries the deploy token, the one the deploy will ask with");
   noSecrets(planned.out + applied.out);
 
+  delete world.local.keychain["cloudflare-preprod-data-token"];
   const again = await preprodBootstrap(world, "--apply");
   assert.equal(again.code, 0, again.out);
   assert.match(again.out, /✓ Worker "demo-backend-preprod" exists and still serves the placeholder — --apply uploads nothing, waits/);
