@@ -2,7 +2,7 @@
 # Inputs reach the tool as environment variables, never as text in the shell line.
 # The job needs Node 20 or newer on its PATH.
 name: portfolio-app check-workers
-description: "Refuse a deploy, before anything is migrated, unless Cloudflare reports every Worker the job is about to deploy. Reads the API only; it never creates a Worker."
+description: "Refuse a deploy, before anything is deployed, unless Cloudflare reports every Worker the job is about to deploy. Reads the API only; it never creates a Worker."
 inputs:
   env:
     description: "preprod or production."

@@ -824,7 +824,7 @@ test("with no contact column declared the owner's address is not needed, and is 
   const without = scene({ declared: noContactColumns("demo"), dump: OWNER_ONLY });
   const refused = await seed(without, { owner: null });
   assert.equal(refused.code, 1);
-  assert.match(refused.out, /does not name invites\.sent_to, users\.email, and in "demo-preprod" a value there is shaped like an email address that is not a placeholder \(the owner's address did not reach this run, so the owner's own counts as anyone's: in a job that declares "environment: preprod", give the action the input "preprod-owner-email: \$\{\{ secrets\.PREPROD_OWNER_EMAIL \}\}"/);
+  assert.match(refused.out, /does not name invites\.sent_to, users\.email, and in "demo-preprod" a value there is shaped like an email address that is not a placeholder \(the owner's address did not reach this run, so the owner's own counts as anyone's: in a job that declares "environment: preprod-data", give the action the input "preprod-owner-email: \$\{\{ secrets\.PREPROD_OWNER_EMAIL \}\}"/);
   assert.deepEqual(rows(without.twin, APP_TABLES), []);
   assertSaysNoValue(refused.out);
 

@@ -156,8 +156,9 @@ pre-prod (preprod.<domain>, every app behind one sign-in app; the README has the
       Asks Cloudflare, on the three endpoints a deploy asks and five rounds in a row (about
       12 seconds a Worker), whether every Worker the job is about to deploy exists, and
       refuses at the first round in which one does not, naming the bootstrap command
-      that creates it. It runs before migrate, so nothing is migrated for a deploy that
-      would have to create a Worker. Reads only: it never creates anything.
+      that creates it. In production it runs before migrate, so nothing is migrated for a
+      deploy that would have to create a Worker; in preprod the preprod-data job has already
+      migrated the disposable copy. Reads only: it never creates anything.
   portfolio-app migrate --env <preprod|production> [--clone <dir>] [--wrangler <path>…]
       Applies pending D1 migrations: bookmark, apply, foreign-key check, and which tables'
       row counts changed. In
@@ -449,7 +450,7 @@ async function checkEnvCommand(values, { run, log }) {
   for (const line of contacts.lines) log(`${line.ok ? "✓" : "✗"} ${line.reason}`);
   if (result.ok && !contacts.ok) log("the configs pass, but the contact columns are NOT declared — refusing: a seed would copy other people's addresses into pre-prod as they are");
   const filesOk = result.ok && contacts.ok;
-  // With the repo named, the two GitHub environments must take jobs from main only.
+  // With the repo named, the GitHub environments must take jobs from main only.
   if (!values.repo || values["files-only"]) {
     if (!values["files-only"]) log(`· the GitHub environments were not read (pass --repo <owner/name> to also require that "${PREPROD}", "${PRODUCTION}" and, for an app with a database, "${PREPROD_DATA}" take jobs from ${RELEASE_BRANCH} only)`);
     return filesOk ? 0 : 1;
@@ -575,7 +576,7 @@ async function verifyDeployCommand(values, deps) {
 }
 
 /**
- * The guard a deploy job runs before migrate: every Worker it is about to deploy must exist
+ * The guard a deploy job runs before it deploys (in production before migrate too): every Worker it is about to deploy must exist
  * already. A deploy must never be what creates a Worker (workers.mjs has the why).
  */
 async function checkWorkersCommand(values, deps) {
@@ -589,7 +590,7 @@ async function checkWorkersCommand(values, deps) {
     deps.log(`${environment}: every Worker this job deploys exists, so the deploy creates none`);
     return 0;
   }
-  deps.log(`${environment}: refusing, before anything is migrated or deployed. A deploy must not be what creates a Worker: Cloudflare can answer "This Worker does not exist" about one it has just created, and wrangler stops there, after the database was migrated.`);
+  deps.log(`${environment}: refusing, before anything is deployed. A deploy must not be what creates a Worker: Cloudflare can answer "This Worker does not exist" about one it has just created, and wrangler stops there, after the database was migrated.`);
   deps.log(`Create it from the owner's machine, which waits until Cloudflare reports it, then run this job again:`);
   deps.log(environment === PREPROD
     ? `  portfolio-app bootstrap --env ${PREPROD} --repo ${repo} --clone <dir> --apply`

@@ -11,7 +11,7 @@
 //                 placeholder, and waits here, where waiting is safe, until Cloudflare reports
 //                 it on every endpoint a deploy asks, several rounds in a row. It prints how
 //                 long that took and how many "not found" answers it got on the way.
-//   check-workers (a deploy job's step, before anything is migrated) asks the same endpoints
+//   check-workers (a deploy job's step, before the deploy, and in production before migrate) asks the same endpoints
 //                 as many rounds in a row, and refuses at the first round in which a Worker is
 //                 not reported. It creates nothing.
 //
@@ -407,7 +407,7 @@ export async function applyWorkers({ deployCf, sleep, now, log }, actions) {
 }
 
 /**
- * The guard a deploy job runs before it migrates or deploys anything: each Worker must be
+ * The guard a deploy job runs before it deploys anything, and in production before it migrates: each Worker must be
  * reported on all three endpoints, `rounds` rounds in a row, as bootstrap's wait asks. The first
  * round that misses one refuses that Worker: a deploy must not start then. Reads only.
  * It ends after `rounds` rounds for each Worker, and a request Cloudflare does not answer in full

@@ -45,13 +45,13 @@
 // that is empty once trimmed hold no address and stay as they are.
 //
 // The owner's address reaches a run as PREPROD_OWNER_EMAIL, a secret of the repo's GitHub
-// `preprod` environment that `bootstrap --env preprod` sets from the config on the owner's
+// environments `preprod-data` and `preprod` that `bootstrap --env preprod` sets from the config on the owner's
 // machine. It is never printed and never an argument of a child process.
 
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { databasesOf } from "./configs.mjs";
-import { PREPROD, PRODUCTION } from "./env.mjs";
+import { PREPROD, PREPROD_DATA, PRODUCTION } from "./env.mjs";
 import { parseJsonc } from "./wrangler-config.mjs";
 
 export const CONTACTS_FILE = "preprod/contact-columns.json";
@@ -512,7 +512,7 @@ export function checkContactColumns(cloneDir, configs) {
 }
 
 /** Where a run that lacks the owner's address can get it. No value is ever part of this. */
-export const OWNER_EMAIL_HOW = `in a job that declares "environment: ${PREPROD}", give the action the input "preprod-owner-email: \${{ secrets.${OWNER_EMAIL_SECRET} }}" (bootstrap --env ${PREPROD} --apply sets that secret); on the owner's machine it is read from the tool's config`;
+export const OWNER_EMAIL_HOW = `in a job that declares "environment: ${PREPROD_DATA}", give the action the input "preprod-owner-email: \${{ secrets.${OWNER_EMAIL_SECRET} }}" (bootstrap --env ${PREPROD} --apply sets that secret); on the owner's machine it is read from the tool's config`;
 
 /** `raw` as the owner's address, trimmed and lower-cased; throws, without quoting it, when it is not one address. */
 export function ownerFromSecret(raw) {

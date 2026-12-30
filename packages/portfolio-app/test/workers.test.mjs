@@ -928,7 +928,7 @@ test("check-workers refuses a Worker Cloudflare does not report, names the boots
   assert.equal(r.code, 1, r.out);
   assert.match(r.out, /^✓ Worker "demo-backend-preprod" exists/);
   assert.match(r.out, /^✗ Worker "demo-frontend-preprod" is not reported by Cloudflare on workers\/services\/<name>, workers\/workers\/<name>, workers\/scripts\/<name>\/subdomain$/m);
-  assert.match(r.out, /^preprod: refusing, before anything is migrated or deployed\. A deploy must not be what creates a Worker/m);
+  assert.match(r.out, /^preprod: refusing, before anything is deployed\. A deploy must not be what creates a Worker/m);
   assert.match(r.out, /^ {2}portfolio-app bootstrap --env preprod --repo owner\/demo --clone <dir> --apply$/m);
   assert.deepEqual(r.http.calls.filter(isWrite.http), [], "the guard never creates anything");
   assert.deepEqual(r.proc.calls.filter(isWrite.process), []);

@@ -645,7 +645,8 @@ each, plans:
   that names the key; the tool does not pick one. The plan line says which of the two it comes
   from and never the address, and `--apply` sends it to `gh` on stdin. A secret that is already
   set is left alone: to change it, set it by hand
-  (`gh secret set PREPROD_OWNER_EMAIL --env preprod --repo <owner/name>`). A repo with a
+  (`gh secret set PREPROD_OWNER_EMAIL --env preprod-data --repo <owner/name>`, and the same with
+  `--env preprod`). A repo with a
   database and no declaration for it gets a `!` line saying that `check-env`, `seed` and
   `migrate --env preprod` refuse it.
 - **Worker secrets**: those the app lists in `preprod/secrets.json`, set in the same run that
@@ -769,8 +770,10 @@ is not a fix.
 1. **`bootstrap` creates the Workers and waits**, on the owner's machine, where waiting is safe
    and nothing has been migrated. `bootstrap --env preprod` does it for each `<worker>-preprod`,
    `bootstrap` without `--env` for each live Worker.
-2. **`check-workers` refuses**, in the deploy job and before `migrate`, to go on when
-   Cloudflare does not report a Worker the job is about to deploy.
+2. **`check-workers` refuses**, in the deploy job, to go on when Cloudflare does not report a
+   Worker the job is about to deploy. In production it runs before `migrate`. In pre-prod the
+   `preprod-data` job has migrated the database before the deploy job starts, and the data token
+   cannot read Workers; that order is accepted, because the pre-prod database is a disposable copy.
 
 **What `--apply` does for a Worker that is not there.**
 
@@ -887,8 +890,9 @@ first; the job refuses until it has run).
 portfolio-app check-workers --env <preprod|production> [--repo <owner/name>] [--clone <dir>] [--wrangler <path>…]
 ```
 
-It is a command and action of its own (`actions/check-workers`), placed **before `migrate`** in
-a deploy job. It is not part of `check-env` or `check-access`: `check-env` reads files and
+It is a command and action of its own (`actions/check-workers`), a step of the
+deploy job: in production **before `migrate`**, in pre-prod before the deploy, after the
+`preprod-data` job has migrated. It is not part of `check-env` or `check-access`: `check-env` reads files and
 GitHub settings and is given no Cloudflare token, on purpose, and `check-access` answers a
 different question (who may sign in) with a different permission, so a job that fails on one
 says which thing is wrong. It asks the same three endpoints, 5 rounds in a row and 3 seconds
@@ -900,7 +904,7 @@ apart as the bootstrap's wait does, for each Worker the job deploys in that envi
 
   ```
   ✗ Worker "time-track-backend-preprod" is not reported by Cloudflare on workers/services/<name>, workers/workers/<name>, workers/scripts/<name>/subdomain
-  preprod: refusing, before anything is migrated or deployed. A deploy must not be what creates a Worker: …
+  preprod: refusing, before anything is deployed. A deploy must not be what creates a Worker: …
   Create it from the owner's machine, which waits until Cloudflare reports it, then run this job again:
     portfolio-app bootstrap --env preprod --repo owner/time-track --clone <dir> --apply
   ```
@@ -1076,7 +1080,9 @@ It looks at the Workers the clone's configs name and at no other.
 portfolio-app audit-read [--d1-key <token name>…]
 ```
 
-Reads the account's audit log for the last 48 hours with the live deploy token and
+Reads the account's audit log for the last 48 hours with the live deploy token, which
+needs `Account Settings: Read` on the account for it (Cloudflare's API reference also accepts
+`Audit Logs Read`); without it the run fails with Cloudflare's refusal. It
 reports every call a token named `preprod-…` made that no deploy job makes, with the caller's
 address, refused calls included. `preprod-data` may call the D1 paths and `/graphql`.
 `preprod-<app>` may call its own `<app>…-preprod` Workers, read the Access apps, policies and
@@ -1659,7 +1665,7 @@ text than a scanned one. Its limits:
   in `check-env`'s output for a reviewer to read.
 
 **The owner's address** reaches a run as `PREPROD_OWNER_EMAIL`. In a job it is a secret of the
-repo's GitHub `preprod` environment, which `bootstrap --env preprod --apply` sets
+repo's GitHub environment `preprod-data` (and of `preprod`), which `bootstrap --env preprod --apply` sets
 ([above](#bootstrap---env-preprod-an-apps-twins)), handed to the step by the `seed` and
 `migrate` actions' `preprod-owner-email` input. On the owner's machine, when the variable is
 not set, the commands read it from the config file by the same rule `bootstrap` uses. The tool
@@ -1668,9 +1674,10 @@ child process: the rewrite's statements are written to a file in a directory of 
 the checkout, readable by the user alone, and deleted as soon as wrangler has run it, as the
 dump is, and those of the redaction and the scan to another, handled the same way; the proof's query does not name it at all, and the values that query returns are
 compared in memory. Nothing with the address in it is left on the runner, and nothing is
-written where a later step could upload or cache it. The secret exists in `preprod` only, so a
-`seed` step runs in the pre-prod deploy job or from the owner's machine: a job that declares
-`environment: production` is not given it and is refused.
+written where a later step could upload or cache it. A `seed` step runs in
+the job that declares `environment: preprod-data`, or from the owner's machine. Only an app whose
+own `preprod` token has `D1` Edit seeds in its pre-prod deploy job. A job that declares
+`environment: production` is not given the secret and is refused.
 
 **A column prod does not have yet.** A seed copies prod's schema, and the declaration is the
 repo's, so a declared contact column can be missing from the copy: a pending migration adds it, a pending
@@ -2012,7 +2019,8 @@ deploy job runs, so an app's workflow needs no npm install:
 `actions/` holds `check-env`, `check-access`, `check-workers`, `migrate`, `seed`,
 `verify-deploy`, `status`, `release-gate`, `release-tag`, `rollback`, `flags-check` and
 `flags-record-check`.
-`check-workers` goes before `migrate`, and before any step of the app's own that migrates
+In production `check-workers` goes before `migrate`, and before any step of the app's own that
+migrates; in pre-prod `migrate` has run in the `preprod-data` job before it
 ([Workers exist before their first deploy](#workers-exist-before-their-first-deploy)). Each
 runs this package's script from the action's own checkout
 (`$GITHUB_ACTION_PATH/../../packages/portfolio-app/…`) as `portfolio-app action <command>`,
@@ -2020,13 +2028,12 @@ which reads its flags from `INPUT_*` environment variables: an input is never pa
 shell line. An input is named after the flag it sets; a repeatable flag takes one value per
 line. The job needs Node 20 or newer; `migrate` and `seed` also download wrangler with `npx`.
 `migrate` and `seed` take one input that is not a flag, `preprod-owner-email`
-(`${{ secrets.PREPROD_OWNER_EMAIL }}`, in a job that declares `environment: preprod`): it
+(`${{ secrets.PREPROD_OWNER_EMAIL }}`, in the job that declares `environment: preprod-data`
+([The pre-prod tokens](#the-pre-prod-tokens)), or in the pre-prod deploy job of an app whose own
+token has `D1` Edit): it
 reaches the tool as the environment variable `PREPROD_OWNER_EMAIL`, like the two credentials,
 and an app that declares no column, contact or free text, leaves it out (given all the same, it lets the scan
 tell the owner's address from another person's).
-The job that copies the data declares `environment: preprod-data` instead
-([The pre-prod tokens](#the-pre-prod-tokens)), and takes `preprod-owner-email` from that
-environment's secret.
 `release-gate` needs `contents: read` and `deployments: read` on the job's token, and takes the
 release's `version` ([the gate's version rule](#the-gates-version-rule)): an app that records no
 versions leaves it out, and the step goes before the deploy. `check-env`
@@ -2034,7 +2041,8 @@ reads the repo's GitHub environments with the job's token unless `files-only` is
 `flags-check` needs a checkout and no token. `rollback` takes `broken`, `seen` and `by` for a
 broken live release (all empty: the plain rollback). `flags-record-check` needs a checkout that
 holds the commit pre-prod runs, and is a step of the pre-prod deploy job
-itself, after its smoke check ([The recorded check](#the-recorded-check-before-a-switch-goes-on-in-live)).
+itself, after its smoke check, only while the `preprod` token may write key-value stores: an app's
+own pre-prod token may not, and the check is recorded from the fleet's machine ([The recorded check](#the-recorded-check-before-a-switch-goes-on-in-live)).
 `release-tag` is the last step of the release job, after `verify-deploy`: it pushes the
 release's tag to the app's repository, so the job's token needs `contents: write` and the
 checkout is made with `fetch-depth: 0` (the released commit, `origin/main` and the tags). It
@@ -2456,7 +2464,8 @@ that reaches beyond pre-prod, and `check-env --repo` refuses an app with a datab
 `preprod-data` environment does not exist or takes jobs from another branch than `main`.
 `bootstrap --env preprod` sets another secret than before. `check-bindings` and `audit-read` are
 new commands. The live deploy token in `production` must be able to make the gate's new reads
-([what the gate reads](#the-gates-version-rule)). The version's number is set when it is cut.
+([what the gate reads](#the-gates-version-rule)), and on the fleet's machine it needs
+`Account Settings: Read` on the account for `audit-read`. The version's number is set when it is cut.
 
 What an app does, in this order:
 
@@ -2468,7 +2477,8 @@ What an app does, in this order:
    the deploy job into a job that declares `environment: preprod-data`, and remove a
    `flags-record-check` step from the deploy job. A per-app token has no database permission, so
    the old workflow fails with it. An app whose deploy job keeps its database steps needs `D1`
-   Edit on its own token.
+   Edit on its own token. `check-workers` stays in the deploy job, so in pre-prod it now runs after
+   the database is migrated; in production it stays before `migrate`.
 
 `PREPROD_OWNER_EMAIL` is set in both environments: the job that copies reads it from
 `preprod-data`, and a workflow that still seeds in its deploy job reads it from `preprod`.
