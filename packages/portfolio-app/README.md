@@ -2465,7 +2465,7 @@ tool looks at what the pre-prod Workers are wired to.
 
 **This version delivers only the tool's part of that plan:** the keys (which token `bootstrap`
 puts where), the `preprod-data` environment, the binding check and the audit read. Rolling the
-keys once a year, before their shared end date, the reminder, the daily leak check, the backup of the live switch stores and
+keys once a year, before their shared end date, the reminder, the daily leak check and
 the split of the Election Atlas's deploy job are separate tasks and are not in it. Rewinding a
 database is Cloudflare's own D1 Time Travel.
 
@@ -2551,8 +2551,7 @@ and in production `--word`.
 
 The whole command works with the **setup token**, on the owner's machine: it reads the bucket,
 reads and writes the store, and creates one that is gone. The deploy token gets no R2
-permission: every app's CI holds it, pre-prod's jobs included, and that permission covers every
-bucket of the account.
+permission: every app's CI holds it, and that permission covers every bucket of the account.
 
 - The switch states, the release record, the release notes and recorded checks are written **as
   a new write** with the snapshot's content, on top of the copies the store has. Putting the old
