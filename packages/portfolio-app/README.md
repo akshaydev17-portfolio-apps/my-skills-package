@@ -1922,9 +1922,9 @@ release's tag to the app's repository, so the job's token needs `contents: write
 checkout is made with `fetch-depth: 0` (the released commit, `origin/main` and the tags). It
 takes `sha` and `version` and always applies
 ([A release's version and its tag](#a-releases-version-and-its-tag)).
-There is no action for `bootstrap`
-or `bootstrap-site`, which need the setup token, none for `verify`, and none for the commands
-that turn a switch, which must not run in a job that declares `preprod` or `production`. The one
+There is no action for `bootstrap`,
+`bootstrap-site` or `flags restore`, which need the setup token, none for
+`verify`, and none for the commands that turn a switch, which must not run in a job that declares `preprod` or `production`. The one
 action that changes a switch is `rollback` with `broken`, which can only switch off.
 
 `@v2.0.0` is a fixed tag: one version of the actions, on one commit. It cannot be moved or
@@ -2363,10 +2363,15 @@ portfolio-app flags restore --env production --from 2027-01-19                  
 portfolio-app flags restore --env production --from 2027-01-19 --by <name> --word "<the owner's words>" --apply
 ```
 
-The plan reads the newest complete snapshot of that day (`--from` also takes the whole stamp of
-one) and says which keys differ. It writes nothing. `--apply` needs `--by`, and in production
-`--word`. It reads the bucket and writes the store with the deploy token, which needs
-`Workers R2 Storage: Read` besides the key-value permission.
+The plan reads the newest complete snapshot of that day and says which keys differ and **every
+switch that goes on or off**, as `flags on` does. When the commit the environment runs cannot be
+read, it names them as they are stored and says so. It writes nothing. `--apply` needs `--by`,
+and in production `--word`.
+
+The whole command works with the **setup token**, on the owner's machine: it reads the bucket,
+reads and writes the store, and creates one that is gone. The deploy token gets no R2
+permission: every app's CI holds it, pre-prod's jobs included, and that permission covers every
+bucket of the account.
 
 - The switch states, the release record, the release notes and recorded checks are written **as
   a new write** with the snapshot's content, on top of the copies the store has. Putting the old
@@ -2374,8 +2379,8 @@ one) and says which keys differ. It writes nothing. `--apply` needs `--by`, and 
   `versions/`, and the next one would write that back over the restored key.
 - Log entries and copies that are missing or changed go back as they were. Nothing is deleted:
   keys newer than the snapshot stay.
-- The run adds one log entry of kind `restore`, then waits up to three minutes for the store to
-  show what it wrote.
+- The run adds one log entry of kind `restore`, with the switches that went on or off, then
+  waits up to three minutes for the store to show what it wrote.
 
 **What it brings back is the whole state of that moment.** A switch that was on then is on
 again, with no recorded pre-prod check asked for, and releases, notes and checks recorded after
@@ -2513,7 +2518,7 @@ that is already live without re-planning its Access apps. A full `bootstrap`, wi
 touches it, and the plan says so by name:
 
 - the **setup token** (keychain account `cloudflare-setup-token`) creates the store. Without the
-  permission the plan shows a `✗`, exits 2 and creates nothing;
+  permission the plan shows a `✗`, exits 2 and creates nothing. `flags restore` works with it too;
 - the **deploy token** (keychain account `cloudflare-deploy-token`, and the
   `CLOUDFLARE_API_TOKEN` secret of the two GitHub environments) turns switches, `rollback --broken` included, and deploys the
   Workers that bind the store. The plan shows a `!` when it cannot even list stores. A token
@@ -2805,8 +2810,9 @@ portfolio-app flags off --env <env> --flag <name>… --by <name>
 portfolio-app flags log --env <env> [--entry <id>]
 ```
 
-They run in a clone of the app, read the deploy token as `status` does, and take `--repo` when
-the clone has no GitHub origin. `--by` (or `PORTFOLIO_APP_OPERATOR`) is the operator's name; an
+They run in a clone of the app, read the deploy token as `status` does
+([`flags restore`](#flags-restore-a-store-as-a-snapshot-has-it) alone reads the setup token), and
+take `--repo` when the clone has no GitHub origin. `--by` (or `PORTFOLIO_APP_OPERATOR`) is the operator's name; an
 email address is refused.
 
 | command | environment | it requires | besides the write |
@@ -3579,7 +3585,7 @@ and its value is never written to a file, a log line or the plan output.
 | service | account | token | used for |
 |---|---|---|---|
 | `portfolio-app` | `cloudflare-setup-token` | broad setup token; permissions below | Cloudflare API calls from this machine only |
-| `portfolio-app` | `cloudflare-deploy-token` | the narrow deploy token the sub-apps' CI deploys with | sent to GitHub as `CLOUDFLARE_API_TOKEN`; and, on this machine, the pre-prod commands that read, migrate, set a pre-prod Worker's secrets or roll back, the Workers step of both bootstraps (it asks whether each Worker exists and creates a missing one as a placeholder, which takes `Workers Scripts: Edit`, as every deploy does), and the `flags` commands. For an app with switches it also needs `Workers KV Storage: Edit`: the `flags` commands and `rollback --broken` write the store with it, and it deploys Workers that bind the store. `flags restore` also needs `Workers R2 Storage: Read`, to read the backup bucket |
+| `portfolio-app` | `cloudflare-deploy-token` | the narrow deploy token the sub-apps' CI deploys with | sent to GitHub as `CLOUDFLARE_API_TOKEN`; and, on this machine, the pre-prod commands that read, migrate, set a pre-prod Worker's secrets or roll back, the Workers step of both bootstraps (it asks whether each Worker exists and creates a missing one as a placeholder, which takes `Workers Scripts: Edit`, as every deploy does), and the `flags` commands but `check` and `restore`. For an app with switches it also needs `Workers KV Storage: Edit`: those `flags` commands and `rollback --broken` write the store with it, and it deploys Workers that bind the store. `flags restore` does not use it |
 | `portfolio-app` | `preprod-checks-client-id`, `preprod-checks-client-secret` | the pre-prod service token's two values | written by `bootstrap-site --env preprod --apply`; sent to a repo's `preprod` environment as `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET` |
 
 The setup token's permissions, as the Cloudflare dashboard names them. Some reads name a missing
@@ -3594,12 +3600,12 @@ after fixing the token resumes safely, since every step only fills in what is mi
 |---|---|
 | Account · Access: Apps and Policies · Edit | every run: Access policies and apps (a `--public` run only reads the apps) |
 | Account · D1 · Edit | every `bootstrap` run: the D1 database |
-| Account · Workers R2 Storage · Edit | `--public` or `--env preprod`, when the clone binds an R2 bucket; `bootstrap-site`, for the backup bucket and its rules |
+| Account · Workers R2 Storage · Edit | `--public` or `--env preprod`, when the clone binds an R2 bucket; `bootstrap-site`, for the backup bucket and its rules; `flags restore`, which reads that bucket |
 | Zone · Zone · Read, on the site's zone | `--public`: finding the zone id for the routes |
 | Zone · Workers Routes · Edit, on the site's zone | `--public`: listing, creating and replacing (deleting the old pair of) the route |
 | Account · Workers Scripts · Read | `--public`: checking the Worker is deployed before routing to it |
-| Account · Workers Scripts · Edit | `bootstrap-site`, and a `bootstrap` that creates a switch store once the backup Worker exists: uploading that Worker |
-| Account · Workers KV Storage · Edit | `bootstrap-site`, which lists the stores to back up; `bootstrap --flags-only`, and any `bootstrap` of a repo with a `flags.json`: finding and creating the app's switch store. Without it the plan shows a `✗` naming this permission and this token |
+| Account · Workers Scripts · Edit | `bootstrap-site`, and a `bootstrap` that creates a switch store once the backup Worker exists: uploading that Worker; `flags restore`, which reads the commit the app's Workers run |
+| Account · Workers KV Storage · Edit | `bootstrap-site`, which lists the stores to back up; `flags restore`, which reads and writes the store and creates one that is gone; `bootstrap --flags-only`, and any `bootstrap` of a repo with a `flags.json`: finding and creating the app's switch store. Without it the plan shows a `✗` naming this permission and this token |
 | Account · Access: Service Tokens · Edit | `bootstrap-site --env preprod`: listing and creating the service token. A token that lacks it can pass the plan and be refused at `--apply`: see "Run for real, reported by the operator" under the pre-prod research notes |
 
 Create each once (the `-w` with no value makes `security` prompt for it, so it stays out of

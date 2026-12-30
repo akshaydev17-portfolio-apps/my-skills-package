@@ -66,11 +66,37 @@ test("a listing that cannot be finished, a key that is listed and not given, and
   assert.equal(parsed(broken, "b-flags.2027-01-19T032300Z.json").complete, true, "the other store is still copied");
 });
 
-test("the Worker has a timer handler and no other, imports nothing, and reads no secret", async () => {
+test("a key whose read fails is named as unread, and every other key is still copied", async () => {
+  const objects = {};
+  const env = bindings({ "a-flags": { releases: "{}", state: '{"v":1}', "log/x": "{}" } }, objects);
+  const { get } = env["a-flags"];
+  env["a-flags"].get = async (name) => {
+    if (name === "releases") throw new Error("read timed out");
+    return await get(name);
+  };
+  await assert.rejects(backup(env, { now: () => AT }), (err) => {
+    assert.match(err.message, /a-flags: read timed out/);
+    assert.match(err.message, /1 key\(s\) not read/);
+    assert.doesNotMatch(err.message, /not all listed/);
+    return true;
+  });
+  const partial = parsed(objects, "a-flags.2027-01-19T032300Z.partial.json");
+  assert.deepEqual(partial.unread, ["releases"]);
+  assert.deepEqual({ ...partial.keys }, { state: '{"v":1}', "log/x": "{}" });
+});
+
+test("the Worker has a timer handler and no other, and a run makes no request and touches its bindings only", async (t) => {
   assert.deepEqual(Object.keys(worker), ["scheduled"]);
   // workerd refuses to start an entry module that exports anything but a handler or a function.
   for (const [name, value] of Object.entries(entry)) assert.ok(name === "default" || typeof value === "function", name);
-  assert.doesNotMatch(backupSource(), /^import |\brequire\(|\bfetch\(|Authorization|TOKEN/m);
+  t.mock.method(globalThis, "fetch", async () => { throw new Error("the Worker made a request"); });
+  t.mock.method(console, "log", () => {});
+  const read = new Set();
+  const objects = {};
+  const env = new Proxy(bindings({ "a-flags": { state: "{}" } }, objects), { get: (target, name) => (read.add(name), target[name]) });
+  await worker.scheduled({}, env);
+  assert.equal(Object.keys(objects).length, 1);
+  assert.deepEqual([...read].sort(), ["BACKUP", "STORES", "a-flags"]);
 });
 
 // --- bootstrap ----------------------------------------------------------------------------------
@@ -183,6 +209,23 @@ test("the bootstrap that creates a store gives it to the backup Worker; with no 
   assert.deepEqual(world.site.backup.crons, ["23 3 * * *"], "the timer is as it was");
 });
 
+test("a live bootstrap whose backup step is refused has still created the app's Workers, and says what is left", async () => {
+  const world = flagsWorld({ stores: false });
+  assert.equal((await site(world, "--apply")).code, 0);
+  delete world.site.workers.demo;
+  world.site.backupDeny = { setup: ["workers-write"] };
+  const argv = ["bootstrap", "--repo", REPO, "--path", "/demo", "--clone", cloneOf(undefined, { "wrangler.jsonc": JSON.stringify({ name: "demo", main: "src/index.mjs" }) }), "--wrangler", "wrangler.jsonc", "--config", writeConfig(), "--apply"];
+  const run = await cli(world, argv);
+  assert.equal(run.code, 1, run.out);
+  assert.ok(world.site.workers.demo, run.out);
+  assert.deepEqual(world.site.kv.stores.map((s) => s.title), ["demo-flags"]);
+  assert.match(run.out, /everything else of this bootstrap is set up, but the backup Worker could not be given the store .*bootstrap-site --env preprod --apply/);
+  world.site.backupDeny = {};
+  const again = await cli(world, argv);
+  assert.equal(again.code, 0, again.out);
+  assert.equal(bindingsOfWorker(world).filter((b) => b.type === "kv_namespace").length, 1);
+});
+
 // --- flags restore ------------------------------------------------------------------------------
 
 const flags = (world, clone, command, ...extra) => cli(world, ["flags", command, "--repo", REPO, "--clone", clone, "--config", writeConfig(), ...extra]);
@@ -224,6 +267,8 @@ test("restore plans by default: which keys differ, and nothing is written", asyn
   assert.match(plan.out, /plan only; nothing changes without --apply/);
   assert.match(plan.out, /snapshot demo-flags\.2027-01-19T032300Z\.json/);
   assert.match(plan.out, /~ "state" differs from the snapshot/);
+  assert.match(plan.out, /\+ switch bill-search: off → on/);
+  assert.ok(plan.http.calls.length > 0 && plan.http.calls.every((c) => c.token === "setup"), "the deploy token is not used");
   assert.match(plan.out, /are not in the snapshot and are left as they are/);
   assert.deepEqual(writes(plan), []);
   assert.equal(JSON.stringify(world.site.kv), before);
@@ -250,10 +295,57 @@ test("a restored switch is what every later command reads, the log says so, and 
   assert.equal(entry.word, "restore it");
   assert.ok(entry.commit, "it names the commit live ran, as a rollback needs");
   assert.deepEqual(entry.stored_on_after, ["bill-search"]);
+  assert.deepEqual(entry.changes, [{ name: "bill-search", from: "off", to: "on" }]);
+  assert.ok(run.http.calls.every((c) => c.token === "setup"));
+  assert.match((await flags(world, clone, "log", ...live)).out, /bill-search: off → on/);
   assert.match((await flags(world, clone, "log", ...live)).out, /restored from the snapshot demo-flags\.2027-01-19T032300Z\.json/);
   assert.match((await restore(world, clone)).out, /nothing to restore/);
   await switchOff(world, clone);
   assert.equal(await isOn(world, clone), false);
+});
+
+/** Live's store holding `names` as on, written as the tool's first versions did: no copies. */
+const holdOn = (world, names) => {
+  world.site.kv.values[LIVE_STORE] = { state: JSON.stringify({ version: 1, flags: Object.fromEntries(names.map((n) => [n, { on: true, since: "2027-01-01T00:00:00Z", entry: "seeded" }])), updated: "2027-01-01T00:00:00Z" }) };
+};
+
+test("the plan names a switch that goes off, and one that only goes on with what it depends on", async () => {
+  const world = flagsWorld();
+  const clone = cloneOf();
+  holdOn(world, ["mp-attendance", "mp-attendance-chart"]);
+  await takeSnapshot(world, AT);
+  holdOn(world, ["mp-attendance-chart", "bill-search"]);
+  const plan = await restore(world, clone);
+  assert.match(plan.out, /- switch bill-search: on → off/);
+  assert.match(plan.out, /\+ switch mp-attendance: off → on/);
+  assert.match(plan.out, /\+ switch mp-attendance-chart: stored on → on/);
+
+  world.site.workers = {};
+  const unknown = await restore(world, clone);
+  assert.equal(unknown.code, 0, unknown.out);
+  assert.match(unknown.out, /which of them are served is not known/);
+  assert.match(unknown.out, /\+ switch mp-attendance: off → stored on/);
+});
+
+test("a restore whose write cannot be read back says it was written, and what a new store still needs", async () => {
+  const { world, clone } = await flipped();
+  world.site.kv.stores = world.site.kv.stores.filter((s) => s.id !== LIVE_STORE);
+  delete world.site.kv.values[LIVE_STORE];
+  world.site.kvBlindAfterWrite = true;
+  const run = await restore(world, clone, "--apply", ...by, ...word);
+  assert.equal(run.code, 1, run.out);
+  assert.match(run.out, /it was written, but the store could not be read back/);
+  assert.match(run.out, /the store's id is [0-9a-f]{32}, and wrangler\.jsonc binds another/);
+  assert.match(run.out, /bootstrap-site --env preprod/);
+  assert.match(run.out, /written, but not confirmed$/);
+});
+
+test("a restore refused the write names the token and the permission", async () => {
+  const { world, clone } = await flipped();
+  world.site.kvDeny = { setup: "write" };
+  const run = await restore(world, clone, "--apply", ...by, ...word);
+  assert.equal(run.code, 1, run.out);
+  assert.match(run.out, /the setup token may not write to the switch store "demo-flags" — add "Workers KV Storage: Edit"/);
 });
 
 test("a document damaged by hand, with its copies deleted, comes back whole", async () => {
@@ -283,6 +375,7 @@ test("a store that was deleted is created again, under a new id that the run nam
   delete world.site.kv.values[LIVE_STORE];
   const plan = await restore(world, clone);
   assert.match(plan.out, /the store "demo-flags" does not exist: it is created, with a new id/);
+  assert.match(plan.out, /\+ switch bill-search: off → on/);
   assert.deepEqual(writes(plan), []);
   const run = await restore(world, clone, "--apply", ...by, ...word);
   assert.equal(run.code, 0, run.out);
@@ -306,6 +399,7 @@ test("restore takes only a complete snapshot of the day asked for, and names wha
   assert.match(partial.out, /are not complete/);
 
   assert.equal((await flags(world, clone, "restore", ...live)).code, 2, "--from is needed");
-  world.site.backupDeny = { deploy: ["r2"] };
-  assert.match((await restore(world, clone)).out, /add "Workers R2 Storage: Read"/);
+  assert.equal((await flags(world, clone, "restore", ...live, "--from", `${DAY}T032300Z`)).code, 2, "a day, not a stamp");
+  world.site.backupDeny = { setup: ["r2"] };
+  assert.match((await restore(world, clone)).out, /the setup token may not read the bucket .* add "Workers R2 Storage: Edit"/);
 });

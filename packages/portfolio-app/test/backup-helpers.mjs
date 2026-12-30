@@ -15,7 +15,7 @@ const denied = () => json(403, { success: false, errors: [{ code: 10000, message
 /**
  * flagsFetch plus the backup's calls. `state.backup` is `{ worker, crons, subdomain, lock,
  * lifecycle, managed, custom, objects: { <name>: <text> } }`; the bucket itself is in `state.r2`.
- * `state.backupDeny` names who is refused what: `{ setup: ["workers", "r2"], deploy: ["r2"] }`.
+ * `state.backupDeny` names who is refused what: `{ setup: ["workers", "workers-write", "r2"], deploy: ["r2"] }`.
  */
 export function backupFetch(state) {
   const inner = flagsFetch(state);
@@ -37,7 +37,8 @@ export function backupFetch(state) {
     inner.calls.push({ url, method, body, token });
     if (!token) return denied();
     const area = path.startsWith(bucket) ? "r2" : "workers";
-    if ((state.backupDeny?.[token] ?? []).includes(area)) return denied();
+    const refusedAreas = state.backupDeny?.[token] ?? [];
+    if (refusedAreas.includes(area) || (method !== "GET" && refusedAreas.includes(`${area}-write`))) return denied();
 
     if (area === "workers") {
       const sub = path.slice(script.length);

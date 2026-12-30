@@ -113,12 +113,14 @@ export async function applyFlagStore({ cf, log }, actions) {
     }
     if (action.kind === "binding" && action.add && action.state === "info" && id) log(`  · ${action.file}: ${bindingLine(id)}`);
   }
-  // Last: the store exists by now, and a failure here leaves the app's own setup whole.
-  if (actions.some((a) => a.kind === "backup" && a.state === "create")) {
-    try {
-      await rebindBackup({ cf, log });
-    } catch (err) {
-      throw new Error(`the store is set up, but the backup Worker could not be given it (${err.message}); run "portfolio-app bootstrap-site --env ${PREPROD} --apply"`);
-    }
+}
+
+/** Gives the store to the backup Worker when the plan says so: a bootstrap's last step, so that a failure here leaves the app's own setup whole. */
+export async function applyStoreBackup({ cf, log }, actions) {
+  if (!actions.some((a) => a.kind === "backup" && a.state === "create")) return;
+  try {
+    await rebindBackup({ cf, log });
+  } catch (err) {
+    throw new Error(`everything else of this bootstrap is set up, but the backup Worker could not be given the store (${err.message}); run "portfolio-app bootstrap-site --env ${PREPROD} --apply"`);
   }
 }

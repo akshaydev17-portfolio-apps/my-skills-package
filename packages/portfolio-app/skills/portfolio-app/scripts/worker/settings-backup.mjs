@@ -44,9 +44,10 @@ export async function backup(env, { now = () => Date.now(), limit = OPERATION_LI
     };
     const keys = Object.create(null);
     const unread = [];
+    const names = [];
+    const errors = new Set();
     let listed = false;
     try {
-      const names = [];
       for (let cursor; spend();) {
         const page = await env[binding].list(cursor ? { cursor } : {});
         names.push(...page.keys.map((k) => k.name));
@@ -56,15 +57,20 @@ export async function backup(env, { now = () => Date.now(), limit = OPERATION_LI
         }
         cursor = page.cursor;
       }
-      for (const name of names.sort((a, b) => rank(a) - rank(b))) {
-        const value = spend() ? await env[binding].get(name, "text") : null;
-        if (value === null) unread.push(name);
-        else keys[name] = value;
-      }
     } catch (err) {
-      failures.push(`${title}: ${err.message}`);
-      listed = false;
+      errors.add(err.message);
     }
+    for (const name of names.sort((a, b) => rank(a) - rank(b))) {
+      let value = null;
+      try {
+        if (spend()) value = await env[binding].get(name, "text");
+      } catch (err) {
+        errors.add(err.message);
+      }
+      if (value === null) unread.push(name);
+      else keys[name] = value;
+    }
+    if (errors.size > 0) failures.push(`${title}: ${[...errors].join("; ")}`);
     const complete = listed && unread.length === 0;
     const name = snapshotName(title, at, complete);
     try {

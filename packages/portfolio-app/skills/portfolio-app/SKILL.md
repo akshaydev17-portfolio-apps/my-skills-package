@@ -114,7 +114,7 @@ Steps 2, 3, 4, 5, 7 and 9, the release gate, `release-tag`, `seed`, `status` and
 
 ### Commands
 
-All take `--env preprod` or `--env production` where both make sense. Only the first two read the setup token; every other one works with the narrow deploy token (from `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` in a job, from the keychain and the config on this machine).
+All take `--env preprod` or `--env production` where both make sense. Only the first two, and `flags restore` below, read the setup token; every other one works with the narrow deploy token (from `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` in a job, from the keychain and the config on this machine).
 
 | command | what it does |
 |---|---|
@@ -157,7 +157,7 @@ An unfinished feature is merged to `main` behind a switch that is off, so `main`
 |---|---|
 | `flags check` | For the app's CI (action `flags-check`): refuses a malformed `flags.json`, an unknown dependency, a cycle, a reused name, a switch read but not declared, one declared but never read. No token. |
 | `bootstrap [--env preprod] --flags-only --repo <owner/name> --clone <dir> [--apply]` | Plans or creates the app's switch store for that environment (`<repo>-flags`, `<repo>-flags-preprod`) and says which token lacks `Workers KV Storage: Edit`. |
-| `flags restore --env <env> --from <YYYY-MM-DD> [--by <name> --word "…" --apply]` | A switch store as the backup's snapshot of that day has it. Plans by default: which keys differ. `--apply` needs the owner's word, in live quoted with `--word`; show the owner the plan first. It restores switches, release record and notes as they were then, deletes nothing, and recreates a deleted store under a new id that the Worker configs then need (README, "`flags restore`"). |
+| `flags restore --env <env> --from <YYYY-MM-DD> [--by <name> --word "…" --apply]` | A switch store as the backup's snapshot of that day has it. Plans by default: which keys differ, and every switch that goes on or off. It reads the setup token, on the owner's machine. `--apply` needs the owner's word, in live quoted with `--word`; show the owner the plan first. It restores switches, release record and notes as they were then, deletes nothing, and recreates a deleted store under a new id that the Worker configs then need (README, "`flags restore`"). |
 | `flags status --env <env>` | Every switch: on or off, since when, what holds it off. Reads only. |
 | `flags on --env <env> --flag <name>… --by <name> [--word "…"]` | Turns switches on. Live needs `--word`, the owner's words, quoted, and every switch that would go on named, one that was only held off included. Live also needs, for each switch, a check recorded on pre-prod for the commit live runs, made while that switch was on there. |
 | `flags record-check --env preprod --sha <commit> --checked "<which checks passed>" --by <name> [--run <address>] [--flag <name>]…` | Records in pre-prod's store that the checks passed at that commit, with the switches pre-prod served as on. Refuses unless pre-prod runs that commit and, with `--flag`, each named switch is on there. It runs no check itself and turns nothing. |
