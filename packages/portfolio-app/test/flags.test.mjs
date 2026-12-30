@@ -233,8 +233,11 @@ test("an API failure is reported without the account id, and a write the store d
   dropped.site.kvDropsWrites = true;
   const unconfirmed = await on(dropped, "preprod", ["bill-search"]);
   assert.equal(unconfirmed.code, 1);
-  assert.match(unconfirmed.out, /✗ the store answered with other switches on \(none\) than were written \(bill-search\)/);
-  assert.match(unconfirmed.out, /written, but not confirmed/);
+  assert.match(unconfirmed.out, /written\. Waiting for the store to show it, up to 180 seconds/);
+  assert.match(unconfirmed.out, /✗ it was written, but after 180 seconds the store still does not show "log\/[^"]+", "versions\/state\/[^"]+", "state"/);
+  assert.doesNotMatch(unconfirmed.out, /pre-prod now: switches on/, "what is on is not stated from a write that was not seen");
+  assert.match(unconfirmed.out, /written, but not confirmed$/);
+  assert.equal(unconfirmed.slept, 180_000, "it asked again for three minutes, and no longer");
 });
 
 // --- showing ----------------------------------------------------------------------------------

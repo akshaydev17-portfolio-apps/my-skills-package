@@ -12,15 +12,15 @@
 // caller's statement (`checked`, `by`, `run`), as the owner's words are at a flip: the tool
 // cannot see a check run.
 
-import { CHECKS_PREFIX, readKey } from "./flags-store.mjs";
+import { CHECKS_PREFIX } from "./flags-store.mjs";
 
 const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 
 export const checksKey = (sha) => `${CHECKS_PREFIX}${sha}`;
 
-/** The checks recorded for `sha`, oldest first; none when nothing was recorded for it. */
-export async function readChecks(cf, storeId, sha) {
-  const value = await readKey(cf, storeId, checksKey(sha));
+/** The checks recorded for `sha`, oldest first; none when nothing was recorded for it. `docs` is the pre-prod store (flags-docs.mjs). */
+export async function readChecks(docs, sha) {
+  const value = await docs.read(checksKey(sha));
   if (value === null) return [];
   const sound = isObject(value) && Array.isArray(value.records)
     && value.records.every((r) => isObject(r) && typeof r.entry === "string" && typeof r.at === "string" && Array.isArray(r.on) && r.on.every((n) => typeof n === "string"));

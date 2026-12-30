@@ -1694,7 +1694,7 @@ an earlier release than the one recorded as live, which the gate does not look a
 | without a version | holds a version, and holds the commit under one | asks the rule above for that version: the commit keeps it |
 | without a version | holds a version, and none for the commit | refuses: once an app is versioned every release has a version. Start the release with the one pre-prod's record holds the commit under |
 | with a version that is not `vX.Y.Z` | not read | exit 2, before any request |
-| either way | cannot be read, or pre-prod's cannot when a version is given | refuses, and names the record |
+| either way | cannot be read, or pre-prod's cannot when a version is given; a record written twice from copies that did not show each other, or whose list of copies stays incomplete, counts as one ([A read of the store can be behind a write](#a-read-of-the-store-can-be-behind-a-write)) | refuses, and names the record |
 
 An app's first version follows from the first and third rows: until live has recorded a version,
 a release started without one passes, also when pre-prod already shows a preview label for the
@@ -1705,13 +1705,15 @@ What the gate reads for this, and with what:
 
 - **The stores.** The key `releases` of the app's live switch store, `<repo>-flags`, and, when
   there is a version to check, the same key of its pre-prod store, `<repo>-flags-preprod`
-  ([The stores](#the-stores)). It finds both by name in the account's list of key-value stores. It
-  reads no other key, no database and no Worker.
+  ([The stores](#the-stores)). With each it lists the names of that record's copies, and reads the
+  newest copy when the key answers with an older one
+  ([why](#a-read-of-the-store-can-be-behind-a-write)). It finds both stores by name in the
+  account's list of key-value stores. It reads no other key, no database and no Worker.
 - **The credential.** The deploy token the step already has: `cloudflare-api-token`, the
   `CLOUDFLARE_API_TOKEN` secret of the `production` environment the job declares. That is the
   same narrow token pre-prod's jobs hold, and its key-value permission is for the account, so it
-  reads pre-prod's store from a job that declares `production`. `release-tag` has made these same
-  three reads, with this token, in that job since the version that brought versions.
+  reads pre-prod's store from a job that declares `production`. `release-tag` makes these same
+  reads, with this token, in that job.
 - **No write, and no new permission.** Every request is a `GET`. An app with switches gave the
   deploy token `Workers KV Storage: Edit` when it got its stores, which covers the reads. An app
   with no switch store needs nothing added either: when no version is given, no Worker config
@@ -1819,7 +1821,6 @@ Switches (store "demo-flags")
   = mp-attendance: stays as it is (stored as on when aaaaaaa was last live)
   recorded as 2027-01-20T12:00:00Z-05050505 by first-mate; live was running aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
   no longer served: Faster first load.
-  live now: switches on: mp-attendance. A Worker serves the change within about a minute (it caches what it read).
 
 AFTER-REPORT: owner/demo, live. The owner is owed this now.
 1. Rolled back at 2027-01-20 12:00 UTC: live went from bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb back to aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa. Release notes no longer served: Faster first load.
@@ -1829,8 +1830,14 @@ AFTER-REPORT: owner/demo, live. The owner is owed this now.
 5. Not touched: the app's data (a database change the release made stays), every other switch, pre-prod.
 6. To put it back, which needs the owner's word: a new release (release.yml) of a commit that fixes it; then each switch by name: portfolio-app flags on --env production --flag bill-search --by <name> --word "<the owner's words>"
 7. Next: the fix goes to main, then to pre-prod, then back to the owner.
+  live now: switches on: mp-attendance. A Worker serves the change within about a minute (it caches what it read).
 done
 ```
+
+The report is printed as soon as the store has taken the write. The command then reads its
+write back, which on a real store can take about a minute
+([A read of the store can be behind a write](#a-read-of-the-store-can-be-behind-a-write)), and
+only then says what live has on and `done`.
 
 Without `--apply` it prints the Workers and the switches it would change, reads only, and
 prints no report. A store that cannot be read is said in the plan and does not hold up the
@@ -1843,9 +1850,10 @@ to do, and the output says what):
 | the store cannot be listed or read (the token lacks the permission, an outage, a garbled value, a log entry that cannot be read on the way back to the one that says what was on then, `FLAGS` bound to another store, or bound while no store has the repo's name, as after a rename or with a wrong `--repo`) | exit 1. The Workers are rolled back all the same. No switch is switched off and nothing is recorded; the report says that the switches are unknown, with the error, and is marked as not kept in the log. Once the store can be read, and before any other `flags` command, run the same command again: it finds the Workers back, switches off, records and prints the report. If a log entry cannot be repaired, `flags off … --broken` for each switch that was turned on since, then `flags rolled-back`, do the same without reading the log |
 | a Worker refuses while others are already back | exit 1. It names the Workers that are back and those that are not. No switch is touched and no report is printed yet: run the same command again, which does the rest. A plain `rollback` names them the same way |
 | which commit live runs cannot be read after the Workers went back | exit 1. The switches go off and the report is printed, with the commit as unknown; the release record is left as it is. Run the same command again to record it |
-| the store cannot be read back after the write | exit 1, with the report. Check `flags status --env production` |
+| the store cannot be read back after the write, or does not show the write within 180 seconds, or shows another write that did not see this one | exit 1, with the report, and `written, but not confirmed`. Check `flags status --env production` and `flags log --env production` |
+| the switch states or the release record were written twice from copies that did not show each other | exit 1. The Workers are rolled back all the same. No switch is switched off and nothing is recorded; it names the entry whose write is not in the store and prints the same command with `--lost <entry id>`, which then switches off, records and prints the report |
 | the store refuses the write after the Workers went back | exit 1. The Workers stay rolled back. It prints which switches are NOT switched off with the `flags off … --broken` line for them, the `flags rolled-back` line that records the rollback, and the report, marked as not kept in the log |
-| run again after it worked | live already runs the commit and nothing is left to switch off: it says so, writes nothing and prints no second report |
+| run again after it worked | live already runs the commit and nothing is left to switch off: it says so, writes nothing and prints no second report. Only when the store took the first run's write in part does it write those documents again |
 | the clone does not have the commit returned to (a shallow checkout) | everything is done all the same; the report then lists the switches *stored* as on and says that which of them live serves could not be read |
 
 Honest limits. A Worker caches what it read from the store for about a minute, so for that long
@@ -2251,6 +2259,66 @@ in the gate step it already has, before the deploy. A check of its own that the 
 formed can go: the gate exits 2 on a malformed one before any request. `release-tag` stays as
 it is, last in the job.
 
+#### Moving an app from version 8 to the next major version
+
+No command reads a document of a switch store from its key alone any more, and none says it is
+done before it has read its own write back
+([A read of the store can be behind a write](#a-read-of-the-store-can-be-behind-a-write)). The
+first use of `v8.0.0` on a real store showed why: `flags release`, four seconds after `flags
+before-notes`, wrote the release record back without the lines the first had recorded.
+
+**By RELEASING.md's rule that is a major version**: commands refuse, and exit 1, where they did
+not before. The new option (`--lost`) alone would be a minor, and the read of the newest copy
+alone a patch. What `v8.0.0` let through and this version does not:
+
+- a command that writes, when the store does not show its write within 180 seconds: it now
+  ends with `written, but not confirmed` and exits 1. On `v8.0.0` only a command that turned a
+  switch read anything back, once and at once, and the others said they were done on the
+  store's word that it had taken the request;
+- a command that writes, when the store shows, while it waits, another write that did not see
+  this one: it names that entry, ends with `written, but not confirmed` and exits 1;
+- every command that writes or decides from a document that was written twice from copies that
+  did not show each other, `release-gate` and `release-tag` included, until one is run with
+  `--lost`;
+- the same commands, when the store's list of a document's copies is still incomplete after 180
+  seconds: run them again in a few minutes, or with `--lost` when that does not help. An
+  emergency switch-off in live and `rollback --broken` go on without it.
+
+The version's number is set when it is cut.
+
+**What an app changes: its `uses:` lines, and nothing else.** No input is removed, renamed or
+added, no secret or permission is added (the copies are read and written with the calls and the
+deploy token the tool already used: a value, the names under a prefix, the bulk write), and no
+store is migrated: the first write of each document by this version starts its copies. What the
+app's jobs will notice:
+
+- `flags-record-check`, the last step of the pre-prod deploy job, and `rollback` with `broken`
+  read their write back. On a store that answers as the Election Atlas's did that is about a
+  minute more for the step, three at most, and the step fails when the store does not show the
+  write by then. The check or the rollback is recorded all the same; run the job again, or read
+  `flags log`.
+- `release-gate` makes one more request for each release record it reads (the names of its
+  copies), and lists them again, for up to three minutes for each opening of a store, while that
+  list is incomplete.
+- a step that meets two writes that did not see each other fails and names the entry. The
+  answer, `--lost`, is given from the fleet's machine.
+
+**Move every writer of a store together.** The app's `uses:` lines write to its stores
+(`flags-record-check`, `rollback` with `broken`); so does the tool on the fleet's machine, which
+turns the switches and records the releases. An older version reads the keys alone, so while one
+of the two is still older, leave a minute between a command of one and a command of the other,
+and expect this version to wait up to three minutes and say that a key "was last written by an
+older version of the tool".
+
+**The Election Atlas's pre-prod store** was written by `v8.0.0`, and its record was put right by
+hand on 2026-12-29 by running `flags before-notes` again. Nothing has to be done to the store
+beforehand. As far as this change was told, no live store has recorded a version or a line from
+before versions.
+
+**A store written by `v8.0.0` with two commands run seconds apart may have lost lines, and this
+version does not look for them: compare `flags log --env <env>` with `flags notes --env <env>`
+by eye, and record again what the log holds and the notes do not.**
+
 ## Feature switches
 
 Code for an unfinished feature is merged to `main` behind a switch that is off, so `main` stays
@@ -2398,8 +2466,10 @@ What a store holds:
 | `state` | `{ "version": 1, "flags": { "<name>": { "on": true, "since": "<time>", "entry": "<log id>" } }, "updated": "<time>" }` | the Workers, through the reader; the tool |
 | `release-notes` | the document behind the release-notes page: each line with its day and, for a release that has a version, that version and its day; once there is a first version, that version and the lines from before versions | the Workers, through the reader; the tool |
 | `releases` | the release record: every release in the order it was first recorded, its version if it has one, its notes (a withdrawn one with when and why), which release is live, and the lines from before versions | the tool |
-| `log/<time>-<id>` | one entry for each flip, recorded check, release, rollback, withdrawn note and set of lines from before versions, written once | the tool |
+| `log/<time>-<id>` | one entry for each flip, recorded check, release, rollback, withdrawn note, set of lines from before versions and rewrite of what the store did not show whole, written once | the tool |
 | `checks/<commit>` | pre-prod's store only: the checks recorded for that commit, each with when, by whom, which checks, the run's address and the switches that were on | the tool, before a switch goes on in live and in `flags report` |
+| `versions/<key>/<entry>~<after>` | a copy of `state`, `release-notes`, `releases` or `checks/<commit>` as log entry `<entry>` wrote it, written once ([below](#a-read-of-the-store-can-be-behind-a-write)) | the tool, at every read of that document |
+| `versions/<key>/<entry>~lost~<by>` | that the write of `<entry>` to that document is not in it, or that its copy was never listed, and that the command of entry `<by>` went on knowing so (`--lost`, or an emergency) | the tool |
 
 The store is not the app's database and not part of a Worker version. A database restore, a
 re-seed of pre-prod and a rollback of a Worker leave every switch and the whole log as they were;
@@ -2407,6 +2477,162 @@ what [`rollback --broken`](#a-broken-live-release-rollback---broken) switches of
 its own, after the Workers are back.
 Nothing is ever deleted from a store: a retired switch's entry stays, so a rollback to code that
 still reads it finds it as it was.
+
+#### A read of the store can be behind a write
+
+Workers KV is eventually consistent, and the tool reads and writes it through Cloudflare's API,
+from the fleet's machine and from deploy jobs. A read of a key can answer with what the key held
+before its last write, a key that did not exist yet included: for a minute by default, and with
+no upper limit stated ([Research notes](#what-a-read-of-the-store-may-be-read-2026-12-30)).
+On 2026-12-29 that happened on the Election Atlas's pre-prod store. `flags release`, run four
+seconds after `flags before-notes`, read the release record as it was before, and wrote it back
+without the lines the first command had recorded. The log kept both entries; the record and the
+page lost the block.
+
+Four documents are read, changed and written back: `state`, `release-notes`, `releases` and
+`checks/<commit>`. No command reads one of them from its key alone.
+
+**A copy that is written once.** A key that is written once, and was never read before, has no
+older value to answer with. So each write of a document goes, in the same request as its log
+entry, to two keys that hold the same JSON:
+
+| key | |
+|---|---|
+| `<key>` | overwritten, as before: what the Workers and the page read. It now carries `"entry"`, the id of the log entry it was written with, and `"after"`, the entry whose copy it was written from (`null` for the first) |
+| `versions/<key>/<entry>~<after>` | written once: a copy of the document as that entry wrote it. `<after>` is `0` for the first |
+
+A command reads the key and the names under `versions/<key>/`, one list request. The newest
+copy is the one no other copy names as its `<after>`. That is decided by what each write saw,
+never by a clock, so two machines whose clocks differ cannot put the copies in the wrong order.
+When the key carries that entry's id the key is used. When it answers with an older document,
+or with none, the copy is read instead. So a command run seconds after another, a job step run
+right after another step wrote, and a command run again after a refusal all work from the last
+write, whatever the key answers.
+
+**A write is seen before it is called done.** After its write a command reads it back: the log
+entry, each key (which must carry the entry's id) and each copy's name in the list. It asks
+again every 5 seconds for at most 180, and only then prints its closing line:
+
+```
+  recorded as 2027-01-20T12:00:00Z-01010101 by first-mate; pre-prod was running bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+  written. Waiting for the store to show it, up to 180 seconds: a read can answer with what a key held before the write, for about a minute
+  the store shows it, after 60 seconds
+done
+```
+
+When the store still does not show it, the command says which keys, ends with `written, but not
+confirmed` and exits 1. The write was taken; the next command reads it from its copy, and a
+command run again finds what is already recorded and adds nothing twice.
+
+The list it reads for that can also show another write that did not see this one (below). The
+command then names that entry, prints it, ends with `written, but not confirmed` and exits 1 at
+once: the store does not hold both.
+
+**A write the store took in part.** The bulk write is not promised to be taken whole. When
+Cloudflare names keys it did not take, the command says which and exits 1. A copy may then hold
+a write that the key the Workers read does not. `flags status`, `notes` and `report` say so on
+a `!` line. **Run the same command again.** Every command that writes takes along each document
+it decided from that the store does not show whole, and one that finds nothing else to change
+writes those alone, with a log entry of kind `rewrite`. It says `done` when the key holds the
+newest write. The same happens when the key is only late, as right after a command that was cut
+off.
+
+**On a store that
+answers as that one did, every command that writes takes about a minute longer**: it read the
+keys before it wrote them, so they answer with the older document until that reading runs out.
+An emergency switch-off and `rollback --broken` print the report the owner is owed before they
+wait.
+
+**Two writes that did not see each other.** A copy that was written a moment ago can be missing
+from the list too. The tool has seen that nowhere, and Cloudflare promises nothing either way
+for a list made through the API. A list that lacks a copy another copy was written from is
+incomplete, and says nothing about which copy is the newest: the tool lists again for up to 180
+seconds, then says that the list is incomplete, and a command that decides from the document
+refuses. That is never called a lost write. Run the command again in a few minutes.
+
+A copy that the store refused twice is never listed, and then waiting does not help. No such gap
+stops a store for good:
+
+- `flags off --broken` in live and `rollback --broken` never refuse for a gap. After the wait
+  they go on from the write the key carries, and say so on a `!` line;
+- every other command that refuses names the missing entry. With `--lost <that entry>` it goes on
+  from the write the key carries. `release-gate` and `release-tag` take it too. They write
+  nothing, so they do not record the answer, and in a job they have no such input: run a command
+  that writes that document with it, from the fleet's machine, and the gate passes after it;
+- `release-notes` stop nothing: they are worked out again.
+
+When an older version of the tool has written the key since, the key carries no entry id: the
+message says that, the command goes on from what the key holds, and every newest copy is named as
+one whose write may not be in it. When the key is absent, the message says so and the command
+goes on from the latest copy that is listed.
+
+The write that follows records it. The log entry holds `unsure`, the missing entry and any other
+newest copy that may have been written before it, and each gets a `~lost~` name, so no later
+command meets the gap. Only the copy the write itself is made from needs no such name. **Read the entries it names with `flags log --entry <id>`**: whether the
+store holds what they wrote is not known. A command in one environment that reads the other's
+store goes past a gap there with `--lost` too, and cannot record that there.
+
+For a write to be lost it needs both the key's answer and the list to be behind at the
+place the second command runs: another machine, within about a minute of the first command's
+write, before the first command has returned. The second command then writes from a copy that
+does not show the first, and the document has two newest copies. Every later command sees that
+from the names, for as long as it is not answered:
+
+| command | what it does |
+|---|---|
+| `flags on`, `off` (an emergency switch-off included), `release`, `rolled-back`, `before-notes`, `withdraw-note`, `record-check`; `release-gate` and `release-tag`, which decide from the release record | refuses, exit 1, and writes nothing. It names the entry whose write the store holds and the one whose write is not in it; a command that writes also prints that one as `flags log --entry` does |
+| `rollback --broken` | rolls the Workers back all the same, switches nothing off, exits 1, and prints the same command again with `--lost` added |
+| `flags status`, `notes`, `report` | show the store as it is, with a `!` line on stderr that says so |
+| any of them, for `release-notes` | goes on: that document is worked out again from the states and the record at every write, and the next write answers it. A `!` line says so |
+| `flags on` and `off`, for the release record | go on: a flip takes only the lines of the notes from the record and never writes it |
+
+```
+portfolio-app: live's switch states (the store's "state") were written twice from copies that did not show each other, so not every write is in them. The store holds what log entry 2027-01-20T12:00:04Z-06060606 wrote. Not in it: what 2027-01-20T12:00:00Z-05050505 wrote. Read it below, then run the command that records again what still holds, with --lost 2027-01-20T12:00:00Z-05050505: it goes on from the store as it is, and that entry is not asked about again. Nothing was written
+  2027-01-20T12:00:00Z-05050505  emergency-off  by first-mate
+      mp-attendance: on → off
+      broken: "MP pages are blank"  seen: smoke.py
+      live was running aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+```
+
+`--lost <entry id>` (repeat it for more than one) is the answer. The command goes on from the
+store as it is, its log entry holds `lost`, and with its copy it writes
+`versions/<key>/<lost entry>~lost~<entry>`, so that entry is not asked about again. It does so
+for every document the command decided from, also when the command has nothing else to change.
+For a lost write it answers for the store the command writes and for no other: a loss in pre-prod's record is
+answered by a command with `--env preprod`. The tool
+does not merge the two writes: the operator reads what the lost entry recorded and runs again,
+with `--lost`, the command that records what still holds. In the example that is the
+switch-off: `flags off --env production --flag mp-attendance --by <name> --broken "…" --seen …
+--lost 2027-01-20T12:00:00Z-05050505`. For lines from before versions it is `flags before-notes`
+with the same lines. `--lost` is an option of the command line and not an input of an action: a
+job step that meets two such writes fails, and the answer is given from the fleet's machine.
+
+**A store written before the tool kept copies** (by `v8.0.0` or earlier) has none. Its keys are
+read as they are, and the first write of each document by this version starts its copies; no
+store is migrated. Its release record is not compared with its log.
+
+**Every writer of a store must be on this version.** An older version reads the keys alone and
+writes them back with no entry id and no copy, so it can still write from an older answer. When
+this version finds a key with no entry id in a store that has copies, it cannot tell an older
+answer from a write by an older version. It waits, for up to 180 seconds in all for the
+documents one command reads, not for each; if the key still has
+none it goes by the key, and says so on a `!` line. Move the fleet machine's tool and the app's
+`uses:` lines to this version together ([Moving an app from version 8](#moving-an-app-from-version-8-to-the-next-major-version)).
+
+Honest limits:
+
+- Whether a list made through the API can be behind a write, and for how long, is not
+  documented and was not measured. The read-back and the names are there because it may be.
+- Two commands on two machines within the same minute can still both write. That is found
+  afterwards and refused; it is not prevented. Workers KV has no write that is refused when the
+  key changed in between.
+- A write that was lost before a store had copies is not found. The log and `flags notes` are
+  compared by eye ([Moving an app from version 8](#moving-an-app-from-version-8-to-the-next-major-version)).
+- A copy is never deleted, like everything else in a store: each write of a document adds one
+  key, and the names of a document's copies are listed whole at every read, 1,000 to a request.
+- The Workers still read the keys `state` and `release-notes`. How long they take to serve a
+  write is unchanged: [The reader](#the-reader-an-openfeature-provider).
+- What the tests show, and what only a real store can: [below](#what-is-not-built-yet).
 
 ### The reader: an OpenFeature provider
 
@@ -2466,7 +2692,7 @@ could undo an emergency switch-off. Each outage logs one line.
 shortest KV allows) and reuses its own reading for 5 seconds. Cloudflare's documentation, as the
 design read it on 2026-12-29, says a write shows "usually immediately" where it lands and
 elsewhere within "up to 60 seconds" or the `cacheTtl`, and in general "up to 60 seconds or
-more". Plan on a minute or two. It was not measured: no store exists yet, and the local KV does
+more". Plan on a minute or two. It was not measured on a deployed Worker, and the local KV does
 not model the delay.
 
 **Probed before it was built on (2026-12-29).** `@openfeature/server-sdk` 1.23.0 with
@@ -2545,8 +2771,11 @@ email address is refused.
   be. Yes to either: switch it off now and report after. Unfinished-looking, slow or disliked
   is not broken, and waits for the owner's word.
 - One command is one write: the log entry, the state and the release notes go to the store in
-  one request, and the state is read back. If the store answers with other switches on than
-  were written, the command says so and exits 1.
+  one request, each document with a copy that is written once. The command then reads its
+  write back, and says `done` only when the store shows it; when it does not within 180
+  seconds, the command says which keys, ends with `written, but not confirmed` and exits 1
+  ([A read of the store can be behind a write](#a-read-of-the-store-can-be-behind-a-write)).
+  An emergency switch-off prints its report before that wait.
 
 The after-report says, in order: what was switched off and when; what was seen; what else went
 off with it; which commit live runs and which switches are on; what was not touched; the exact
@@ -2560,7 +2789,9 @@ environment makes a GitHub deployment record, and the release gate reads the new
 flip must not run in such a job (the same reason `status` and `rollback` do not, above).
 
 Honest limits. The tool records what the operator typed; it cannot prove the owner said it. Two
-operators flipping in the same second can overwrite each other's state (each log entry is kept).
+operators flipping within the same minute, on two machines, can still overwrite each other's
+state. Each log entry is kept, every later command then refuses and names the flip that is not
+in the state, and `--lost` goes on once it has been read.
 
 ### The recorded check before a switch goes on in live
 
@@ -2597,6 +2828,12 @@ portfolio-app flags record-check --env preprod --sha aaaaaaaaaaaaaaaaaaaaaaaaaaa
   recorded as 2027-01-20T12:00:00Z-01010101 by first-mate; pre-prod was running aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 the check of aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa is recorded
 ```
+
+The last line comes once the store shows the write, which on a real store can be about a minute
+after the line before it; when the store does not show it within 180 seconds the command ends
+with `written, but not confirmed` and exits 1
+([A read of the store can be behind a write](#a-read-of-the-store-can-be-behind-a-write)). A
+turn-on in live reads the newest copy of the record, so it may follow at once.
 
 **What a live turn-on requires.** For each switch that a command would turn on in live's store
 (`flags on --env production`, and a switch named with `--flag` in `flags release` or
@@ -3098,6 +3335,23 @@ portfolio-app flags release --env preprod --sha <commit> --version v1.0.0 --by <
 portfolio-app flags notes --env preprod
 ```
 
+**Each of the first two ends with its closing line only after the store shows its write**, which
+on a real store can take about a minute each; run the next when it has (`done`, then `the
+release of … is recorded as v1.0.0`). On `v8.0.0` these two commands, run back to back on
+2026-12-29, lost the lines of the first: the second read the record as it was before. They may
+now be run one straight after the other, and the second works from the first's write even when
+the first was cut off
+([A read of the store can be behind a write](#a-read-of-the-store-can-be-behind-a-write)).
+Then check, before the owner is asked to read: **`flags notes` must print both the version's
+line and `before` with every line given**, and no line that starts with `!`.
+
+- A command that ends with `written, but not confirmed` (exit 1) wrote, and the store did not
+  show it within three minutes, or showed another write that did not see it. Run `flags notes`
+  and `flags log`, then the same command again if they do not show it or it named another entry. A line that is already recorded is not recorded twice.
+- A command that refuses over a write that is "not in" the record names a log entry. Read what
+  it prints, and run again the command that recorded it, with `--lost <that entry's id>`: for
+  the lines from before versions that is the first command above.
+
 The owner reads pre-prod's page: `v1.0.0 · <today>` with its line, then `Before v1.0.0` with the
 others. If the owner wants a fix first, run the second command again for the new commit pre-prod
 runs, with the same version and every line that still holds; `before-notes` is not run again. If
@@ -3122,8 +3376,12 @@ portfolio-app flags release --env production --sha <commit> --version v1.0.0 --b
 portfolio-app flags notes --env production
 ```
 
-`before-notes` goes first so that live's page gets both blocks in one write. Every later release
-is the two `flags release` lines and the workflow, with the next version.
+`before-notes` goes first so that live's page gets both blocks in one write: the lines are in
+the record and not on the page until the release is recorded. The same holds here as on
+pre-prod: wait for each closing line, then **check that `flags notes --env production` prints
+the version's line and `before` with every line the owner approved**, with no `!` line, before
+the owner is told that the release notes are live. Every later release is the two `flags
+release` lines and the workflow, with the next version.
 
 The rest of this section is for a release that deployed all the same: its workflow gave the gate
 no `version`, or pre-prod's label was moved after the gate read it.
@@ -3184,15 +3442,38 @@ here reached GitHub or Cloudflare:
 - the gate's version rule on a runner. The tests run it against the suite's in-memory stores,
   filled by the real `flags release`, with a stand-in token and stubbed answers from GitHub: they
   show which verdict follows from which two records, that it is the verdict live's recording then
-  gives, that only `GET`s are made, and which three paths are read. They do not show that the
+  gives, that only `GET`s are made, and which paths are read (the list of stores and, for each
+  of the app's two, the key `releases` and the names of its copies). They do not show that the
   `production` environment's real token may list the account's stores and read pre-prod's
   (stated above from how the token is set up, and from `release-tag` needing the same reads; no
   release has run that step either), nor what Cloudflare answers a token without the permission
-  (the stand-in answers 403, as the API reference says). The action's `version` input is shown to
-  reach the command through the stand-in runner, not through GitHub;
+  (the stand-in answers 403, as the API reference says). The gate now also lists the names of a
+  record's copies: that the same token may
+  list a store's key names is taken from the permission it holds and was not tried on a runner.
+  The action's `version` input is shown to reach the command through the stand-in runner, not
+  through GitHub;
 - the stores as Cloudflare keeps them, and a deployed Worker serving the new document: the
   tests use the suite's in-memory store, and the provider under Node and behind the OpenFeature
   SDK;
+- how the real store answers a read after a write. The suite's store answered every read at
+  once, which is why the fault of 2026-12-29 passed every test. `test/flags-stale-read.test.mjs`
+  now runs every command that writes against the same store made to answer as Cloudflare
+  documents: a read cached where it was made for 60 seconds, a missing key included, and, where
+  a test asks for it, a new key that is late in the list, everywhere or at a second place. That
+  shows what each command reads, writes, waits for and refuses **given a store that behaves so**:
+  that the fault does not recur on it, cut-off first command included; that no command says it
+  is done before the store shows its write, or after three minutes without it; that two writes
+  which did not see each other are refused by name and answered with `--lost`, or found
+  by the second while it waits; that a list with a gap is waited for and not called a loss, and that a
+  gap which never closes stops no emergency and is answered once with `--lost`; that
+  a write taken in part is finished by the same command. It does not show that the real store
+  behaves so. Not known until a store is used: how long a read through the API stays behind
+  (seen once, about a minute); whether a list through the API can be behind at all; whether a
+  copy's name, which holds `~` and is up to 120 characters long, is taken and listed as written
+  (none was written, and the limit on a key's name was not read again for this change); whether
+  180 seconds is enough; and what a second machine
+  sees. The first commands of this version on a real store, on pre-prod, are that test: read
+  what they print, and `flags notes` after them;
 - an app's page drawing the blocks, and the hash an app holds for its copy of the provider;
 - a deployed Worker with an earlier provider file reading a document this version wrote. Under
   Node, with the file as tagged `v6.0.0`, it served a version's lines under their own days and
@@ -3777,6 +4058,88 @@ fallback does not fully cover) and recommended the two parts built here.
 
 **What stays unproven** is listed under
 [Workers exist before their first deploy](#workers-exist-before-their-first-deploy).
+
+### What a read of the store may be (read 2026-12-30)
+
+Read after the fault of 2026-12-29 (`flags release` four seconds after `flags before-notes`, on
+the Election Atlas's pre-prod store, through the API from one machine). Quotes are Cloudflare's
+words on the day they were read, each checked against its page twice.
+
+**What Cloudflare promises for a read after a write: nothing.** From
+[How KV works](https://developers.cloudflare.com/kv/concepts/how-kv-works/):
+
+- "KV achieves high performance by being eventually-consistent."
+- "At the Cloudflare global network location at which changes are made, these changes are
+  usually immediately visible. However, this is not guaranteed and therefore it is not advised
+  to rely on this behaviour."
+- "In other global network locations changes may take up to 60 seconds or more to be visible as
+  their cached versions of the data time-out." No upper limit is given.
+- "Negative lookups indicating that the key does not exist are also cached, so the same delay
+  exists noticing a value is created as when a value is changed."
+- "KV is not ideal for applications where you need support for atomic operations or where
+  values must be read and written in a single transaction." and "If you need stronger
+  consistency guarantees, consider using Durable Objects."
+
+From [Read key-value pairs](https://developers.cloudflare.com/kv/api/read-key-value-pairs/):
+
+- "Every KV read result is cached in the global network location it is accessed from, including
+  results for keys that do not exist (negative lookups)." "Caching cannot be turned off." "If
+  you omit cacheTtl, results are cached for 60 seconds."
+- "get() and getWithMetadata() methods may return stale values." "Safely updating the value
+  requires a locking mechanism of some kind."
+
+From [Write key-value pairs](https://developers.cloudflare.com/kv/api/write-key-value-pairs/):
+"If concurrent writes are made to the same key, the last write will take precedence." The same
+page says "Writes are immediately visible to other requests in the same global network
+location", without the caveat of the first page; the tool goes by the first.
+
+**The list.** [List keys](https://developers.cloudflare.com/kv/api/list-keys/), about a
+Worker's binding: "Changes may take up to 60 seconds (or the value set with cacheTtl of the
+get() or getWithMetadata() method) to be reflected on the application calling the method on the
+KV namespace."
+
+**Through the API.** All of the above is written about a Worker's binding. The API reference
+pages the tool's three calls are on, for
+[a value](https://developers.cloudflare.com/api/resources/kv/subresources/namespaces/subresources/values/methods/get/),
+[the names](https://developers.cloudflare.com/api/resources/kv/subresources/namespaces/subresources/keys/methods/list/)
+and [the bulk write](https://developers.cloudflare.com/api/resources/kv/subresources/namespaces/subresources/keys/methods/bulk_update/),
+say nothing about caching, staleness or how soon a write shows in a read or a list. The bulk
+write "reports the number of successful writes and any keys that failed and should be retried";
+the page does not say that the request is taken whole or not at all. So for a read through the
+API after a write through the API there is no promise to cite, in either direction.
+
+**What was seen, once.** On 2026-12-29 a read through the API, four seconds after a write
+through the API from the same machine, answered with the key as it was before the write: for
+`releases`, as missing. `flags notes` straight after showed no entries, and a minute later the
+second command's document. That is what a read cached where it was made, a missing key included,
+for 60 seconds would give. It is one observation; how a list behaved was not looked at.
+
+**What follows for the tool.**
+
+- A read of a key that is overwritten may be an older value, and nothing in the answer says so.
+  Waiting does not prove freshness either: no wait is long enough by the documentation.
+- A key that is written once, under a name never read before, has no older value. A read of it
+  answers with the one value or with nothing.
+- There is no write that is refused when the key changed since it was read, so two writers can
+  always both write. That can be found afterwards and not prevented.
+
+So the tool keeps a copy of every version of a document under a name used once, reads the
+newest copy by its name, reads every write back before it says done, and refuses when the names
+show two writes that did not see each other
+([A read of the store can be behind a write](#a-read-of-the-store-can-be-behind-a-write)). The
+two other ways that were weighed, and why not:
+
+- *Read back after every write, and wait before every read.* It rests on a wait, and the
+  documentation gives none that is enough. A command cut off before it saw its write leaves the
+  next one with the key alone, and the first is not there to wait. It stays as the second half
+  of what was built, not as the whole.
+- *Work the record out from the log entries each time.* The entries are written once, so it is
+  sound, and it would make a lost write impossible to keep. But the entries were not written to
+  be replayed: what a release, a rollback and a moved version did to the record depends on the
+  record they found, every store's log back to `v2.0.0` would have to replay to the record it
+  has, and a release record would cost a read of every entry at every command. A copy of the
+  whole document, written once with each entry, gives the same thing that the replay would be
+  for: a version of the document that cannot be read stale.
 
 ### Feature switches (read and probed 2026-12-29)
 

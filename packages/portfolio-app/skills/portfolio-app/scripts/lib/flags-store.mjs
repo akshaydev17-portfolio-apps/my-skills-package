@@ -18,6 +18,12 @@
 //   releases         the release record: every release in order, its version and notes, which one is live, and the lines from before versions (release-record.mjs)
 //   log/<when>-<id>  one entry for each flip, release, rollback, recorded or withdrawn note and recorded check; written once and never changed
 //   checks/<commit>  pre-prod's store only: the checks recorded for that commit, and which switches were on (flags-checks.mjs)
+//   versions/<key>/<entry>~<after>   a copy of `state`, `release-notes`, `releases` or `checks/<commit>` as log entry <entry> wrote it; written once (flags-docs.mjs)
+//   versions/<key>/<entry>~lost~<by> that the write of <entry> to that key is not in it, and that the command of entry <by> went on knowing so
+//
+// A key that is overwritten can be read as it was before its last write, for a minute or more
+// (README "Research notes", "What a read of the store may be"). No command reads one of the
+// four documents with `readKey` alone: flags-docs.mjs reads them.
 //
 // The store is not the app's database and not part of a Worker version, so neither a
 // database restore nor a rollback of a Worker changes a switch or loses the log.

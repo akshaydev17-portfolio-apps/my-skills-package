@@ -73,8 +73,10 @@ test("release-gate --version passes when pre-prod's record holds the commit unde
   assert.deepEqual(r.proc.calls.filter(({ cmd, args }) => cmd === "gh" && args.includes("-X")), []);
   assert.equal(kv(world), before, "both stores are as they were");
   const read = r.http.calls.filter((c) => c.url.includes("/storage/kv/")).map((c) => `${c.token} ${new URL(c.url).pathname.split("/storage/kv")[1]}`);
-  assert.deepEqual([...new Set(read)].sort(), ["deploy /namespaces", `deploy /namespaces/${LIVE_STORE}/values/releases`, `deploy /namespaces/${PREPROD_STORE}/values/releases`],
-    "with the deploy token: the list of stores, and the key `releases` of each of the app's two");
+  assert.deepEqual([...new Set(read)].sort(), ["deploy /namespaces", `deploy /namespaces/${LIVE_STORE}/keys`, `deploy /namespaces/${LIVE_STORE}/values/releases`, `deploy /namespaces/${PREPROD_STORE}/keys`, `deploy /namespaces/${PREPROD_STORE}/values/releases`],
+    "with the deploy token: the list of stores, and for each of the app's two the key `releases` and the names of its copies");
+  const listed = r.http.calls.filter((c) => c.url.includes("/keys?")).map((c) => new URL(c.url).searchParams.get("prefix"));
+  assert.deepEqual([...new Set(listed)], ["versions/releases/"], "the only names listed are those of the record's copies");
 });
 
 test("release-gate refuses a version pre-prod's record holds the commit under another number, and says what to record there first", async () => {

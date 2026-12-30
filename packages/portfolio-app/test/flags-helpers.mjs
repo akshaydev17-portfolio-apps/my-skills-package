@@ -5,6 +5,18 @@
 // (namespaces list and create, the raw value read, the bulk write, the key list). NOT
 // recorded from the live account: no store exists there yet, and this work may not make one.
 // That a missing key answers 404 is from experience of the API, not from the reference page.
+//
+// By default the fake store is immediately consistent: a read made right after a write sees it.
+// Workers KV is not. `state.kv.lag` turns on what Cloudflare documents, and what the Election
+// Atlas's pre-prod store did on 2026-12-29 (README "Research notes", "What a read of the store
+// may be"):
+//   - every read of a value is cached where it was made, a missing key included, for
+//     `lag.read` milliseconds, and a write does not clear that cache;
+//   - `lag.list`: a new key is not listed, anywhere, until that long after it was written;
+//   - `lag.listElsewhere`: the same, but only at a location other than the one that wrote it.
+// `state.kv.clock` is the store's time in milliseconds, moved on by the tool's own waits (cli
+// passes a `sleep` that adds to it) and by `wait(world, ms)`. `state.kv.at` names the location
+// the next requests are made from; each has its own cache.
 
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -54,22 +66,38 @@ export function flagsFetch(state) {
     const one = /^\/namespaces\/([0-9a-f]{32})\/(values|bulk|keys)(?:\/(.+))?$/.exec(rest);
     const values = one ? state.kv.values[one[1]] : null;
     if (!one || !values) return json(404, { success: false, errors: [{ code: 10013, message: "namespace not found" }] });
+    const lag = state.kv.lag ?? {};
+    const clock = state.kv.clock ?? 0;
+    const here = state.kv.at ?? "here";
     if (one[2] === "values" && method === "GET") {
       const key = decodeURIComponent(one[3]);
       if (state.kvReadFails) return json(500, { success: false, errors: [{ code: 10001, message: "service temporarily unavailable" }] });
-      if (!(key in values)) return json(404, { success: false, errors: [{ code: 10009, message: "key not found" }] });
-      return { ok: true, status: 200, headers: new Map(), text: async () => values[key], json: async () => JSON.parse(values[key]) };
+      let text = values[key];
+      if (lag.read) {
+        const cache = ((state.kv.caches ??= {})[`${here} ${one[1]}`] ??= {});
+        if (!cache[key] || cache[key].until <= clock) cache[key] = { text, until: clock + lag.read };
+        ({ text } = cache[key]);
+      }
+      if (text === undefined) return json(404, { success: false, errors: [{ code: 10009, message: "key not found" }] });
+      return { ok: true, status: 200, headers: new Map(), text: async () => text, json: async () => JSON.parse(text) };
     }
     if (one[2] === "bulk" && method === "PUT") {
       const pairs = JSON.parse(init.body);
       const failed = pairs.filter((p) => (state.kvUnsuccessful ?? []).includes(p.key)).map((p) => p.key);
-      for (const p of pairs) if (!failed.includes(p.key) && !state.kvDropsWrites) values[p.key] = p.value;
+      const made = ((state.kv.made ??= {})[one[1]] ??= {});
+      for (const p of pairs) {
+        if (failed.includes(p.key) || state.kvDropsWrites) continue;
+        if (!(p.key in values)) made[p.key] = { at: clock, from: here };
+        values[p.key] = p.value;
+      }
       if (state.kvBlindAfterWrite) state.kvReadFails = true;
       return json(200, okBody({ successful_key_count: pairs.length - failed.length, unsuccessful_keys: failed }));
     }
     if (one[2] === "keys" && method === "GET") {
       const prefix = u.searchParams.get("prefix") ?? "";
-      const names = Object.keys(values).filter((k) => k.startsWith(prefix)).sort();
+      const made = state.kv.made?.[one[1]] ?? {};
+      const listed = (k) => !made[k] || clock >= made[k].at + Math.max(lag.list ?? 0, made[k].from === here ? 0 : lag.listElsewhere ?? 0);
+      const names = Object.keys(values).filter((k) => k.startsWith(prefix) && listed(k)).sort();
       return json(200, okBody(names.map((name) => ({ name })), { count: names.length, cursor: "" }));
     }
     return json(404, { success: false, errors: [{ code: 7003, message: `no route ${method} ${rest}` }] });
@@ -184,20 +212,58 @@ let draws = 0;
  * Runs the tool. Returns `{ code, out, http, proc, world }`; `out` is everything it printed, to either stream.
  * `wrapRun` is given the stub that answers for child processes and returns the one the tool gets:
  * a test that needs a real git for some commands passes those through there.
+ * `slept` is how long the command waited, in milliseconds; with `cutOff` it ends at its first wait.
  */
-export async function cli(main, world, argv, { env = {}, now = NOW, wrapRun = (run) => run } = {}) {
+export async function cli(main, world, argv, { env = {}, now = NOW, wrapRun = (run) => run, cutOff = false } = {}) {
   const http = flagsFetch(world.site);
   const proc = flagsRun(world.local);
   const out = [];
   let tick = 0;
+  let slept = 0;
   const code = await main(argv, {
-    fetch: http.fetch, run: wrapRun(proc.run), log: (l) => out.push(l), error: (l) => out.push(l), env, sleep: async () => {},
-    now: () => now + 1000 * tick++, randomBytes: (n) => Buffer.alloc(n, (draws += 1) % 256),
+    fetch: http.fetch, run: wrapRun(proc.run), log: (l) => out.push(l), error: (l) => out.push(l), env,
+    sleep: async (ms) => {
+      // A command that is cut off (a closed terminal, a cancelled job) ends at its first wait: after its write, before it has seen it.
+      if (cutOff) throw new Error("the command was cut off");
+      slept += ms;
+      wait(world, ms);
+    },
+    // The store's clock is added so that a command run later, in a world that keeps one, writes a later time.
+    now: () => now + (world.site.kv?.clock ?? 0) + 1000 * tick++, randomBytes: (n) => Buffer.alloc(n, (draws += 1) % 256),
   });
-  return { code, out: out.join("\n"), http, proc, world };
+  return { code, out: out.join("\n"), http, proc, world, slept };
+}
+
+/** Lets `ms` pass in the store of `world`: what was cached runs out, what was written gets listed. */
+export function wait(world, ms) {
+  if (world.site.kv) world.site.kv.clock = (world.site.kv.clock ?? 0) + ms;
+}
+
+/** The store of `world` as Workers KV is documented to be: reads cached for a minute where they were made, and, with `over`, new keys listed late. */
+export function delayed(world, over = {}) {
+  world.site.kv.lag = { read: 60_000, ...over };
+  world.site.kv.clock = 0;
+  return world;
 }
 
 /** What a store holds under `key`, parsed. */
 export const stored = (world, storeId, key) => (key in world.site.kv.values[storeId] ? JSON.parse(world.site.kv.values[storeId][key]) : null);
 export const logEntries = (world, storeId) => Object.keys(world.site.kv.values[storeId]).filter((k) => k.startsWith("log/")).sort().map((k) => JSON.parse(world.site.kv.values[storeId][k]));
 export const isWrite = (c) => c.method !== "GET";
+
+/**
+ * Makes a store of `world` what a version of the tool before v9 left: the keys alone, with no
+ * copy under `versions/`, no entry id on a document and no `wrote` on a log entry.
+ */
+export function asWrittenBefore(world, storeId) {
+  const values = world.site.kv.values[storeId];
+  for (const key of Object.keys(values)) {
+    if (key.startsWith("versions/")) delete values[key];
+    else {
+      const { entry: _entry, after: _after, wrote: _wrote, ...rest } = JSON.parse(values[key]);
+      values[key] = JSON.stringify(rest);
+    }
+  }
+  delete world.site.kv.made?.[storeId];
+  delete world.site.kv.caches;
+}

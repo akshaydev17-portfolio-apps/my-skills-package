@@ -19,15 +19,15 @@
 // "Earlier" and "later" are this list's order, never git's.
 
 import { compareVersions, isVersion } from "../../reader/flags-provider.mjs";
-import { RELEASES_KEY, readKey } from "./flags-store.mjs";
+import { RELEASES_KEY } from "./flags-store.mjs";
 
 export const emptyRecord = () => ({ version: 1, live: null, releases: [] });
 
-export async function readRecord(cf, storeId) {
-  const value = await readKey(cf, storeId, RELEASES_KEY);
-  if (value === null) return emptyRecord();
-  if (!Array.isArray(value.releases) || (value.before !== undefined && !Array.isArray(value.before))) throw new Error(`the store's "${RELEASES_KEY}" is not a release record; it was changed outside this tool`);
-  return value;
+/** The release record of the store `docs` (flags-docs.mjs), or the empty one when nothing was ever recorded. `lenient` is for a command that does not decide from it. */
+export async function readRecord(docs, { lenient = false } = {}) {
+  const record = (await docs.read(RELEASES_KEY, { lenient })) ?? emptyRecord();
+  if (!Array.isArray(record.releases) || (record.before !== undefined && !Array.isArray(record.before))) throw new Error(`the store's "${RELEASES_KEY}" is not a release record; it was changed outside this tool`);
+  return record;
 }
 
 const positionOf = (record, sha) => record.releases.findIndex((r) => r.sha === sha);
@@ -115,6 +115,9 @@ const isWithdrawable = (n, note) => n.note === note && n.withdrawn?.with !== "no
 
 /** Whether the record holds `note`, under a release or among the lines from before versions, and it was not withdrawn by itself already. */
 export const holdsNote = (record, note) => [...record.releases.flatMap((r) => r.notes), ...(record.before ?? [])].some((n) => isWithdrawable(n, note));
+
+/** Whether the record holds `note` as withdrawn by itself, and nowhere as one that still can be. */
+export const withdrewNote = (record, note) => !holdsNote(record, note) && [...record.releases.flatMap((r) => r.notes), ...(record.before ?? [])].some((n) => n.note === note);
 
 /** The record without `note` among what is served: `{ record, withdrawn, restored }`. Recording its release again does not bring it back. */
 export function withdrawNote(record, { note, why, at, entry }) {
