@@ -282,7 +282,7 @@ feature switches (one key-value store for each app and environment; the README h
   portfolio-app flags notes --env <env>
       Prints what the app's release-notes page serves: released features and approved notes.
   portfolio-app flags log --env <env> [--entry <id>]
-      The newest flips, recorded checks, releases, rollbacks, recorded and withdrawn notes; with --entry, one of them (and its after-report).
+      The newest flips, recorded checks, releases, rollbacks, restores, recorded and withdrawn notes; with --entry, one of them (and its after-report).
   portfolio-app flags restore --env <env> --from <YYYY-MM-DD> [--repo <owner/name>] [--clone <dir>] [--wrangler <path>…]
                           [--by <name> --word "<the owner's words>" --apply]
       Plans (default) or writes back what the app's switch store held in the backup's snapshot
