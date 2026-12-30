@@ -90,13 +90,20 @@ export async function lookupStore(cf, { repo, environment, configs = [] }) {
 
 export const emptyState = () => ({ version: 1, flags: {}, updated: null });
 
-/** The store's state document, or the empty one when nothing was ever written. */
-export async function readState(cf, storeId) {
-  const value = await readKey(cf, storeId, STATE_KEY);
+/** The state document of the store `docs` (flags-docs.mjs), or the empty one when nothing was ever written. `lenient` is for a command that only shows it. */
+export async function readState(docs, { lenient = false } = {}) {
+  const value = await docs.read(STATE_KEY, { lenient });
   if (value === null) return emptyState();
   if (!isObject(value) || !isObject(value.flags)) throw new Error(`the store's "${STATE_KEY}" is not a state document; it was changed outside this tool`);
   return { version: 1, flags: value.flags, updated: value.updated ?? null };
 }
+
+/**
+ * The release-notes document of the store `docs`, or null. It is worked out again from the
+ * states and the release record at every write, so two writes of it that did not see each other
+ * stop nothing: `docs` says so, and the next write answers it.
+ */
+export const readNotes = (docs) => docs.read(NOTES_KEY, { lenient: true });
 
 const isStoredOn = (state, name) => isObject(state.flags[name]) && state.flags[name].on === true;
 /** The names stored as on, sorted. */
@@ -354,6 +361,7 @@ export function formatEntry(entry) {
   for (const note of entry.before ?? []) lines.push(`    from before the first version: ${note}`);
   for (const note of entry.withdrawn ?? []) lines.push(`    withdrawn note: ${note}`);
   for (const note of entry.restored ?? []) lines.push(`    note served again: ${note}`);
+  for (const id of entry.lost ?? []) lines.push(`    went on without what ${id} wrote`);
   if (entry.reason) lines.push(`    reason: ${entry.reason}`);
   if (entry.word) lines.push(`    on the owner's word: "${entry.word}"`);
   if (entry.broken) lines.push(`    broken: "${entry.broken}"  seen: ${entry.seen}`);
@@ -449,7 +457,11 @@ export function rollbackSwitchOffs(state, then, shown = new Set()) {
 
 /**
  * Writes one log entry of `kind` and what goes with it: the state after `changes`, the release
- * record and the release notes, in one request. Returns `{ entry, state, notes }`. `declaration` is the
+ * record and the release notes, in one request. Each document goes to its key and, as a copy
+ * written once, under `versions/` (flags-docs.mjs): `docs` is the store, and every document
+ * written must have been read through it by this command (`state`, `notes` and `record` are
+ * those reads). Returns `{ entry, state, notes, wrote }`, `wrote` the keys of the documents,
+ * which `docs.confirm` then waits for. `declaration` is the
  * running commit's, or null when it could not be read or is not sound. `nextRecord`, given when
  * and by which entry, returns the record after this entry and the notes it withdrew and restored
  * (goLive, withdrawNote, addBefore). `logged` is what else the entry holds. `owed` marks a rollback whose
@@ -457,27 +469,30 @@ export function rollbackSwitchOffs(state, then, shown = new Set()) {
  * pairs for the same request. `withNotes: false` leaves the release notes unread and unwritten
  * (a recorded check changes nothing a page serves).
  */
-export async function writeEntry({ cf, randomBytes, now }, { store, environment, kind, state, notes, record, declaration, changes = [], request, commit, nextRecord = null, logged = {}, owed = false, also = null, withNotes = true }) {
+export async function writeEntry({ cf, docs, randomBytes, now }, { store, environment, kind, state, notes, record, declaration, changes = [], request, commit, nextRecord = null, logged = {}, owed = false, also = null, withNotes = true }) {
   const entry = draftEntry({ randomBytes, now }, { environment, kind, state, declaration, changes, request, commit, logged, owed });
   const { id, at } = entry;
   const after = nextState(state, changes, { at, entry: id });
   const recorded = nextRecord?.({ at, entry: id });
   if (recorded) Object.assign(entry, { withdrawn: recorded.withdrawn, restored: recorded.restored });
-  const pairs = [{ key: entryKey(id), value: entry }];
-  if (changes.some((c) => !c.by_release)) pairs.push({ key: STATE_KEY, value: after });
-  if (recorded) pairs.push({ key: RELEASES_KEY, value: recorded.record });
+  const written = [];
+  if (changes.some((c) => !c.by_release)) written.push({ key: STATE_KEY, value: after });
+  if (recorded) written.push({ key: RELEASES_KEY, value: recorded.record });
   let noted = null;
   if (withNotes) {
     noted = nextNotes(notes, { environment, declaration, state: after, changes, record: recorded?.record ?? record, at, refresh: kind === "release" || kind === "rollback" });
-    if (noted.changed) pairs.push({ key: NOTES_KEY, value: noted.doc });
+    if (noted.changed) written.push({ key: NOTES_KEY, value: noted.doc });
   }
-  if (also) pairs.push(...also(entry));
+  if (also) written.push(...also(entry));
+  const wrote = written.map((w) => w.key);
+  const past = [...new Set(wrote.flatMap((key) => docs.pastOf(key)))];
+  Object.assign(entry, { wrote }, past.length > 0 ? { lost: past } : {});
   try {
-    await writeKeys(cf, store.id, pairs);
+    await writeKeys(cf, store.id, [{ key: entryKey(id), value: entry }, ...written.flatMap((w) => docs.pairs(w.key, w.value, id))]);
   } catch (err) {
     throw permissionError(err, { token: DEPLOY_TOKEN, doing: `write to the switch store "${store.title}"` });
   }
-  return { entry, state: after, notes: noted?.doc ?? null };
+  return { entry, state: after, notes: noted?.doc ?? null, wrote };
 }
 
 /** A log entry as writeEntry would write it, not written: what a command prints when the store cannot take it. */

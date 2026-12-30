@@ -39,7 +39,9 @@ test("flags record-check records, in pre-prod's store, the commit pre-prod runs 
   assert.deepEqual({ kind: entry.kind, environment: entry.environment, commit: entry.commit, by: entry.by, checked: entry.checked, run: entry.run, on_after: entry.on_after, changes: entry.changes, word: entry.word },
     { kind: "check", environment: "preprod", commit: SHA_A, by: "first-mate", checked: "smoke.py and the page sweep", run: "https://github.com/owner/demo/actions/runs/7", on_after: ["mp-attendance"], changes: [], word: null });
   assert.deepEqual(stored(world, PREPROD_STORE, `checks/${SHA_A}`),
-    { version: 1, sha: SHA_A, records: [{ entry: entry.id, at: entry.at, by: "first-mate", run: "https://github.com/owner/demo/actions/runs/7", checked: "smoke.py and the page sweep", on: ["mp-attendance"] }] });
+    { version: 1, sha: SHA_A, records: [{ entry: entry.id, at: entry.at, by: "first-mate", run: "https://github.com/owner/demo/actions/runs/7", checked: "smoke.py and the page sweep", on: ["mp-attendance"] }], entry: entry.id, after: null });
+  assert.deepEqual(stored(world, PREPROD_STORE, `versions/checks/${SHA_A}/${entry.id}~0`), stored(world, PREPROD_STORE, `checks/${SHA_A}`), "and a copy of it, under a name used once");
+  assert.deepEqual(entry.wrote, [`checks/${SHA_A}`]);
   assert.deepEqual(onNames(world, PREPROD_STORE), ["mp-attendance"], "a recorded check turns nothing");
   assert.equal(stored(world, PREPROD_STORE, "release-notes"), null, "and writes no release notes");
   assert.deepEqual(world.site.kv.values[LIVE_STORE], {}, "live's store is not touched");

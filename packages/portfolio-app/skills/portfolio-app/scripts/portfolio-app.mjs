@@ -42,7 +42,7 @@ import { applyRollback, formatStatus, fullSha, planRollback, releaseGate, runnin
 import { PREPROD, PRODUCTION, SERVICE_TOKEN_NAME, parseEnvironment, preprodHost } from "./lib/env.mjs";
 import {
   MERGED_FORMAT, declarationAt, describeChange, describeOn, draftEntry, emptyState, envName, findStore, flipRequestProblems, formatAfterReport, formatEntry, formatReport,
-  formatStatus as formatFlagStatus, lastLiveState, lookupStore, nextState, parseMerged, planFlip, readLog, readState, rollbackSwitchOffs, runningCommit, servedNotes, servedOn,
+  formatStatus as formatFlagStatus, lastLiveState, lookupStore, nextState, parseMerged, planFlip, readLog, readNotes, readState, rollbackSwitchOffs, runningCommit, servedNotes, servedOn,
   shownBy, sinceLastRelease, storedOn, writeEntry,
 } from "./lib/flags.mjs";
 import { checksKey, readChecks, requiredChecks, withCheck } from "./lib/flags-checks.mjs";
@@ -51,7 +51,8 @@ import { applyReleaseTag, planReleaseTag } from "./lib/release-tag.mjs";
 import { isVersion } from "../reader/flags-provider.mjs";
 import { applyFlagStore, formatFlagStorePlan, planFlagStore, usesFlags } from "./lib/flags-bootstrap.mjs";
 import { FLAGS_FILE, emptyDeclaration, isScanned, lineProblem, parseFlagsFile, scanReads, usageFindings } from "./lib/flags-file.mjs";
-import { FLAGS_BINDING, NOTES_KEY, readKey } from "./lib/flags-store.mjs";
+import { ENTRY_ID, LostWrite, SEEN_WAIT, openStore } from "./lib/flags-docs.mjs";
+import { FLAGS_BINDING, readKey } from "./lib/flags-store.mjs";
 import { cloneRepo } from "./lib/local.mjs";
 import { RELEASE_BRANCH, applyBranchRestriction, checkBranchRestriction, planBranchRestriction } from "./lib/branch-policy.mjs";
 import { applyPreprodBootstrap, formatPreprodPlan, planPreprodBootstrap } from "./lib/preprod.mjs";
@@ -278,6 +279,16 @@ feature switches (one key-value store for each app and environment; the README h
   portfolio-app flags log --env <env> [--entry <id>]
       The newest flips, recorded checks, releases, rollbacks, recorded and withdrawn notes; with --entry, one of them (and its after-report).
   The flags commands other than check read the deploy token, as status does.
+  A read of the store can answer with what a key held before its last write, for a minute or
+  more. So every command that writes to a store keeps a copy of each document it writes under
+  a name used once, reads the newest copy and not an older answer, and says it is done only
+  after it has read its own write back: it can wait up to three minutes, and exits 1 when the
+  store still does not show the write. A command that finds two writes of one document that
+  did not see each other refuses, and names the log entry whose write is not in it:
+      --lost <entry id>…   on flags on, off, release, rolled-back, before-notes, withdraw-note,
+                           record-check and rollback --broken: go on from the store as it is,
+                           without what that entry wrote. Record again, with the same command,
+                           what still holds. The entry is not asked about again.
 
 exit codes: 0 ok · 1 verify failed or a step failed · 2 usage error or plan conflict`;
 
@@ -574,7 +585,7 @@ async function releaseGateCommand(values, deps) {
   const version = values.version === undefined ? undefined : versionArg(values.version);
   const { configs } = workerConfigs(values, deps.run);
   const cf = deployCf(values, deps);
-  const { ok, as, checks } = await askReleaseGate({ cf, run: deps.run, repo, configs }, { sha, version });
+  const { ok, as, checks } = await askReleaseGate({ cf, run: deps.run, repo, configs, open: opener(deps, cf) }, { sha, version });
   for (const c of checks) deps.log(`${c.ok ? "✓" : "✗"} ${c.reason}`);
   deps.log(ok ? `${sha} may be released to ${PRODUCTION}${as ? ` as ${as}` : ", without a version"}` : `${sha} may NOT be released — refusing`);
   return ok ? 0 : 1;
@@ -584,9 +595,9 @@ async function releaseGateCommand(values, deps) {
  * Every rule of the release gate, for a release of `sha` started with `version` or with none:
  * `{ ok, as, checks: [{ ok, reason }] }`. `release-gate` and `flags report` both ask it here.
  */
-async function askReleaseGate({ cf, run, repo, configs }, { sha, version }) {
+async function askReleaseGate({ cf, run, repo, configs, open }, { sha, version }) {
   const { checks } = await releaseGate({ cf, run }, { repo, sha, workers: workersOf(configs, PREPROD).map((w) => w.worker) });
-  const versioned = await versionGate({ cf, repo, configs }, { sha, version });
+  const versioned = await versionGate({ cf, repo, configs, open }, { sha, version });
   const all = [...checks, ...versioned.checks];
   return { ok: all.every((c) => c.ok), as: versioned.as, checks: all };
 }
@@ -606,7 +617,7 @@ async function versionGate(ctx, { sha, version }) {
   let live;
   try {
     const store = await lookupStore(ctx.cf, { repo: ctx.repo, environment: PRODUCTION, configs: ctx.configs });
-    live = store ? await readRecord(ctx.cf, store.id) : emptyRecord();
+    live = store ? await readRecord(ctx.open(store, PRODUCTION)) : emptyRecord();
   } catch (err) {
     const bound = ctx.configs.some(({ config }) => (bindingsOf(config, PRODUCTION).kv_namespaces ?? []).some((entry) => entry?.binding === FLAGS_BINDING));
     if (version === undefined && err.permission && !bound) {
@@ -647,7 +658,7 @@ async function releaseTagCommand(values, deps) {
   if (running.sha !== sha) return refuse([`live is not running ${sha}: ${running.sha ? `it is running ${running.sha}` : running.problem}. A release is tagged after it has finished.`]);
   deps.log(`  ✓ live is running ${sha}`);
 
-  const problems = await versionProblems({ cf, repo, configs }, { sha, version, released: true });
+  const problems = await versionProblems({ cf, repo, configs, open: opener(deps, cf) }, { sha, version, released: true });
   if (problems.length > 0) return refuse(problems);
   deps.log(`  ✓ recorded as ${version} in pre-prod, and live's record holds it so or can take it`);
 
@@ -694,19 +705,22 @@ async function readRollbackSwitches(ctx, { sha, before }) {
   try {
     const store = await lookupStore(cf, { repo, environment, configs });
     if (!store) return { store: null };
-    const state = await readState(cf, store.id);
+    const docs = ctx.open(store, environment);
+    const state = await readState(docs);
     const then = await lastLiveState(cf, store.id, sha);
     const shown = before.sound ? shownBy(before.sound, state) : new Set();
-    return { store, state, then, record: await readRecord(cf, store.id), notes: await readKey(cf, store.id, NOTES_KEY), ...rollbackSwitchOffs(state, then, shown) };
+    return { store, docs, state, then, record: await readRecord(docs), notes: await readNotes(docs), ...rollbackSwitchOffs(state, then, shown) };
   } catch (err) {
-    return { unread: withoutAccount(err.message) };
+    return { unread: withoutAccount(err.message), lost: err instanceof LostWrite ? err : null };
   }
 }
 
-function logRollbackSwitches(deps, found, { repo, sha }) {
+async function logRollbackSwitches(deps, found, { repo, sha }) {
   const short = sha.slice(0, 7);
   if (found.unread) deps.log(`Switches: unknown, the switch store could not be read: ${found.unread}`);
-  else if (!found.store) deps.log(`Switches: ${repo} has no switch store, so there is none to switch off`);
+  if (found.lost) await printLost(found.lost, deps);
+  if (found.unread) return;
+  if (!found.store) deps.log(`Switches: ${repo} has no switch store, so there is none to switch off`);
   else {
     deps.log(`Switches (store "${found.store.title}")`);
     deps.log(found.then.entry ? `  · live's log last saw ${short} live at entry ${found.then.entry}: what was stored as on then stays, everything turned on since goes off`
@@ -735,7 +749,8 @@ async function brokenRollbackCommand(values, deps, { environment, sha }) {
   const { cloneDir, configs } = workerConfigs(values, deps.run);
   const repo = flagsRepo(values, deps.run, cloneDir, "rollback --broken");
   const cf = deployCf(values, deps);
-  const ctx = { environment, cloneDir, configs, repo, cf };
+  const lost = lostArg(values);
+  const ctx = { environment, cloneDir, configs, repo, cf, open: opener(deps, cf, lost) };
   const actions = await planRollback(cf, workersOf(configs, environment).map((w) => w.worker), sha);
   const before = await runningOrUnknown(ctx, deps.run);
   const conflict = actions.some((a) => a.state === "conflict");
@@ -745,7 +760,7 @@ async function brokenRollbackCommand(values, deps, { environment, sha }) {
   if (conflict) return 2;
   if (!values.apply) {
     const planned = await readRollbackSwitches(ctx, { sha, before });
-    logRollbackSwitches(deps, planned, { repo, sha });
+    await logRollbackSwitches(deps, planned, { repo, sha });
     if (planned.unread) deps.log(`  The Workers do not wait for it: with --apply they are rolled back all the same.`);
     return 0;
   }
@@ -761,10 +776,10 @@ async function brokenRollbackCommand(values, deps, { environment, sha }) {
 
   const running = await runningOrUnknown(ctx, deps.run);
   const found = await readRollbackSwitches(ctx, { sha, before });
-  logRollbackSwitches(deps, found, { repo, sha });
+  await logRollbackSwitches(deps, found, { repo, sha });
   const where = envName(environment);
   const by = JSON.stringify(request.by);
-  const again = `portfolio-app rollback --env ${PRODUCTION} --to ${sha} --broken "<what broke>" --seen <what showed it> --by ${by} --apply`;
+  const again = `portfolio-app rollback --env ${PRODUCTION} --to ${sha} --broken "<what broke>" --seen <what showed it> --by ${by} --apply${[...lost, ...(found.lost?.lost ?? [])].map((id) => ` --lost ${id}`).join("")}`;
   const confirmed = running.commit.sha === sha;
   if (!confirmed) deps.log(`! ${where} could not be confirmed to run ${sha} after the rollback (${running.commit.sha ? `it is running ${running.commit.sha}` : running.commit.problem}), so the release record is left as it is. Run the same command again: ${again}`);
   const logged = { released: sha, notes: [], rolled_back_from: before.commit.sha && before.commit.sha !== sha ? before.commit.sha : null, ...(rolled ? {} : { already_back: true }) };
@@ -801,7 +816,7 @@ async function brokenRollbackCommand(values, deps, { environment, sha }) {
   const why = `${where} was rolled back to ${sha}: ${request.broken}`;
   let written;
   try {
-    written = await writeEntry(writer(ctx, deps), { store: found.store, environment, kind: "rollback", state: found.state, declaration: running.sound, changes: found.changes, request, commit: running.commit, owed: true,
+    written = await writeEntry(writer({ ...ctx, docs: found.docs }, deps), { store: found.store, environment, kind: "rollback", state: found.state, declaration: running.sound, changes: found.changes, request, commit: running.commit, owed: true,
       logged: { ...logged, ...(versionOf(found.record, sha) ? { release_version: versionOf(found.record, sha) } : {}), ...(found.then.entry ? { on_then: found.then.on, on_then_entry: found.then.entry } : { switches_note: `live's log has no entry from when ${sha.slice(0, 7)} was live, so every switch that was stored as on went off` }) },
       record: found.record, notes: found.notes, nextRecord: moves ? (stamp) => goLive(found.record, { sha, notes: [], why, ...stamp }) : null });
   } catch (err) {
@@ -813,8 +828,10 @@ async function brokenRollbackCommand(values, deps, { environment, sha }) {
     printUnsaved(found.state, { switches_note: names.length > 0 ? `NOT switched off, the store could not be written: ${names.join(", ")}` : "the store could not be written" }, "This report is not kept in the log: the store could not be written. Send it now.");
     return 1;
   }
-  const code = await reportWrite({ ...ctx, store: found.store }, deps, written);
+  logWritten(ctx, deps, written);
+  // The report is owed now: it does not wait for the store to show the write.
   printReport(written.entry);
+  const code = await confirmWrite({ ...ctx, docs: found.docs }, deps, written);
   deps.log(code !== 0 ? "written, but not confirmed" : confirmed ? "done" : "rolled back, but not confirmed");
   return confirmed ? code : 1;
 }
@@ -863,7 +880,35 @@ async function flagsContext(values, deps, command) {
   const repo = flagsRepo(values, deps.run, cloneDir, `flags ${command}`);
   const cf = deployCf(values, deps);
   const store = await findStore(cf, { repo, environment, configs });
-  return { environment, cloneDir, configs, repo, cf, store };
+  const open = opener(deps, cf, lostArg(values));
+  return { environment, cloneDir, configs, repo, cf, store, open, docs: open(store, environment) };
+}
+
+/** `--lost`, as a list of log entry ids, or a usage error saying what one looks like. */
+function lostArg(values) {
+  const ids = [...new Set(values.lost ?? [])];
+  for (const id of ids) if (!ENTRY_ID.test(id)) throw new UsageError(`--lost is the id of a log entry, as "flags log" prints it: got ${JSON.stringify(id)}`);
+  return ids;
+}
+
+/**
+ * How a command opens the documents of a store (flags-docs.mjs): `(store, environment) => docs`.
+ * `lost` is what the caller gave with `--lost`; a command that only reads has none. What the
+ * operator must see while a document is read goes to stderr, on a `!` line.
+ */
+const opener = (deps, cf, lost = []) => (store, environment) => openStore(cf, store.id, { environment, lost, sleep: deps.sleep ?? sleep, warn: (line) => deps.error(`! ${line}`) });
+
+/** After a refusal over a write that is not in a document: each such log entry, as `flags log --entry` prints it. */
+async function printLost(err, deps) {
+  for (const id of err.lost) {
+    let entry = null;
+    try {
+      entry = await readKey(err.cf, err.storeId, `log/${id}`);
+    } catch {
+      // The refusal has named the entry; "flags log --entry" reads it when the store answers.
+    }
+    for (const line of entry ? formatEntry(entry) : [`${id}  (this entry could not be read)`]) deps.error(`  ${line}`);
+  }
 }
 
 function flagsRepo(values, run, cloneDir, command) {
@@ -911,7 +956,7 @@ async function runningOrUnknown(ctx, run) {
 async function flagsStatusCommand(values, deps) {
   const ctx = await flagsContext(values, deps, "status");
   const running = await runningDeclaration(ctx, deps.run);
-  const state = await readState(ctx.cf, ctx.store.id);
+  const state = await readState(ctx.docs, { lenient: true });
   for (const line of formatFlagStatus({ repo: ctx.repo, environment: ctx.environment, store: ctx.store, commit: running.commit, declaration: running.declaration, declarationFrom: running.from, state, now: (deps.now ?? Date.now)() })) deps.log(line);
   for (const problem of running.problems) deps.log(`✗ ${FLAGS_FILE}: ${problem}`);
   return 0;
@@ -925,29 +970,45 @@ function flipRequest(values, deps, environment, to) {
   return request;
 }
 
-const writer = (ctx, deps) => ({ cf: ctx.cf, randomBytes: deps.randomBytes ?? randomBytes, now: deps.now ?? Date.now });
+const writer = (ctx, deps) => ({ cf: ctx.cf, docs: ctx.docs, randomBytes: deps.randomBytes ?? randomBytes, now: deps.now ?? Date.now });
 /** The state after `changes`, for showing what would be served; nothing is stamped. */
 const nextStateOf = (state, changes) => nextState(state, changes, {});
 
-/** Prints what was written, then reads the state back and says if the store answers otherwise. */
+/** Prints what was written, then waits for the store to show it: 0 when it does, 1 when it does not. */
 async function reportWrite(ctx, deps, written) {
-  const { entry } = written;
+  logWritten(ctx, deps, written);
+  return await confirmWrite(ctx, deps, written);
+}
+
+/** What a write recorded, as the store took it. That the store shows it is `confirmWrite`'s to say. */
+function logWritten(ctx, deps, { entry }) {
   deps.log(`  recorded as ${entry.id} by ${entry.by}${entry.word ? `, on the owner's word: "${entry.word}"` : ""}; ${envName(ctx.environment)} was running ${entry.commit ?? "an unknown commit"}`);
+  for (const id of entry.lost ?? []) deps.log(`  went on without what ${id} wrote`);
   for (const note of entry.withdrawn ?? []) deps.log(`  no longer served: ${note}`);
   for (const note of entry.restored ?? []) deps.log(`  served again: ${note}`);
-  if (!entry.changes.some((c) => !c.by_release)) return 0;
-  let back;
+}
+
+/**
+ * Reads a write back: its log entry, and each document under its key and as its copy. The store
+ * may answer a read with what a key held before, for a minute or more (flags-docs.mjs), so this
+ * asks again until it shows the write or SEEN_WAIT has passed. Only then does a command say
+ * that it is done: 0 when the store shows the write, 1 when it does not or cannot be read.
+ */
+async function confirmWrite(ctx, deps, { entry, wrote }) {
+  const where = envName(ctx.environment);
+  let seen;
   try {
-    back = await readState(ctx.cf, ctx.store.id);
+    seen = await ctx.docs.confirm(entry.id, wrote, { onWait: () => deps.log(`  written. Waiting for the store to show it, up to ${SEEN_WAIT.forMs / 1000} seconds: a read can answer with what a key held before the write, for about a minute`) });
   } catch (err) {
     deps.log(`✗ it was written, but the store could not be read back: ${withoutAccount(err.message)}. Run "flags status" before relying on it`);
     return 1;
   }
-  if (JSON.stringify(storedOn(back)) !== JSON.stringify(entry.stored_on_after)) {
-    deps.log(`✗ the store answered with other switches on (${storedOn(back).join(", ") || "none"}) than were written (${entry.stored_on_after.join(", ") || "none"}): run "flags status" before relying on it`);
+  if (!seen.ok) {
+    deps.log(`✗ it was written, but after ${seen.waited / 1000} seconds the store still does not show ${seen.missing.map((key) => `"${key}"`).join(", ")}. The next command reads what was written from its own copy where the store keeps one; run "flags status" and "flags log" before relying on it`);
     return 1;
   }
-  deps.log(`  ${envName(ctx.environment)} now: ${describeOn(entry)}. A Worker serves the change within about a minute (it caches what it read).`);
+  if (seen.waited > 0) deps.log(`  the store shows it, after ${seen.waited / 1000} seconds`);
+  if (entry.changes.some((c) => !c.by_release)) deps.log(`  ${where} now: ${describeOn(entry)}. A Worker serves the change within about a minute (it caches what it read).`);
   return 0;
 }
 
@@ -962,7 +1023,7 @@ async function turnOnChecks(ctx, { changes, commit, problems }) {
   let records;
   try {
     const store = await findStore(ctx.cf, { repo: ctx.repo, environment: PREPROD, configs: ctx.configs });
-    records = await readChecks(ctx.cf, store.id, commit.sha);
+    records = await readChecks(ctx.open(store, PREPROD), commit.sha);
   } catch (err) {
     problems.push(`the checks recorded on pre-prod could not be read, and a switch goes on in live only with one: ${err.message}`);
     return [];
@@ -993,7 +1054,7 @@ async function flagsRecordCheckCommand(values, deps) {
   const problems = [];
   if (running.commit.sha !== sha) problems.push(`pre-prod is not running ${sha}: ${running.commit.sha ? `it is running ${running.commit.sha}` : running.commit.problem}. A check is recorded for the commit pre-prod ran it on, while it still runs it.`);
   else if (running.doubt) problems.push(running.doubt);
-  const state = await readState(ctx.cf, ctx.store.id);
+  const state = await readState(ctx.docs);
   const on = running.sound ? servedOn(running.sound, state) : [];
   if (problems.length === 0) {
     for (const name of names.filter((n) => !on.includes(n))) {
@@ -1007,7 +1068,7 @@ async function flagsRecordCheckCommand(values, deps) {
     deps.log("nothing was recorded — refusing");
     return 1;
   }
-  const records = await readChecks(ctx.cf, ctx.store.id, sha);
+  const records = await readChecks(ctx.docs, sha);
   const written = await writeEntry(writer(ctx, deps), {
     store: ctx.store, environment: ctx.environment, kind: "check", state, declaration: running.sound, request, commit: running.commit, withNotes: false,
     logged: { checked: request.checked, run: request.run ?? null },
@@ -1016,7 +1077,7 @@ async function flagsRecordCheckCommand(values, deps) {
   deps.log(`  checked: "${request.checked}"${request.run ? ` (${request.run})` : ""}`);
   deps.log(`  switches on in pre-prod, and so covered by this check: ${on.join(", ") || "none"}`);
   const code = await reportWrite(ctx, deps, written);
-  deps.log(`the check of ${sha} is recorded`);
+  deps.log(code === 0 ? `the check of ${sha} is recorded` : "written, but not confirmed");
   return code;
 }
 
@@ -1027,7 +1088,7 @@ async function flagsFlipCommand(to, values, deps) {
   if (names.length === 0) throw new UsageError(`flags ${to} needs --flag <name> (repeat it for more than one)`);
   const ctx = await flagsContext(values, deps, to);
   const running = await runningDeclaration(ctx, deps.run);
-  const state = await readState(ctx.cf, ctx.store.id);
+  const state = await readState(ctx.docs);
   const emergency = request.broken !== undefined;
   deps.log(`portfolio-app flags ${to} --env ${ctx.environment} — ${ctx.repo} (store "${ctx.store.title}")${emergency ? " — EMERGENCY switch-off" : ""}`);
   const plan = to === "on"
@@ -1048,12 +1109,15 @@ async function flagsFlipCommand(to, values, deps) {
     return 0;
   }
   logChecks(deps, checks, running.sound ? servedOn(running.sound, nextStateOf(state, plan.changes)) : null);
-  const notes = await readKey(ctx.cf, ctx.store.id, NOTES_KEY);
-  const record = await readRecord(ctx.cf, ctx.store.id);
+  const notes = await readNotes(ctx.docs);
+  // A flip takes nothing from the record but the lines of the notes, and never writes it: a record that is not whole does not stop a switch.
+  const record = await readRecord(ctx.docs, { lenient: true, askLog: false });
   const written = await writeEntry(writer(ctx, deps), { store: ctx.store, environment: ctx.environment, kind: emergency ? "emergency-off" : "flip", state, notes, record, declaration: running.sound, changes: plan.changes, request, commit: running.commit,
     ...(checks.length > 0 ? { logged: { checks: checks.map(({ flag, entry, at }) => ({ flag, entry, at })) } } : {}) });
-  const code = await reportWrite(ctx, deps, written);
-  if (emergency && ctx.environment === PRODUCTION) for (const line of ["", ...formatAfterReport(written.entry, { repo: ctx.repo })]) deps.log(line);
+  logWritten(ctx, deps, written);
+  // The report is owed now: it does not wait for the store to show the write.
+  if (emergency && ctx.environment === PRODUCTION) for (const line of ["", ...formatAfterReport(written.entry, { repo: ctx.repo }), ""]) deps.log(line);
+  const code = await confirmWrite(ctx, deps, written);
   deps.log(code === 0 ? "done" : "written, but not confirmed");
   return code;
 }
@@ -1078,8 +1142,8 @@ async function flagsLiveCommand(values, deps, { rollback }) {
   const where = envName(ctx.environment);
   const running = await runningDeclaration(ctx, deps.run);
   deps.log(`portfolio-app flags ${command} --env ${ctx.environment} ${rollback ? "--to" : "--sha"} ${sha} — ${ctx.repo} (store "${ctx.store.title}")`);
-  const state = await readState(ctx.cf, ctx.store.id);
-  const record = await readRecord(ctx.cf, ctx.store.id);
+  const state = await readState(ctx.docs);
+  const record = await readRecord(ctx.docs);
   const problems = [];
   if (running.commit.sha !== sha) problems.push(`${where} is not running ${sha}: ${running.commit.sha ? `it is running ${running.commit.sha}` : running.commit.problem}. Record a ${rollback ? "rollback" : "release"} after it has finished.`);
   else if (running.doubt) problems.push(running.doubt);
@@ -1124,7 +1188,7 @@ async function flagsLiveCommand(values, deps, { rollback }) {
   const why = `${where} was rolled back to ${sha}${request.broken ?? request.word ? `: ${request.broken ?? request.word}` : ""}`;
   const written = await writeEntry(writer(ctx, deps), {
     store: ctx.store, environment: ctx.environment, kind: rollback ? "rollback" : "release", state, record, declaration: running.sound, changes: plan.changes, request, commit: running.commit,
-    notes: await readKey(ctx.cf, ctx.store.id, NOTES_KEY),
+    notes: await readNotes(ctx.docs),
     nextRecord: (stamp) => goLive(record, { sha, notes, version: rollback || (own && ctx.environment === PRODUCTION) ? null : recordedAs, why, ...stamp }),
     logged: { released: sha, ...(recordedAs ? { release_version: recordedAs } : {}), notes, ...(checks.length > 0 ? { checks: checks.map(({ flag, entry, at }) => ({ flag, entry, at })) } : {}) },
   });
@@ -1161,12 +1225,12 @@ async function releaseVersionRule(ctx, { environment, record, sha, version }) {
  * `released` (a recording on live, a tag) pre-prod must also hold it as that now, so that what
  * was read there is what is released. A record that cannot be read is a problem.
  */
-async function versionProblems({ cf, repo, configs }, { sha, version, released }) {
+async function versionProblems({ cf, repo, configs, open }, { sha, version, released }) {
   const problems = [];
   const read = async (environment) => {
     try {
       const store = await lookupStore(cf, { repo, environment, configs });
-      return store ? await readRecord(cf, store.id) : emptyRecord();
+      return store ? await readRecord(open(store, environment)) : emptyRecord();
     } catch (err) {
       problems.push(`${envName(environment)}'s release record could not be read, so whether ${sha} may be ${version} is not known: ${withoutAccount(err.message)}`);
       return null;
@@ -1199,7 +1263,7 @@ async function flagsBeforeNotesCommand(values, deps) {
   }
   const ctx = await flagsContext(values, deps, "before-notes");
   const where = envName(ctx.environment);
-  const record = await readRecord(ctx.cf, ctx.store.id);
+  const record = await readRecord(ctx.docs);
   deps.log(`portfolio-app flags before-notes --env ${ctx.environment} — ${ctx.repo} (store "${ctx.store.title}")`);
   const fresh = notes.filter((note) => !beforeLines(record).includes(note));
   for (const note of notes.filter((n) => !fresh.includes(n))) deps.log(`  = already recorded: ${note}`);
@@ -1210,8 +1274,8 @@ async function flagsBeforeNotesCommand(values, deps) {
   for (const note of fresh) deps.log(`  + ${note}`);
   const running = await runningDeclaration(ctx, deps.run);
   const written = await writeEntry(writer(ctx, deps), {
-    store: ctx.store, environment: ctx.environment, kind: "before-notes", state: await readState(ctx.cf, ctx.store.id), record, declaration: running.sound, request, commit: running.commit,
-    notes: await readKey(ctx.cf, ctx.store.id, NOTES_KEY),
+    store: ctx.store, environment: ctx.environment, kind: "before-notes", state: await readState(ctx.docs), record, declaration: running.sound, request, commit: running.commit,
+    notes: await readNotes(ctx.docs),
     nextRecord: (stamp) => addBefore(record, { notes: fresh, ...stamp }),
     logged: { before: fresh },
   });
@@ -1229,7 +1293,7 @@ async function flagsWithdrawNoteCommand(values, deps) {
   if (values.note?.length !== 1) throw new UsageError(`flags withdraw-note needs one --note "<the note, word for word>"`);
   const [note] = values.note;
   const ctx = await flagsContext(values, deps, "withdraw-note");
-  const record = await readRecord(ctx.cf, ctx.store.id);
+  const record = await readRecord(ctx.docs);
   deps.log(`portfolio-app flags withdraw-note --env ${ctx.environment} — ${ctx.repo} (store "${ctx.store.title}")`);
   if (!holdsNote(record, note)) {
     deps.log(`✗ no release of ${envName(ctx.environment)} has the note "${note}", nor is it one of its lines from before versions, or it was withdrawn already. A feature's line is not a note: it comes from ${FLAGS_FILE} and goes with its switch.`);
@@ -1238,26 +1302,26 @@ async function flagsWithdrawNoteCommand(values, deps) {
   }
   const running = await runningDeclaration(ctx, deps.run);
   const written = await writeEntry(writer(ctx, deps), {
-    store: ctx.store, environment: ctx.environment, kind: "note-withdrawn", state: await readState(ctx.cf, ctx.store.id), record, declaration: running.sound, request, commit: running.commit,
-    notes: await readKey(ctx.cf, ctx.store.id, NOTES_KEY),
+    store: ctx.store, environment: ctx.environment, kind: "note-withdrawn", state: await readState(ctx.docs), record, declaration: running.sound, request, commit: running.commit,
+    notes: await readNotes(ctx.docs),
     nextRecord: (stamp) => withdrawNote(record, { note, why: request.reason, ...stamp }),
     logged: { reason: request.reason },
   });
   const code = await reportWrite(ctx, deps, written);
-  deps.log("done");
+  deps.log(code === 0 ? "done" : "written, but not confirmed");
   return code;
 }
 
 async function flagsNotesCommand(values, deps) {
   const ctx = await flagsContext(values, deps, "notes");
   const running = await runningDeclaration(ctx, deps.run);
-  const state = await readState(ctx.cf, ctx.store.id);
-  const served = servedNotes(await readKey(ctx.cf, ctx.store.id, NOTES_KEY), { declaration: running.declaration, state });
+  const state = await readState(ctx.docs, { lenient: true });
+  const served = servedNotes(await readNotes(ctx.docs), { declaration: running.declaration, state });
   if (running.doubt) deps.error(`! ${running.doubt}. The page may serve other lines than these.`);
   // What the page serves is printed whatever the record holds: the record only says what is waiting.
   let waiting = [];
   try {
-    const record = await readRecord(ctx.cf, ctx.store.id);
+    const record = await readRecord(ctx.docs, { lenient: true, warn: (line) => deps.error(`! ${line}`) });
     if (!firstVersion(record)) waiting = beforeLines(record);
   } catch (err) {
     deps.error(`! the release record could not be read (${withoutAccount(err.message)}), so whether lines from before versions are waiting is not known`);
@@ -1294,12 +1358,14 @@ async function flagsReportCommand(values, deps) {
   const { cloneDir, configs } = workerConfigs(values, deps.run);
   const repo = flagsRepo(values, deps.run, cloneDir, "flags report");
   const cf = deployCf(values, deps);
+  const open = opener(deps, cf);
   const side = async (environment) => {
     const ctx = { cf, configs, environment, cloneDir, store: await findStore(cf, { repo, environment, configs }) };
     const running = await runningDeclaration(ctx, deps.run);
     // A commit whose flags.json cannot be read, or leaves out a faulty entry, is not described.
     const commit = running.sound ? running.commit : { ...running.commit, sha: null, problem: running.doubt };
-    return { store: ctx.store, commit, declaration: running.declaration, state: await readState(cf, ctx.store.id) };
+    const docs = open(ctx.store, environment);
+    return { store: ctx.store, docs, commit, declaration: running.declaration, state: await readState(docs, { lenient: true }) };
   };
   const preprod = await side(PREPROD);
   const live = await side(PRODUCTION);
@@ -1310,9 +1376,9 @@ async function flagsReportCommand(values, deps) {
     if (listed.code === 0) merged = parseMerged(listed.stdout);
     try {
       const sha = preprod.commit.sha;
-      const shown = await readRecord(cf, preprod.store.id);
+      const shown = await readRecord(preprod.docs);
       const version = versionOf(shown, sha) ?? undefined;
-      const { ok, as, checks } = await askReleaseGate({ cf, run: deps.run, repo, configs }, { sha, version });
+      const { ok, as, checks } = await askReleaseGate({ cf, run: deps.run, repo, configs, open }, { sha, version });
       gate = { ok, as, unrecorded: version === undefined && lastVersion(shown) !== null, reasons: checks.filter((c) => !c.ok).map((c) => c.reason) };
     } catch (err) {
       gate = { ok: false, as: null, unrecorded: false, reasons: [`it could not be read: ${withoutAccount(err.message)}`] };
@@ -1326,7 +1392,7 @@ async function flagsReportCommand(values, deps) {
   }
   let checks = null;
   try {
-    if (preprod.commit.sha) checks = await readChecks(cf, preprod.store.id, preprod.commit.sha);
+    if (preprod.commit.sha) checks = await readChecks(preprod.docs, preprod.commit.sha);
   } catch {
     // The view says the recorded checks could not be read.
   }
@@ -1591,6 +1657,7 @@ export const OPTIONS = {
   note: { type: "string", multiple: true },
   reason: { type: "string" },
   entry: { type: "string" },
+  lost: { type: "string", multiple: true },
   checked: { type: "string" },
   run: { type: "string" },
   "flags-only": { type: "boolean", default: false },
@@ -1667,6 +1734,7 @@ export async function main(argv, deps) {
     throw new UsageError(`unknown command "${command}"`);
   } catch (err) {
     deps.error(`portfolio-app: ${withoutAccount(err.message)}`);
+    if (err instanceof LostWrite) await printLost(err, deps);
     if (err instanceof UsageError || err.code?.startsWith("ERR_PARSE_ARGS")) {
       deps.error(USAGE);
       return 2;
