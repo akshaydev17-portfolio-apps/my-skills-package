@@ -2691,9 +2691,9 @@ minutes after the log shows that key rolled, from the same address.
 An API-token call the log gives no token id for, or a token list with no `preprod-` key, is
 mailed as a broken watch.
 
-**A very busy day.** The watch needs Workers Paid. One run makes at most 1,000 calls of its own;
-Paid allows 10,000 subrequests an invocation by default. It asks GitHub only about the
-environments whose key made a call, and only about the deployments that could cover those calls:
+**A very busy day.** One run makes at most 1,000 calls of its own; Workers Paid allows 10,000
+subrequests an invocation by default. It asks GitHub only about the environments whose key made a
+call, and only about the deployments that could cover those calls:
 one call for each repo's list, one for each such deployment and one for each job. It keeps back
 two calls for each mail that may be due. When the calls of one run pass 1,000, it does not call
 the unread calls clean: it mails "The key watch is broken", with each key, how many of its calls
