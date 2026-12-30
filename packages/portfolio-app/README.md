@@ -1093,10 +1093,13 @@ reports every call a token named `preprod-…` made that no deploy job makes, wi
 address, refused calls included. `preprod-data` may call the D1 paths and `/graphql`.
 `preprod-<app>` may call its own `<app>…-preprod` Workers, read the Access apps, policies and
 service tokens, and read the zones and a zone's routes. `--d1-key preprod-election-atlas` lets
-that one call D1 too. A call by an API token the log gives no
-id for also fails the run. A token that is not in the account's list and that the record does not
-name (a user's own, or one deleted since) is counted and not checked. Exit 0 only when there is nothing to report. It prints addresses:
-run it on the fleet's machine, not in a public job.
+that one call D1 too. The data token's writes to a live database are not told apart from its
+normal D1 calls. A call by an API token the log gives no id for also fails the run. A token that
+is not in the account's list and that the record does not name (a user's own, or one deleted
+since) is counted and not checked. If the account's list holds no token named `preprod-…`, the
+run fails and says that nothing was checked, so it is red until the first pre-prod token exists.
+Exit 0 only when at least one pre-prod token was recognised and there is nothing to report. It
+prints addresses: run it on the fleet's machine, not in a public job.
 
 The rule is the strictest that the plan allows. Which calls wrangler makes with a per-Worker
 token has not been seen; the first real deploys will show whether the rule needs more.

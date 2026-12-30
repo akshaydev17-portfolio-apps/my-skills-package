@@ -94,5 +94,15 @@ test("what cannot be told is not taken as clean: a token call with no id, and a 
   assert.equal(refused.code, 1);
   assert.match(refused.out, /needs the account's token list: run it with a read-only token that has Account API Tokens Read and Audit Logs Read/);
   assert.doesNotMatch(refused.out, /no pre-prod token called anything outside/);
-  assert.match((await cli([[]], { tokens: [] })).out, /! the account's token list holds no token named preprod-/);
+});
+
+test("a run that recognises no pre-prod token fails and says nothing was checked", async () => {
+  const misnamed = [{ id: "t-demo", name: "pre-prod demo" }];
+  for (const [pages, tokens] of [[[[]], []], [[[call("t-demo", "GET", `${base}/d1/database`)]], misnamed], [[[call("t-demo", "GET", `${base}/d1/database`)]], []]]) {
+    const r = await cli(pages, { tokens });
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /✗ nothing was checked by token id: the account's token list holds no token named preprod-/);
+    assert.doesNotMatch(r.out, /no pre-prod token called anything outside/);
+    assert.doesNotMatch(r.out, /a pre-prod token did what no deploy job does/);
+  }
 });

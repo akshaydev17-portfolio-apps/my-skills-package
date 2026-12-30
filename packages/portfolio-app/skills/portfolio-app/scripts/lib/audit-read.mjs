@@ -47,7 +47,7 @@ const hidden = (path) => path.replace(/^\/accounts\/[^/]+/, "/accounts/<account>
  * `unidentified` counts API-token calls with no token id: which token that was cannot be told,
  * so the read is not clean. `unlisted` counts calls of tokens that are neither in the list nor
  * named by the record (a user's own, or one deleted since); `known` is how many tokens of the
- * list are named `preprod-…`.
+ * list are named `preprod-…`: with none, nothing was checked and the read is not clean.
  */
 export async function auditRead(cf, { since, before, d1Keys = [] }) {
   let tokens;
@@ -91,7 +91,7 @@ export async function auditRead(cf, { since, before, d1Keys = [] }) {
     }
   }
   const known = [...names.values()].filter((name) => name?.startsWith(KEY_PREFIX)).length;
-  return { ok: findings.size === 0 && unidentified === 0, total: records.length, keys, unidentified, unlisted, known, findings: [...findings.values()] };
+  return { ok: findings.size === 0 && unidentified === 0 && known > 0, total: records.length, keys, unidentified, unlisted, known, findings: [...findings.values()] };
 }
 
 export function formatAuditRead({ ok, total, keys, unidentified, unlisted, known, findings }, { since, before }) {
@@ -102,9 +102,9 @@ export function formatAuditRead({ ok, total, keys, unidentified, unlisted, known
     lines.push(`✗ ${f.key} called ${f.method} ${f.path} (answer ${f.status ?? "unknown"}) from ${f.ip ?? "an unknown address"}${f.first ? `, first at ${f.first}` : ""}${f.count > 1 ? `, ${f.count} times` : ""}`);
   }
   if (unidentified > 0) lines.push(`✗ ${unidentified} call(s) were made with an API token the log gives no id for, so whether a pre-prod token made them is not known`);
-  if (known === 0) lines.push(`! the account's token list holds no token named ${KEY_PREFIX}…`);
+  if (known === 0) lines.push(`✗ nothing was checked by token id: the account's token list holds no token named ${KEY_PREFIX}…`);
   if (unlisted > 0) lines.push(`· ${unlisted} call(s) by tokens that are not the account's (a user's own, or deleted since) and that the log does not name were not checked`);
-  lines.push(ok ? "no pre-prod token called anything outside its rule"
-    : "a pre-prod token did what no deploy job does, or could not be told apart: roll that token in the Cloudflare dashboard if you cannot account for the call, then run check-bindings for every app");
+  if (ok) lines.push("no pre-prod token called anything outside its rule");
+  if (findings.length > 0 || unidentified > 0) lines.push("a pre-prod token did what no deploy job does, or could not be told apart: roll that token in the Cloudflare dashboard if you cannot account for the call, then run check-bindings for every app");
   return lines.join("\n");
 }
