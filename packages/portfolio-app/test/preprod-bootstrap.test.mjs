@@ -43,6 +43,27 @@ const bootstrap = (world, cloneDir, ...flags) => cli(world, ["bootstrap", "--env
 /** Every quoted name in the plan's "create" and "exists" lines. */
 const quotedNames = (text) => [...text.matchAll(/"([^"]+)"/g)].map((m) => m[1]);
 
+test("each pre-prod environment takes jobs from main only before a secret is set in it, also when the run stops at a Worker secret", async () => {
+  const files = { "backend/wrangler.jsonc": ATLAS, "preprod/secrets.json": JSON.stringify({ "backend/wrangler.jsonc": { KEY_ENCRYPTION_KEY: "generate" } }) };
+  const open = () => ({ secrets: [], variables: {}, values: {} });
+  for (const environments of [{}, { preprod: open(), "preprod-data": open() }]) {
+    const world = atlasWorld();
+    world.local.github.environments = environments;
+    world.site.refusesWorkerSecrets = true;
+    const r = await bootstrap(world, cloneWith(files), "--apply");
+    assert.equal(r.code, 1, r.out);
+    for (const name of ["preprod", "preprod-data"]) {
+      const { branchPolicy, branches, secrets } = world.local.github.environments[name];
+      assert.ok(secrets.includes("CLOUDFLARE_API_TOKEN"), name);
+      assert.deepEqual(branchPolicy, { protected_branches: false, custom_branch_policies: true }, name);
+      assert.deepEqual(branches?.map((b) => `${b.type} ${b.name}`), ["branch main"], name);
+      const restricted = r.proc.calls.findIndex((c) => c.args.includes("POST") && c.args.some((a) => a.endsWith(`/environments/${name}/deployment-branch-policies`)));
+      const firstSecret = r.proc.calls.findIndex((c) => c.args[0] === "secret" && c.args[1] === "set" && c.args.at(-1) === name);
+      assert.ok(restricted !== -1 && restricted < firstSecret, `${name} is restricted before its first secret`);
+    }
+  }
+});
+
 test("the plan for election-atlas names only -preprod resources and writes nothing", async () => {
   const world = atlasWorld();
   const cloneDir = cloneWith({ "backend/wrangler.jsonc": ATLAS, ...noContactColumns("election-atlas") });

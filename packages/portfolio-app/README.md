@@ -655,7 +655,8 @@ each, plans:
   a database, `preprod-data` are set to take
   jobs from the `main` branch only (a custom branch policy with the one entry `main`). Each holds
   a Cloudflare token, so without it a workflow file on any branch could name the environment and
-  deploy. An environment that already takes jobs from `main` only is left alone. One that has
+  deploy. `--apply` restricts `preprod` and `preprod-data` before it sets anything in them, so a
+  run that stops later leaves neither open with a token in it. An environment that already takes jobs from `main` only is left alone. One that has
   reviewers or a wait timer, or lists other branches, is not changed: the plan shows a `!` and
   it is set by hand in the repo's Settings → Environments (GitHub's API page does not say
   whether the call that sets the policy keeps reviewers, and the tool removes no entry).

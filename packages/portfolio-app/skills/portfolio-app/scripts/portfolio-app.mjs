@@ -1706,8 +1706,9 @@ async function bootstrapPreprodCommand(values, deps) {
   if (hasConflict || store?.conflict) return 2;
   if (!values.apply) return 0;
   log("applying:");
-  await applyPreprodBootstrap({ cf, deployCf: lazyDeployCf, run, randomBytes: deps.randomBytes ?? randomBytes, sleep: deps.sleep ?? sleep, now: deps.now, log }, actions, opts);
-  applyBranchRestriction({ run, log }, branches, repo);
+  const restrict = (environment) => applyBranchRestriction({ run, log }, branches.filter((a) => a.environment === environment), repo);
+  await applyPreprodBootstrap({ cf, deployCf: lazyDeployCf, run, restrict, randomBytes: deps.randomBytes ?? randomBytes, sleep: deps.sleep ?? sleep, now: deps.now, log }, actions, opts);
+  restrict(PRODUCTION);
   if (store) {
     await applyFlagStore({ cf, log }, store.actions);
     await applyStoreBackup({ cf, log }, store.actions);

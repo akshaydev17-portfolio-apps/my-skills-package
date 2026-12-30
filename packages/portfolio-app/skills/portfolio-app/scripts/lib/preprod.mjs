@@ -393,8 +393,12 @@ export function formatPreprodPlan(actions, { repo, apply }) {
   return lines.join("\n");
 }
 
-/** Carries out the "create" actions in plan order. Refuses while any conflict stands. */
-export async function applyPreprodBootstrap({ cf, deployCf, run, randomBytes, sleep, now, log }, actions, { repo, config }) {
+/**
+ * Carries out the "create" actions in plan order. Refuses while any conflict stands.
+ * `restrict(environment)` limits a GitHub environment to its branch; it is called for each
+ * environment, new or not, before anything is set in it.
+ */
+export async function applyPreprodBootstrap({ cf, deployCf, run, restrict, randomBytes, sleep, now, log }, actions, { repo, config }) {
   const conflicts = actions.filter((a) => a.state === "conflict");
   if (conflicts.length > 0) throw new Error(`refusing to apply: ${conflicts.length} conflict(s) in the plan`);
   const ids = new Map(actions.filter((a) => a.kind === "d1-database" && a.databaseId).map((a) => [a.name, a.databaseId]));
@@ -409,6 +413,14 @@ export async function applyPreprodBootstrap({ cf, deployCf, run, randomBytes, sl
       if ((await applyWorker({ cf: deployCf(), sleep, now, log }, action)).created) createdWorkers.add(action.name);
       continue;
     }
+    if (action.kind === "gh-environment") {
+      if (action.state === "create") {
+        ghCreateEnvironment(run, repo, action.environment);
+        log(`  + created environment ${action.environment} on ${repo}`);
+      }
+      restrict(action.environment);
+      continue;
+    }
     if (action.state !== "create") continue;
     if (action.kind === "d1-database") {
       const created = await createD1(cf, action.name);
@@ -420,9 +432,6 @@ export async function applyPreprodBootstrap({ cf, deployCf, run, randomBytes, sl
     } else if (action.kind === "r2-bucket") {
       await createR2Bucket(cf, action.name);
       log(`  + created R2 bucket "${action.name}"`);
-    } else if (action.kind === "gh-environment") {
-      ghCreateEnvironment(run, repo, action.environment);
-      log(`  + created environment ${action.environment} on ${repo}`);
     } else if (action.kind === "gh-secret") {
       const value = action.ownerEmail ? ownerAddress(config).value : action.keychainAccount ? keychainRead(run, action.keychainAccount) : config.accountId;
       ghSetSecret(run, repo, action.name, value, action.environment);

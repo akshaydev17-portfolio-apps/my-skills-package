@@ -141,6 +141,7 @@ export function preprodFetch(state) {
       }
       if (area === "settings" && method === "GET") return json(200, okBody({ bindings: found.bindings ?? [] }));
       if (area === "secrets" && method === "GET") return json(200, okBody(found.secrets.map((n) => ({ name: n, type: "secret_text" }))));
+      if (area === "secrets" && method === "PUT" && state.refusesWorkerSecrets) return json(recorded.missingWorker.status, clone(recorded.missingWorker.body));
       if (area === "secrets" && method === "PUT") {
         found.secrets.push(body.name);
         found.secretValues = { ...found.secretValues, [body.name]: body.text };
