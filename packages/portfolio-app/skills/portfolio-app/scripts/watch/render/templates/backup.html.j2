@@ -1,0 +1,24 @@
+{% extends "base.html.j2" %}
+{% from "macros.html.j2" import link, code, card, steps with context %}
+{% block head_colour %}#92400e{% endblock %}
+{% block heading %}The settings backup is out of date{% endblock %}
+{% block summary %}A complete snapshot should be less than {{ max_age_hours }} hours old. Your apps are not affected; your way back is.{% endblock %}
+{% block body %}
+{% call card('Newest complete snapshot per store', '#d97706') %}
+{% for s in stores %}<div style="padding:8px 0;border-bottom:1px solid #e5e7eb;">{{ code(s.name) }}<br>{% if s.stale %}<strong style="color:#991b1b;">Too old</strong>{% else %}<strong style="color:#065f46;">OK</strong>{% endif %}: {{ s.newest }}{% if s.partial %}<div style="font-size:14px;">A newer snapshot is marked partial: {{ s.partial }}</div>{% endif %}</div>{% endfor %}
+{% endcall %}
+{% call card('1. See why (phone)') %}
+{{ link('https://dash.cloudflare.com/?to=/:account/workers/services/view/site-settings-backup/production/observability', 'Open the backup Worker') }}
+{% call steps() %}
+<li>Look at the last runs of the daily job (03:23 UTC). Open a failed one and read its error line.</li>
+<li>No runs at all: <strong>Settings</strong> → <strong>Trigger Events</strong> should list {{ code('23 3 * * *') }}.</li>
+{% endcall %}
+{% endcall %}
+{% call card('2. Fix it (needs your computer)') %}
+{% call steps() %}
+<li>See the plan:<br>{{ code('portfolio-app bootstrap-site --env preprod') }}</li>
+<li>If it shows the backup Worker needs putting back, run the same command with <strong style="white-space:nowrap;">--apply</strong> added.</li>
+<li>Tomorrow, this mail stops if a new complete snapshot is there. If not, it comes again.</li>
+{% endcall %}
+{% endcall %}
+{% endblock %}

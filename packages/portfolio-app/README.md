@@ -2645,6 +2645,85 @@ Worker config of the app needs that id and a release, and until then its Workers
 switch as off and the notes as empty. Then run `bootstrap-site` again, so that the backup copies
 the new store. The run prints both.
 
+## `key-watch`: mail about pre-prod keys and the settings backup
+
+```sh
+portfolio-app key-watch [--config <settings file>] [--apply]
+```
+
+Two Workers of their own, both without a route or a `workers.dev` address, and neither bound to
+any database, bucket or store:
+
+- `site-key-watch` runs on a timer (`30 1,5,9,13,17,21 * * *`), reads, decides and mails;
+- `site-key-watch-render` is a Python Worker that lays one mail out with Jinja
+  (`scripts/watch/render/templates`). It holds no secret. If it fails, the mail goes as plain text.
+
+**The yearly renewal mail depends on `portfolio-app keys renew`, which this version does not
+have.** It must land before the first key is within a week of its end date.
+
+| Mail | When |
+|---|---|
+| A pre-prod key was used outside a real run | every run, so within about 4-5 hours of the use |
+| A key was rolled | every run that finds the roll in the audit log |
+| Yearly renewal is due | the 05:30 UTC run: 5 and 2 days before the end date, on the day, then every 3 days until the date moves |
+| The settings backup is out of date | the 05:30 UTC run, while a store's newest complete snapshot is more than 26 hours old, or it has none |
+| The key watch is broken | any run in which a check could not be made |
+
+### What the leak check accepts
+
+It reads the account's audit log from 8 hours before up to 30 minutes before the run, so each
+record is read twice and a finding can be mailed twice. A call by a `preprod-` key is accepted
+only if it was made while a job of that key's GitHub environment ran in one of its repos, from
+an address in GitHub's published Actions ranges, from one address for each job, and is a call
+`audit-read`'s rule allows. A `tokens/verify` is accepted inside such a job, or within 15
+minutes after the log shows that key rolled, from the same address.
+An API-token call the log gives no token id for, or a token list with no `preprod-` key, is
+mailed as a broken watch.
+
+**What it cannot see:** refused calls (two refused reads made on 2026-12-30 were not in the log
+9 minutes later); a pre-prod Worker wired to live data, which reads it with no API call; use
+from inside a real job, or a run started by somebody who took over the repo; what data was
+read; and its own silence, if a run never starts.
+
+### One-time setup
+
+1. Two account-owned tokens, with no end date and nothing else on them:
+
+   | Name | Permission |
+   |---|---|
+   | `key-watch` | Entire Account: Account API Tokens **Read**; Audit Logs **Read** (if the screen does not offer it: Account Settings **Read**, which reads more) |
+   | `backup-watch` | Bucket `site-settings-backup` only: Workers R2 Storage Bucket Item **Read** |
+
+2. A GitHub fine-grained token with access to public repositories only and no permission added.
+3. The three values in the keychain, service `portfolio-app`: `cloudflare-key-watch-token`,
+   `cloudflare-backup-watch-token`, `github-key-watch-token`.
+4. The recipient verified as an Email Routing destination address, and a sender address on a
+   domain of the account that has Cloudflare email.
+5. `~/.config/portfolio-app/key-watch.json`, outside any repo:
+
+   ```json
+   {
+     "recipient": "<the one address>",
+     "sender": "<key-watch at your domain>",
+     "githubOwner": "<account that holds the app repos>",
+     "keys": {
+       "preprod-<app>": { "repos": ["<repo>"], "environment": "preprod" },
+       "preprod-data": { "repos": ["<repo>", "<repo>"], "environment": "preprod-data" }
+     },
+     "stores": ["<app>-flags", "<app>-flags-preprod"]
+   }
+   ```
+
+   A key whose own job reads or writes a database takes `"d1": true`. A `preprod-` token the file
+   does not name has every call reported. A new store or key is added here and deployed again.
+6. `portfolio-app key-watch`, then with `--apply`. It uses the setup token, `uv` and `npx`.
+
+**Not shown by any run against Cloudflare or GitHub:** that the setup token may upload these two
+Workers; that account-owned tokens' audit records carry `actor.token.id` and an address as
+user-owned ones do; that a roll is logged as `PUT …/tokens/<id>/value`; that the backup key's
+S3 credentials list the bucket; and that the mail is delivered. The tests use stand-ins, and the
+two Workers have run together only in wrangler's local runtime.
+
 ## Feature switches
 
 Code for an unfinished feature is merged to `main` behind a switch that is off, so `main` stays

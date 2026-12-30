@@ -14,6 +14,10 @@
 //
 //   portfolio-app keys renew [--config <file>] [--keys <file>]
 //
+// and, for the mails about pre-prod keys and the backups:
+//
+//   portfolio-app key-watch [--config <file>] [--apply]
+//
 // and, for feature switches (one key-value store for each app and environment):
 //
 //   portfolio-app flags check | status | on | off | record-check | report | release | rolled-back | before-notes | withdraw-note | notes | log | restore
@@ -29,6 +33,7 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
+import { defaultSettingsPath, deployWatch, parseSettings } from "./lib/key-watch.mjs";
 import { normalizePrefix, normalizePublicPath, workerRoute } from "./lib/prefix.mjs";
 import { verifyHost, verifyPath } from "./lib/verify.mjs";
 import { resolveWranglerPath } from "./lib/wrangler-config.mjs";
@@ -339,6 +344,10 @@ feature switches (one key-value store for each app and environment; the README h
       (~/.config/portfolio-app/key-watch.json, or --keys) lists for it; one key first, the data
       token last. No value is printed or taken from an argument. The pasted key is deleted at
       the end. No other key is touched.
+  portfolio-app key-watch [--config <settings file>] [--apply]
+                           upload the two key-watch Workers, which mail about pre-prod keys used
+                           outside a run, the yearly renewal and a stale settings backup. Plan by
+                           default. Settings: ~/.config/portfolio-app/key-watch.json (README).
 
 exit codes: 0 ok · 1 verify failed or a step failed · 2 usage error or plan conflict`;
 
@@ -1852,6 +1861,15 @@ async function bootstrapCommand(values, deps) {
   return 0;
 }
 
+/** `key-watch [--config <settings file>] [--apply]`: the key watch's two Workers. */
+function keyWatchCommand(values, deps) {
+  const path = values.config ?? defaultSettingsPath();
+  if (!existsSync(path)) throw new UsageError(`no key-watch settings at ${path} — see the README, "key-watch" (or pass --config)`);
+  if (isInsideGitWorkTree(deps.run, path)) throw new UsageError(`${path} is inside a git work tree; keep it outside any repo so it cannot be committed`);
+  const { accountId } = loadConfig(defaultConfigPath(), deps.run);
+  return deployWatch(deps, { settings: parseSettings(readFileSync(path, "utf8"), path), accountId, apply: values.apply });
+}
+
 /** Every option of every command, as `parseArgs` takes them. An action's inputs are named after them. */
 export const OPTIONS = {
   repo: { type: "string" },
@@ -1911,6 +1929,7 @@ const COMMANDS = {
   rollback: rollbackCommand,
   "check-bindings": checkBindingsCommand,
   "audit-read": auditReadCommand,
+  "key-watch": keyWatchCommand,
 };
 
 /**

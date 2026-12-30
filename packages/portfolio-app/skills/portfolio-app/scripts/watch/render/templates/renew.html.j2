@@ -1,0 +1,37 @@
+{% extends "base.html.j2" %}
+{% from "macros.html.j2" import link, code, card, steps with context %}
+{% block heading %}Yearly key renewal is due{% endblock %}
+{% block summary %}{% if days > 0 %}The pre-prod keys and the data key end on {{ ends }}, in {{ days }} day{{ 's' if days != 1 }}.{% elif days == 0 %}The pre-prod keys and the data key end today, {{ ends }}.{% else %}A key ended on {{ ends }}. Pre-prod deploys that use it fail until you renew.{% endif %} Live is not affected.{% endblock %}
+{% block body %}
+<div style="background:#fef3c7;border:2px solid #d97706;border-radius:12px;padding:14px 16px;margin-top:12px;"><strong>You need your computer for this.</strong> Step 2 runs a command in a terminal. A phone cannot do it. About one sitting; read this on the phone, do it at the computer.</div>
+{% call card('Keys that will be renewed') %}
+{% for k in keys %}<div style="padding:6px 0;border-bottom:1px solid #e5e7eb;">{{ code(k.name) }}<div style="font-size:13px;color:#475569;">{{ k.used_by }}</div></div>{% endfor %}
+{% endcall %}
+{% call card('1. Make the one-day key-making key') %}
+<div style="font-size:14px;">Do this in the computer's browser, so you can copy and paste there.</div>
+{{ link(cloudflare_url, 'Open Account API tokens') }}
+{{ link('https://www.cloudflare.com/cdn-cgi/trace', 'Show this computer’s address (the ip= line)') }}
+{% call steps() %}
+<li><strong>Create token</strong> → <strong>Start from scratch</strong>. Name: {{ code('key-maker') }}.</li>
+<li>Scope <strong>Entire Account</strong> → <strong>Account API Tokens</strong> → <strong>Edit</strong>. Nothing else.</li>
+<li><strong>Token expiration</strong> → <strong>Custom</strong> → <strong>tomorrow</strong>.</li>
+<li><strong>Client IP address filtering</strong> → <strong>Allow</strong> → the <strong>ip=</strong> value, opened <em>on the computer</em>.</li>
+<li><strong>Review token</strong> → <strong>Create token</strong> → <strong>Copy</strong>.</li>
+{% endcall %}
+<div style="font-size:14px;">This key can make keys with any permission you have. Paste it only at the prompt below. Never into chat, mail or a file.</div>
+{% endcall %}
+{% call card('2. Run the renewal (terminal)') %}
+{% call steps() %}
+<li>Check GitHub's command line is signed in: {{ code('gh auth status') }}</li>
+<li>Run {{ code(command) }}</li>
+<li>Paste the key at the hidden prompt, press Return.</li>
+{% endcall %}
+<div>The tool rolls each key, sets the end date to {{ new_end }}, writes the GitHub secrets, asks each key to verify itself, and deletes {{ code('key-maker') }}.</div>
+{% endcall %}
+{% call card('3. Check') %}
+{% call steps() %}
+<li>Every line of the tool's report says OK. If one does not, run step 2 again: until it succeeds, that app's pre-prod deploys fail.</li>
+<li>In Account API tokens, {{ code('key-maker') }} is gone. If it is still there: <strong>⋯</strong> → <strong>Delete</strong>.</li>
+{% endcall %}
+{% endcall %}
+{% endblock %}
