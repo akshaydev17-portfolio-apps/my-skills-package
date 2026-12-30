@@ -33,6 +33,7 @@
 {% call steps() %}
 <li>Only after 2 and 3. Roll {{ code(key.name) }} again and this time <strong>Copy</strong>.</li>
 {% for r in key.repos %}<li>{{ link('https://github.com/%s/%s/settings/environments' % (owner, r), 'Open %s → Environments' % r) }}{{ code(key.environment) }} → <strong>Environment secrets</strong> → pencil beside {{ code('CLOUDFLARE_API_TOKEN') }} → paste → <strong>Update secret</strong>. If the GitHub app opens, long-press the button → <strong>Open</strong>.</li>{% else %}<li>Paste it wherever you use this key. The watch's settings name no repo for it.</li>{% endfor %}
+{% if key.name == 'preprod-data' %}<li><strong>Needs your computer.</strong> Replace the keychain copy with this new value, or the next {{ code('bootstrap') }} puts the dead one back. In a terminal run {{ code('security add-generic-password -U -s portfolio-app -a cloudflare-preprod-data-token -w') }} and paste the value at the prompt.</li>{% endif %}
 <li>Back in Cloudflare: <strong>Edit</strong> the key and confirm <strong>Token expiration</strong> is still {{ key.ends }}.</li>
 {% endcall %}
 {% endcall %}

@@ -392,6 +392,7 @@ test("templates: every mail the checks make renders with Jinja, and its values a
     { template: "notice", subject: "s", data: { heading: "h", summary: "s", lines: ["l"] } },
     ...[5, 0, -3].flatMap((d) => renewalMails({ keys: keys(), now: at("2028-01-31T05:30:00Z") - d * 86_400_000, owner: "o" })),
     ...backupMails({ names: [], stores: ["s-flags"], now: at("2026-12-30T05:30:00Z") }),
+    ...leakMails({ findings: judge([record(APP_ID, "2026-12-30T03:00:00Z")]), keys: keys(), owner: "o" }),
   ];
   writeFileSync(join(dir, "render.py"), [
     "import json, sys, jinja2", "from templates import TEMPLATES",
@@ -400,7 +401,11 @@ test("templates: every mail the checks make renders with Jinja, and its values a
   ].join("\n"));
   const out = JSON.parse(execFileSync(python, [join(dir, "render.py")], { input: JSON.stringify(mails), encoding: "utf8", env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" } }));
   assert.equal(out.length, mails.length);
-  const [leak, stray, broken, due, today, overdue, backup] = out;
+  const [leak, stray, broken, due, today, overdue, backup, appLeak] = out;
+  const keychain = /Needs your computer\.<\/strong>[^\n]*security add-generic-password -U -s portfolio-app -a cloudflare-preprod-data-token -w<\/span>/;
+  assert.match(leak, keychain);
+  assert.match(stray, keychain);
+  assert.ok(!appLeak.includes("security add-generic-password"), "an app key has no keychain copy to replace");
   assert.match(stray, /name no repo/);
   assert.match(broken, /#991b1b/);
   assert.match(leak, /within about 4-5 hours/);
