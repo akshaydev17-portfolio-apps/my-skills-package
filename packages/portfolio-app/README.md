@@ -722,6 +722,9 @@ its keychain account is `cloudflare-preprod-token-site-themes`. An app whose pre
 still copies and migrates the database itself (the Election Atlas, until its job is split)
 needs `D1` Edit and `Account Analytics` Read on its own token too.
 
+Give every one of these tokens, the data token included, the same end date, about a year ahead.
+They are renewed together once a year; a token made in between gets the end date the others have.
+
 ```sh
 security add-generic-password -U -s portfolio-app -a cloudflare-preprod-token-<repo name> -w
 ```
@@ -2455,7 +2458,7 @@ tool looks at what the pre-prod Workers are wired to.
 
 **This version delivers only the tool's part of that plan:** the keys (which token `bootstrap`
 puts where), the `preprod-data` environment, the binding check and the audit read. Rolling the
-keys once a year, the reminder, the daily leak check, the backup of the live switch stores and
+keys once a year, before their shared end date, the reminder, the daily leak check, the backup of the live switch stores and
 the split of the Election Atlas's deploy job are separate tasks and are not in it. Rewinding a
 database is Cloudflare's own D1 Time Travel.
 
