@@ -1,4 +1,5 @@
-// bootstrap-site: the two things pre-prod needs once for the whole site.
+// bootstrap-site: the two things pre-prod needs once for the whole site. (The same command also
+// sets up the backup of the switch stores: backup.mjs.)
 //
 // It plans, and with --apply creates, the one sign-in app that covers the whole pre-prod
 // hostname and the service token machines use to pass it. Apply creates the sign-in app
@@ -7,8 +8,8 @@
 //
 // The service token never expires (duration "forever"), so nothing here recurs. It is
 // attached to the pre-prod sign-in app only, through a Service Auth policy that admits that
-// one token. This is the only pre-prod command besides `bootstrap` that uses the broad
-// setup token, read from the keychain on the owner's machine. Cloudflare shows the token's
+// one token. It uses the broad setup token, as `bootstrap` and `flags restore` do, read from
+// the keychain on the owner's machine. Cloudflare shows the token's
 // secret once, in the answer to the create; it goes straight to the keychain and is never
 // printed. `bootstrap --env preprod` copies it from there into a repo's `preprod` GitHub
 // environment.
@@ -140,7 +141,7 @@ function formatSteps(title, headings, actions, apply) {
 
 export function formatSitePlan(actions, { config, apply }) {
   return formatSteps(`portfolio-app bootstrap-site --env ${PREPROD} (${preprodHost(config.domain)})`,
-    { access: "Cloudflare Access", token: "Service token for machine checks" }, actions, apply);
+    { access: "Cloudflare Access", token: "Service token for machine checks", backup: "Backup of the switch stores" }, actions, apply);
 }
 
 /** Stores a token's two values in the keychain; they are never logged. */

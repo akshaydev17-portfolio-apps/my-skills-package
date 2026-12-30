@@ -15,7 +15,10 @@
 //     prints the report the owner is owed.
 //   - A rollback of a broken live release switches off, in the same command, every switch that
 //     was not on when the version it returns to was last live, and prints the same report.
-//   - Every flip, release, rollback, recorded or withdrawn note and recorded check writes one log entry that is never changed afterwards.
+//   - A restore from a backup snapshot (restore.mjs) brings back every switch as it was then, with
+//     no recorded check asked for. Its plan names each one that goes on or off; live needs the
+//     owner's words.
+//   - Every flip, release, rollback, restore, recorded or withdrawn note and recorded check writes one log entry that is never changed afterwards.
 //   - The tool removes no switch. It lists the candidates; the owner decides.
 
 import { compareVersions, publicReleaseNotes, resolveFlags, retiredOn } from "../../reader/flags-provider.mjs";
@@ -137,7 +140,7 @@ export async function runningCommit(cf, workers) {
 
 /**
  * What a request to write must carry, by environment and by what it does: a list of problems.
- * `to` is "on" (a release too), "off", "rolled-back", "withdraw", "before" (lines from before versions) or "check".
+ * `to` is "on" (a release too), "off", "rolled-back", "withdraw", "before" (lines from before versions), "restore" or "check".
  */
 export function flipRequestProblems({ environment, to, word, broken, seen, reason, checked, run, by }) {
   const undoes = to === "off" || to === "rolled-back";
@@ -157,6 +160,7 @@ export function flipRequestProblems({ environment, to, word, broken, seen, reaso
   if (undoes && (broken === undefined) !== (seen === undefined)) problems.push(`${to === "off" ? "an emergency switch-off" : "a rollback of something broken"} needs both --broken "<what broke>" and --seen <the address or check output that showed it>`);
   if (to === "withdraw" && reason === undefined) problems.push(`say why the note is withdrawn: --reason "<why>"`);
   if (environment === PRODUCTION) {
+    if (to === "restore" && word === undefined) problems.push(`restoring live's store from a snapshot needs the owner's words for it: --word "<what the owner said>"`);
     if (to === "on" && word === undefined) problems.push(`turning a switch on in live needs the owner's words for it: --word "<what the owner said>"`);
     if (to === "before" && word === undefined) problems.push(`a line on live's release-notes page needs the owner's words for it: --word "<what the owner said>"`);
     if (undoes && word === undefined && broken === undefined) problems.push(`${to === "off" ? "switching off in live" : "recording a rollback of live"} needs the owner's words (--word "<what the owner said>"), or, if it is broken, --broken "<what broke>" --seen <what showed it>`);
@@ -351,6 +355,7 @@ export function formatEntry(entry) {
   const as = entry.release_version ? ` (${entry.release_version})` : "";
   if (entry.kind === "release") lines.push(`    released ${entry.released}${as}`);
   if (entry.kind === "rollback") lines.push(`    rolled back to ${entry.released}${as}${entry.rolled_back_from ? ` from ${entry.rolled_back_from}` : ""}`);
+  if (entry.kind === "restore") lines.push(`    restored from the snapshot ${entry.snapshot}: ${entry.restored_keys} key(s) written`);
   if (entry.kind === "check") {
     lines.push(`    checked ${entry.commit}: "${entry.checked}"${entry.run ? ` (${entry.run})` : ""}`);
     lines.push(`    switches on in pre-prod then: ${(entry.on_after ?? []).join(", ") || "none"}`);

@@ -37,7 +37,7 @@ test("bootstrap --flags-only plans the store of each environment by its derived 
     assert.deepEqual(processWrites(r), []);
     assert.deepEqual(world.site.kv.stores, []);
     assert.equal(readFileSync(join(clone, "wrangler.jsonc"), "utf8"), PLACEHOLDERS);
-    assert.ok(r.http.calls.every((c) => /\/storage\/kv\/namespaces/.test(c.url)), "it reads the key-value stores and nothing else of the account");
+    assert.ok(r.http.calls.every((c) => /\/storage\/kv\/namespaces|\/workers\/scripts\/site-settings-backup\/settings$/.test(c.url)), "it reads the key-value stores and whether the backup Worker binds them, and nothing else of the account");
     noSecrets(r.out);
   }
 });

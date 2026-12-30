@@ -16,7 +16,7 @@
 //   state            the one document Workers read: `{ version, flags: { <name>: { on, since, entry } }, updated }`
 //   release-notes    what the app's release-notes page serves: released features and approved notes only
 //   releases         the release record: every release in order, its version and notes, which one is live, and the lines from before versions (release-record.mjs)
-//   log/<when>-<id>  one entry for each flip, release, rollback, recorded or withdrawn note and recorded check; written once and never changed
+//   log/<when>-<id>  one entry for each flip, release, rollback, restore, recorded or withdrawn note and recorded check; written once and never changed
 //   checks/<commit>  pre-prod's store only: the checks recorded for that commit, and which switches were on (flags-checks.mjs)
 //   versions/<key>/<entry>~<after>   a copy of `state`, `release-notes`, `releases` or `checks/<commit>` as log entry <entry> wrote it; written once (flags-docs.mjs)
 //   versions/<key>/<entry>~lost~<by> that the write of <entry> to that key is not in it, and that the command of entry <by> went on knowing so
@@ -108,9 +108,24 @@ export async function readKey(cf, storeId, key) {
   }
 }
 
+/** What `key` holds, as the text the store has, or null when the key does not exist. */
+export async function readText(cf, storeId, key) {
+  try {
+    return (await kvFetch(cf, "GET", `/namespaces/${storeId}/values/${encodeURIComponent(key)}`, { raw: true })).text;
+  } catch (err) {
+    if (err.status === 404) return null;
+    throw err;
+  }
+}
+
 /** Writes every `{ key, value }` in one request, each value as JSON. Throws when any key was not written. */
 export async function writeKeys(cf, storeId, pairs) {
-  const json = await kvFetch(cf, "PUT", `/namespaces/${storeId}/bulk`, { body: pairs.map(({ key, value }) => ({ key, value: JSON.stringify(value) })) });
+  await writeTexts(cf, storeId, pairs.map(({ key, value }) => ({ key, value: JSON.stringify(value) })));
+}
+
+/** As writeKeys, with each value already the text to store. */
+export async function writeTexts(cf, storeId, pairs) {
+  const json = await kvFetch(cf, "PUT", `/namespaces/${storeId}/bulk`, { body: pairs });
   const failed = json.result?.unsuccessful_keys ?? [];
   if (failed.length > 0) throw new Error(`the store did not take ${failed.map((k) => `"${k}"`).join(", ")}; nothing else is known to be wrong — run "flags status" and repeat the command`);
 }

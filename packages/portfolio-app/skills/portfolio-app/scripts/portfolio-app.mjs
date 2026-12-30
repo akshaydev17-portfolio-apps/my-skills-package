@@ -11,7 +11,7 @@
 //
 // and, for feature switches (one key-value store for each app and environment):
 //
-//   portfolio-app flags check | status | on | off | record-check | report | release | rolled-back | before-notes | withdraw-note | notes | log
+//   portfolio-app flags check | status | on | off | record-check | report | release | rolled-back | before-notes | withdraw-note | notes | log | restore
 //   portfolio-app bootstrap [--env preprod] --flags-only
 //
 // This file only wires the real world (fetch, child processes, the filesystem) into the
@@ -27,7 +27,9 @@ import { parseArgs } from "node:util";
 import { normalizePrefix, normalizePublicPath, workerRoute } from "./lib/prefix.mjs";
 import { verifyHost, verifyPath } from "./lib/verify.mjs";
 import { resolveWranglerPath } from "./lib/wrangler-config.mjs";
+import { BACKUP_BUCKET, applyBackup, planBackup } from "./lib/backup.mjs";
 import { applyBootstrap, formatPlan, planBootstrap } from "./lib/bootstrap.mjs";
+import { applyRestore, confirmRestore, formatRestorePlan, listSnapshots, pickSnapshot, planRestore, readSnapshot } from "./lib/restore.mjs";
 import {
   POLICY_NAME, SETUP_TOKEN_ACCOUNT, defaultConfigPath, deployCredentials, isInsideGitWorkTree, keychainRead, parseConfig,
 } from "./lib/local.mjs";
@@ -49,10 +51,10 @@ import { checksKey, readChecks, requiredChecks, withCheck } from "./lib/flags-ch
 import { addBefore, beforeLines, emptyRecord, firstVersion, goLive, holderOf, holdsNote, lastVersion, readRecord, recordProblem, versionOf, versionProblem, withdrawNote, withdrewNote } from "./lib/release-record.mjs";
 import { applyReleaseTag, planReleaseTag } from "./lib/release-tag.mjs";
 import { isVersion } from "../reader/flags-provider.mjs";
-import { applyFlagStore, formatFlagStorePlan, planFlagStore, usesFlags } from "./lib/flags-bootstrap.mjs";
+import { applyFlagStore, applyStoreBackup, formatFlagStorePlan, planFlagStore, usesFlags } from "./lib/flags-bootstrap.mjs";
 import { FLAGS_FILE, emptyDeclaration, isScanned, lineProblem, parseFlagsFile, scanReads, usageFindings } from "./lib/flags-file.mjs";
 import { ENTRY_ID, LostWrite, SEEN_WAIT, openStore } from "./lib/flags-docs.mjs";
-import { FLAGS_BINDING, readKey } from "./lib/flags-store.mjs";
+import { FLAGS_BINDING, createStore, listStores, permissionError, readKey, storeName } from "./lib/flags-store.mjs";
 import { cloneRepo } from "./lib/local.mjs";
 import { RELEASE_BRANCH, applyBranchRestriction, checkBranchRestriction, planBranchRestriction } from "./lib/branch-policy.mjs";
 import { applyPreprodBootstrap, formatPreprodPlan, planPreprodBootstrap } from "./lib/preprod.mjs";
@@ -106,6 +108,9 @@ pre-prod (preprod.<domain>, every app behind one sign-in app; the README has the
       Once for the site. Plans (default) or applies the one Access app that covers the whole
       pre-prod hostname, and the service token "preprod-checks" (it never expires) with its
       Service Auth policy on that app only. The token's secret goes to the keychain.
+      The same run sets up the backup of the switch stores, live and pre-prod: a private bucket
+      "site-settings-backup" whose objects cannot be deleted for 90 days and go after 400, and a
+      Worker of that name, holding no API key, that copies every store into it daily.
   portfolio-app bootstrap --env preprod --repo <owner/name> [--clone <dir>] [--wrangler <path>…]
                           [--access-vars] [--config <file>] [--apply]
       An app's pre-prod twins: D1 <db>-preprod (its id written into env.preprod), R2
@@ -206,7 +211,7 @@ pre-prod (preprod.<domain>, every app behind one sign-in app; the README has the
       Exits 0 only when the pre-prod hostname redirects to Cloudflare Access.
   The commands a deploy job runs take the deploy token from CLOUDFLARE_API_TOKEN and the
   account from CLOUDFLARE_ACCOUNT_ID, or from the keychain and the config when those are
-  not set. Only bootstrap and bootstrap-site read the setup token.
+  not set. Only bootstrap, bootstrap-site and flags restore read the setup token.
 
 feature switches (one key-value store for each app and environment; the README has the whole contract):
   portfolio-app flags check [--clone <dir>]
@@ -277,8 +282,15 @@ feature switches (one key-value store for each app and environment; the README h
   portfolio-app flags notes --env <env>
       Prints what the app's release-notes page serves: released features and approved notes.
   portfolio-app flags log --env <env> [--entry <id>]
-      The newest flips, recorded checks, releases, rollbacks, recorded and withdrawn notes; with --entry, one of them (and its after-report).
-  The flags commands other than check read the deploy token, as status does.
+      The newest flips, recorded checks, releases, rollbacks, restores, recorded and withdrawn notes; with --entry, one of them (and its after-report).
+  portfolio-app flags restore --env <env> --from <YYYY-MM-DD> [--repo <owner/name>] [--clone <dir>] [--wrangler <path>…]
+                          [--by <name> --word "<the owner's words>" --apply]
+      Plans (default) or writes back what the app's switch store held in the backup's snapshot
+      of that day, the newest complete one. The plan names every switch that goes on or off.
+      --apply needs --by, and in production --word. Nothing is deleted from the store. A store
+      that no longer exists is created again, with a new id that the Worker configs then need.
+      It reads the setup token, so it runs on the owner's machine only.
+  The flags commands other than check and restore read the deploy token, as status does.
   A read of the store can answer with what a key held before its last write, for a minute or
   more. So every command that writes to a store keeps a copy of each document it writes under
   a name used once, reads the newest copy and not an older answer, and says it is done only
@@ -1464,6 +1476,93 @@ async function flagsReportCommand(values, deps) {
   return 0;
 }
 
+/** A read of the backup bucket, with the permission named when the setup token is refused it. */
+async function fromBucket(read) {
+  try {
+    return await read();
+  } catch (err) {
+    if (err.status !== 401 && err.status !== 403) throw err;
+    throw new Error(`the setup token may not read the bucket "${BACKUP_BUCKET}" — add "Workers R2 Storage: Edit" to it (${withoutAccount(err.message)})`);
+  }
+}
+
+/**
+ * `flags restore`: an app's switch store as one of the backup's snapshots has it. It does not go
+ * through flagsContext: the store may be gone, or hold what no other command can read. All of it
+ * is done with the setup token, on the owner's machine: the deploy token is in every app's CI,
+ * which must not be able to read the account's buckets.
+ */
+async function flagsRestoreCommand(values, deps) {
+  if (values.env === undefined) throw new UsageError(`flags restore needs --env ${PREPROD} or --env ${PRODUCTION}`);
+  const environment = environmentArg(values);
+  if (!/^\d{4}-\d\d-\d\d$/.test(values.from ?? "")) throw new UsageError("flags restore needs --from <YYYY-MM-DD>, the day of the snapshot");
+  // Only a write needs to be asked for by name, and in live on the owner's word.
+  const request = values.apply ? flipRequest(values, deps, environment, "restore") : null;
+  const { cloneDir, configs } = workerConfigs(values, deps.run);
+  const repo = flagsRepo(values, deps.run, cloneDir, "flags restore");
+  const config = loadConfig(values.config ?? defaultConfigPath(), deps.run);
+  const cf = { fetch: deps.fetch, accountId: config.accountId, token: keychainRead(deps.run, SETUP_TOKEN_ACCOUNT) };
+  const title = storeName(repo, environment);
+  let store;
+  try {
+    store = (await listStores(cf)).find((s) => s.title === title) ?? null;
+  } catch (err) {
+    throw permissionError(err, { token: "setup token", doing: "read the account's key-value stores" });
+  }
+  deps.log(`portfolio-app flags restore --env ${environment} --from ${values.from} — ${repo} (store "${title}") — ${values.apply ? "applying" : "plan only; nothing changes without --apply"}`);
+  const picked = pickSnapshot(await fromBucket(() => listSnapshots(cf, title)), values.from, title);
+  if (picked.problem) {
+    deps.log(`✗ ${picked.problem}`);
+    return 1;
+  }
+  const snapshot = picked.snapshot.name;
+  const keys = await fromBucket(() => readSnapshot(cf, snapshot, title));
+  const running = await runningOrUnknown({ cf, configs, environment, cloneDir }, deps.run);
+  const plan = await planRestore(cf, { store, keys, declaration: running.sound });
+  deps.log(`  snapshot ${snapshot}: ${Object.keys(keys).length} key(s)`);
+  if (!store) deps.log(`  + the store "${title}" does not exist: it is created, with a new id`);
+  if (!running.sound) deps.log(`! ${running.doubt ?? `what ${envName(environment)} is running could not be read: ${running.commit.problem}`}. Switches are named as they are stored; which of them are served is not known`);
+  for (const line of formatRestorePlan(plan)) deps.log(line);
+  const toWrite = plan.documents.length + plan.once.length;
+  if (store && toWrite === 0) {
+    deps.log("the store holds everything the snapshot holds; nothing to restore");
+    return 0;
+  }
+  if (!values.apply) {
+    deps.log(`${toWrite} key(s) to write; with the owner's word, run it again with --apply`);
+    return 0;
+  }
+
+  const created = !store;
+  if (created) {
+    try {
+      store = await createStore(cf, title);
+    } catch (err) {
+      throw permissionError(err, { token: "setup token", doing: `create the store "${title}"` });
+    }
+    deps.log(`  + created key-value store "${title}" (id ${store.id})`);
+  }
+  const { entry, pairs } = await applyRestore({ cf, randomBytes: deps.randomBytes ?? randomBytes, now: deps.now ?? Date.now }, { store, plan, snapshot, environment, declaration: running.sound, request, commit: running.commit });
+  deps.log(`  recorded as ${entry.id} by ${entry.by}${entry.word ? `, on the owner's word: "${entry.word}"` : ""}`);
+  deps.log(`  written. Waiting for the store to show it, up to ${SEEN_WAIT.forMs / 1000} seconds`);
+  let confirmed = false;
+  try {
+    const unshown = await confirmRestore({ cf, sleep: deps.sleep ?? sleep }, { store, pairs });
+    confirmed = unshown.length === 0;
+    if (!confirmed) deps.log(`✗ it was written, but the store still does not show ${unshown.map((k) => `"${k}"`).join(", ")}. Run "flags status" and this plan again before relying on it`);
+  } catch (err) {
+    deps.log(`✗ it was written, but the store could not be read back: ${withoutAccount(err.message)}. Run "flags status" and this plan again before relying on it`);
+  }
+  const bound = configs.flatMap(({ file, config }) => (bindingsOf(config, environment).kv_namespaces ?? [])
+    .filter((e) => e?.binding === FLAGS_BINDING && e.id !== store.id).map(() => file));
+  if (created || bound.length > 0) {
+    deps.log(`! the store's id is ${store.id}${bound.length > 0 ? `, and ${bound.join(", ")} binds another` : ""}. Until every Worker config of the app holds this id as ${FLAGS_BINDING} and is released, its Workers read every switch as off and the release notes as empty`);
+    deps.log(`! then, on the owner's machine, run "portfolio-app bootstrap-site --env ${PREPROD}" and again with --apply, so that the backup copies this store`);
+  }
+  deps.log(confirmed ? "done" : "written, but not confirmed");
+  return confirmed ? 0 : 1;
+}
+
 const FLAGS_COMMANDS = {
   check: flagsCheckCommand,
   status: flagsStatusCommand,
@@ -1477,6 +1576,7 @@ const FLAGS_COMMANDS = {
   "withdraw-note": flagsWithdrawNoteCommand,
   notes: flagsNotesCommand,
   log: flagsLogCommand,
+  restore: flagsRestoreCommand,
 };
 
 /**
@@ -1515,6 +1615,7 @@ async function bootstrapFlagsOnlyCommand(values, deps) {
   if (!values.apply) return 0;
   deps.log("applying:");
   await applyFlagStore({ cf: setupCf, log: deps.log }, step.actions);
+  await applyStoreBackup({ cf: setupCf, log: deps.log }, step.actions);
   deps.log("done");
   return 0;
 }
@@ -1523,13 +1624,14 @@ async function bootstrapSiteCommand(values, { fetch, run, log }) {
   environmentArg(values, { only: PREPROD });
   const config = loadConfig(values.config ?? defaultConfigPath(), run);
   const cf = { fetch, accountId: config.accountId, token: keychainRead(run, SETUP_TOKEN_ACCOUNT) };
-  const actions = await planSite({ cf, run, fetch }, { config });
+  const actions = [...await planSite({ cf, run, fetch }, { config }), ...await planBackup({ cf })];
   const hasConflict = actions.some((a) => a.state === "conflict");
   log(formatSitePlan(actions, { config, apply: values.apply && !hasConflict }));
   if (hasConflict) return 2;
   if (!values.apply) return 0;
   log("applying:");
-  await applySite({ cf, run, log }, actions);
+  await applySite({ cf, run, log }, actions.filter((a) => a.step !== "backup"));
+  await applyBackup({ cf, log }, actions.filter((a) => a.step === "backup"));
   log("done");
   return 0;
 }
@@ -1561,7 +1663,10 @@ async function bootstrapPreprodCommand(values, deps) {
   log("applying:");
   await applyPreprodBootstrap({ cf, deployCf: lazyDeployCf, run, randomBytes: deps.randomBytes ?? randomBytes, sleep: deps.sleep ?? sleep, now: deps.now, log }, actions, opts);
   applyBranchRestriction({ run, log }, branches, repo);
-  if (store) await applyFlagStore({ cf, log }, store.actions);
+  if (store) {
+    await applyFlagStore({ cf, log }, store.actions);
+    await applyStoreBackup({ cf, log }, store.actions);
+  }
   log("done");
   return 0;
 }
@@ -1681,6 +1786,7 @@ async function bootstrapCommand(values, deps) {
   applyBranchRestriction({ run, log }, branches, values.repo);
   if (store) await applyFlagStore({ cf, log }, store.actions);
   await applyWorkers({ deployCf: workers.deployCf, sleep: deps.sleep ?? sleep, now: deps.now, log }, workers.actions);
+  if (store) await applyStoreBackup({ cf, log }, store.actions);
   log("done");
   return 0;
 }
@@ -1715,6 +1821,7 @@ export const OPTIONS = {
   note: { type: "string", multiple: true },
   reason: { type: "string" },
   entry: { type: "string" },
+  from: { type: "string" },
   lost: { type: "string", multiple: true },
   checked: { type: "string" },
   run: { type: "string" },
@@ -1743,8 +1850,8 @@ const COMMANDS = {
 };
 
 /**
- * The commands a deploy job runs, each published as an action under `actions/`. bootstrap and
- * bootstrap-site are not among them: they need the setup token, which CI never holds. Nor is
+ * The commands a deploy job runs, each published as an action under `actions/`. bootstrap,
+ * bootstrap-site and flags restore are not among them: they need the setup token, which CI never holds. Nor is
  * verify: it requests pages signed out, and Cloudflare has answered GitHub's runners with a
  * bare 403 there, so from CI the question goes to the API instead (check-access).
  */
