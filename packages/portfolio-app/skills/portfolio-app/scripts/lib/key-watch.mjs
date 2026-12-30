@@ -51,6 +51,8 @@ export function parseSettings(text, path) {
     }
   }
   if (!names(raw.stores)) problems.push(`"stores" must list the switch stores that are backed up`);
+  const retired = raw.retired ?? [];
+  if (!Array.isArray(retired) || (retired.length > 0 && !names(retired))) problems.push(`"retired" must list the names of removed stores`);
   if (problems.length > 0) throw new Error(`${path}:\n  - ${problems.join("\n  - ")}`);
   return {
     recipient: raw.recipient,
@@ -59,6 +61,7 @@ export function parseSettings(text, path) {
       githubOwner: raw.githubOwner,
       keys: Object.fromEntries(Object.entries(keys).map(([name, k]) => [name, { repos: k.repos, environment: k.environment, ...(k.d1 ? { d1: true } : {}) }])),
       stores: raw.stores,
+      retired,
     },
   };
 }
@@ -83,7 +86,7 @@ export function buildWatch(dir, settings) {
   for (const f of ["worker.mjs", "mail.mjs", "run.mjs", "checks.mjs", "sources.mjs"]) copyFileSync(source(`../watch/${f}`), join(watch, f));
   for (const f of ["cloudflare.mjs", "audit-read.mjs"]) copyFileSync(source(f), join(lib, f));
   copyFileSync(source("../watch/render/entry.py"), join(render, "src", "entry.py"));
-  copyFileSync(source("../watch/render/pyproject.toml"), join(render, "pyproject.toml"));
+  for (const f of ["pyproject.toml", "uv.lock"]) copyFileSync(source(`../watch/render/${f}`), join(render, f));
   write(join(render, "src", "templates.py"), templatesModule());
 
   const closed = { compatibility_date: COMPATIBILITY_DATE, workers_dev: false, preview_urls: false };
@@ -130,7 +133,9 @@ export function deployWatch({ run, log }, { settings, accountId, apply }) {
       if (res.code !== 0) throw new Error(`\`${cmd} ${args.join(" ")}\` failed with exit ${res.code}; run it by hand to see why`);
     };
     // The renderer first: the watch's service binding names it.
-    must("uv", ["run", "pywrangler", "deploy"], { cwd: built.render });
+    // `pywrangler deploy` would run whichever wrangler is newest, so it only lays out the packages.
+    must("uv", ["run", "--locked", "pywrangler", "sync"], { cwd: built.render, env: undefined });
+    must("npx", ["-y", WRANGLER, "deploy"], { cwd: built.render });
     log(`  ✓ "${RENDER_WORKER}" uploaded`);
     must("npx", ["-y", WRANGLER, "deploy"], { cwd: built.watch });
     log(`  ✓ "${WATCH_WORKER}" uploaded`);
