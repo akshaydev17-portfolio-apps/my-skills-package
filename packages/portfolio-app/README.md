@@ -2535,9 +2535,11 @@ invocation **fails**; `restore` does not take such a snapshot. The documents are
 then the log, then the copies. A store only grows, so a later version must read in bulk or copy
 only new keys before the stores together hold about 900.
 
-**Nothing tells anyone that a run failed or did not happen.** Cloudflare records the failed
-invocation and the Worker's log lines; `flags restore` without `--apply` shows the newest
-snapshot of the day you ask for.
+**The backup Worker itself tells nobody that a run failed or did not happen.** Cloudflare
+records the failed invocation and the Worker's log lines;
+[`key-watch`](#key-watch-mail-about-pre-prod-keys-and-the-settings-backup), once deployed, mails
+when a store's newest complete snapshot is too old; `flags restore` without `--apply` shows the
+newest snapshot of the day you ask for.
 
 ### `flags restore`: a store as a snapshot has it
 
@@ -2605,7 +2607,7 @@ snapshots stay in the bucket, and the watch says nothing more about it.
 
 ### What the leak check accepts
 
-It reads the account's audit log from 8 hours before up to 30 minutes before the run, so each
+It reads 8 hours of the account's audit log, ending 30 minutes before the run, so each
 record is read twice and a finding can be mailed twice. A call by a `preprod-` key is accepted
 only if it was made while a job of that key's GitHub environment ran in one of its repos, from
 an address in GitHub's published Actions ranges, from one address for each job, and is a call
@@ -3859,6 +3861,7 @@ and its value is never written to a file, a log line or the plan output.
 | `portfolio-app` | `cloudflare-deploy-token` | the narrow deploy token the sub-apps' CI deploys live with | sent to GitHub's `production` environment as `CLOUDFLARE_API_TOKEN`; and, on this machine, the pre-prod commands that read, migrate, set a pre-prod Worker's secrets or roll back, the Workers step of both bootstraps (it asks whether each Worker exists and creates a missing one as a placeholder, which takes `Workers Scripts: Edit`, as every deploy does), and the `flags` commands but `check` and `restore`. For an app with switches it also needs `Workers KV Storage: Edit`: the `flags` commands and `rollback --broken` write the store with it, and it deploys Workers that bind the store. `flags restore` does not use it |
 | `portfolio-app` | `cloudflare-preprod-token-<repo name>` | one app's [pre-prod deploy token](#the-pre-prod-tokens), pasted by hand | sent to that repo's `preprod` environment, then deleted by `bootstrap --env preprod --apply` |
 | `portfolio-app` | `cloudflare-preprod-data-token` | the [pre-prod data token](#the-pre-prod-tokens), pasted by hand | sent to a repo's `preprod-data` environment as `CLOUDFLARE_API_TOKEN` by every `bootstrap --env preprod --apply`, over the one that is there, and kept: it must hold the current token |
+| `portfolio-app` | `cloudflare-key-watch-token`, `cloudflare-backup-watch-token`, `github-key-watch-token` | the [key watch](#one-time-setup)'s three read-only keys | stored as secrets of the `site-key-watch` Worker by `key-watch --apply` |
 | `portfolio-app` | `preprod-checks-client-id`, `preprod-checks-client-secret` | the pre-prod service token's two values | written by `bootstrap-site --env preprod --apply`; sent to a repo's `preprod` environment as `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET` |
 
 The setup token's permissions, as the Cloudflare dashboard names them. Some reads name a missing
@@ -3878,7 +3881,7 @@ after fixing the token resumes safely, since every step only fills in what is mi
 | Zone · Zone · Read, on the site's zone | `--public`: finding the zone id for the routes |
 | Zone · Workers Routes · Edit, on the site's zone | `--public`: listing, creating and replacing (deleting the old pair of) the route |
 | Account · Workers Scripts · Read | `--public`: checking the Worker is deployed before routing to it |
-| Account · Workers Scripts · Edit | `bootstrap-site`, and a `bootstrap` that creates a switch store once the backup Worker exists: uploading that Worker; `flags restore`, which reads the commit the app's Workers run |
+| Account · Workers Scripts · Edit | `bootstrap-site`, and a `bootstrap` that creates a switch store once the backup Worker exists: uploading that Worker; `flags restore`, which reads the commit the app's Workers run; `key-watch --apply`, uploading its two Workers |
 | Account · Workers KV Storage · Edit | `bootstrap-site`, which lists the stores to back up; `flags restore`, which reads and writes the store and creates one that is gone; `bootstrap --flags-only`, and any `bootstrap` of a repo with a `flags.json`: finding and creating the app's switch store. Without it the plan shows a `✗` naming this permission and this token |
 | Account · Access: Service Tokens · Edit | `bootstrap-site --env preprod`: listing and creating the service token. A token that lacks it can pass the plan and be refused at `--apply`: see "Run for real, reported by the operator" under the pre-prod research notes |
 
