@@ -1,7 +1,8 @@
 // The release record of one environment: every release in the order it was first recorded,
 // its version, the plain notes approved with each, and which release is live. The public
-// release-notes document takes its plain notes from here. The record is not public, and nothing
-// leaves it: a note that is no longer served stays, marked withdrawn with when and why.
+// release-notes document takes its plain notes from here. The record is not public: the only
+// thing the app's reader gives out from it is one version number (liveVersion). A note that is
+// no longer served stays, marked withdrawn with when and why.
 //
 //   { version: 1, live: "<commit>",
 //     releases: [{ sha, at, version, version_at, notes: [{ note, at, withdrawn, versioned }] }],
