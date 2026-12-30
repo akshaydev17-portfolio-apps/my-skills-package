@@ -188,16 +188,21 @@ export function openStore(cf, storeId, { environment, lost = [], ours = true, pa
     const decides = !lenient || key === NOTES_KEY;
     const kept = decides && ours && heads.length > 1 ? heads.filter((id) => !lost.includes(id)) : heads;
     let head = kept[0] ?? served;
+    // A key that holds something else than a document of this tool is the caller's to refuse.
+    const foreign = fixed !== null && !stamped;
     if (gaps.length > 0) {
-      unsure = [...heads.filter((id) => id !== served), ...gaps];
-      const what = `the store's list of the copies of ${env}'s ${describeKey(key)} is incomplete: what log entry ${gaps.join(" and ")} wrote was built on and is not listed, so which copy is the newest is not known. The store's "${key}" holds what log entry ${served} wrote${unsure.length > gaps.length ? `; whether what ${unsure.filter((id) => !gaps.includes(id)).join(" and ")} wrote is in it is not known` : ""}`;
+      const open = foreign ? heads : heads.filter((id) => id !== served);
+      unsure = [...open, ...gaps];
+      const holds = stamped ? `The store's "${key}" holds what log entry ${served} wrote` : foreign ? `The store's "${key}" carries no entry id` : `The store has no "${key}"`;
+      const source = stamped ? `what ${served} wrote` : foreign ? `what the store's "${key}" holds` : "the latest copy that is listed";
+      const what = `the store's list of the copies of ${env}'s ${describeKey(key)} is incomplete: what log entry ${gaps.join(" and ")} wrote was built on and is not listed, so which copy is the newest is not known. ${holds}${open.length > 0 ? `; whether what ${open.join(" and ")} wrote is in ${stamped || foreign ? "it" : source} is not known` : ""}`;
       const told = gaps.every((id) => lost.includes(id));
-      if (!lenient && !pastGaps && !told) throw new Error(`${what}. A copy written a moment ago somewhere else can be late in the list; nothing is known to be lost. Nothing was written. Run the command again in a few minutes. If it says the same then, the store never took that copy: ${gaps.map((id) => `--lost ${id}`).join(" ")} goes on from what ${served} wrote`);
-      warn(`${what}. This command goes on from what the store's "${key}" holds${pastGaps ? ": an emergency does not stop for this" : ""}`);
+      if (!lenient && !pastGaps && !told) throw new Error(`${what}. A copy written a moment ago somewhere else can be late in the list; nothing is known to be lost. Nothing was written. Run the command again in a few minutes. If it says the same then, the store never took that copy: ${gaps.map((id) => `--lost ${id}`).join(" ")} goes on from ${source}`);
+      warn(`${what}. This command goes on from ${source}${pastGaps ? ": an emergency does not stop for this" : ""}`);
       head = served;
     } else if (heads.length > 0 && kept.length !== 1) {
       const others = heads.filter((id) => id !== served);
-      const what = `${env}'s ${describeKey(key)} (the store's "${key}") ${key === "state" || key === "release-notes" ? "were" : "was"} written ${heads.length === 2 ? "twice" : "more than twice"} from copies that did not show each other, so not every write is in ${key === "state" || key === "release-notes" ? "them" : "it"}. The store holds what log entry ${served} wrote. Not in it: what ${others.join(" and ")} wrote`;
+      const what = `${env}'s ${describeKey(key)} (the store's "${key}") ${key === "state" || key === "release-notes" ? "were" : "was"} written ${heads.length === 2 ? "twice" : "more than twice"} from copies that did not show each other, so not every write is in ${key === "state" || key === "release-notes" ? "them" : "it"}. ${foreign ? `The store's "${key}" carries no entry id, so whether what ${heads.join(" and ")} wrote is in it is not known` : `The store holds what log entry ${served} wrote. Not in it: what ${others.join(" and ")} wrote`}`;
       if (kept.length === 0 && !lenient) throw new Error(`${what}. --lost names every one of them; name the ones to go on without`);
       if (!lenient) {
         throw new LostWrite(`${what}. Read ${others.length > 1 ? "them" : "it"} below, then run the command that records again what still holds, with ${others.map((id) => `--lost ${id}`).join(" ")}: it goes on from the store as it is, and ${others.length > 1 ? "those entries are" : "that entry is"} not asked about again. Nothing was written`, { cf, storeId, lost: others });
@@ -205,8 +210,6 @@ export function openStore(cf, storeId, { environment, lost = [], ours = true, pa
       warn(`${what}. This command goes by the store as it is; one that decides from it refuses until a command is run with ${others.map((id) => `--lost ${id}`).join(" ")}`);
       head = served;
     }
-    // A key that holds something else than a document of this tool is the caller's to refuse.
-    const foreign = fixed !== null && !stamped;
     if (foreign) warn(`${env}'s ${describeKey(key)}: the store's "${key}" was last written by an older version of the tool, or by hand. This command goes by it as it is; every writer of a store must be on this version for a write to be safe from an older copy`);
     const { name, after } = copies.get(head);
     const behind = !foreign && stamped?.id !== head;
@@ -227,7 +230,7 @@ export function openStore(cf, storeId, { environment, lost = [], ours = true, pa
       { key, value: doc },
       { key: versionKey(key, id, from.id), value: doc },
       ...(from.unlisted ? [from.unlisted] : []),
-      ...[...from.past, ...from.unsure].map((gone) => ({ key: lostKey(key, gone, id), value: { version: 1, key, lost: gone, by: id } })),
+      ...[...from.past, ...from.unsure].filter((gone) => gone !== from.id).map((gone) => ({ key: lostKey(key, gone, id), value: { version: 1, key, lost: gone, by: id } })),
     ];
   }
 

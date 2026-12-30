@@ -664,6 +664,51 @@ test("switch states whose copy was refused twice: any other command goes on with
   assert.doesNotMatch(next.out, /^!/m);
 });
 
+for (const emergency of [false, true]) {
+  test(`a gap in the copies, then a write by an older version of the tool: ${emergency ? "an emergency switch-off" : "a command with --lost"} goes on from that write, and says and records that no copy is known to be in it`, async () => {
+    const world = flagsWorld();
+    await ok(flags(world, "production", "on", [...named(["mp-attendance"]), ...WORD]));
+    const [first] = logEntries(world, LIVE_STORE);
+    const gap = await refusedTwice(world, LIVE_STORE, "state", (w) => flags(w, "production", "on", [...named(["mp-attendance-chart"]), ...WORD]));
+    const newest = stored(world, LIVE_STORE, "state").entry;
+    const older = { version: 1, flags: { "bill-search": { on: true, since: "2027-01-20T12:10:00Z", entry: "2027-01-20T12:10:00Z-0000beef" }, "mp-attendance": { on: true, since: "2027-01-20T12:10:00Z", entry: "2027-01-20T12:10:00Z-0000beef" } }, updated: "2027-01-20T12:10:00Z" };
+    world.site.kv.values[LIVE_STORE].state = JSON.stringify(older);
+    const off = (why, extra = []) => flags(world, "production", "off", [...named(["mp-attendance"]), ...why, ...extra]);
+    const SAYS = new RegExp(`The store's "state" carries no entry id; whether what ${first.id} and ${newest} wrote is in it is not known`);
+    const FALSE = /holds what log entry|goes on from what \d{4}-/;
+
+    if (!emergency) {
+      const refused = await off(WORD);
+      assert.equal(refused.code, 1, refused.out);
+      assert.match(refused.out, SAYS);
+      assert.match(refused.out, new RegExp(`--lost ${gap} goes on from what the store's "state" holds`));
+      assert.doesNotMatch(refused.out, FALSE);
+      assert.deepEqual(kvWrites(refused), []);
+    }
+    const went = await ok(emergency ? off(BROKEN) : off(WORD, ["--lost", gap]));
+    assert.match(went.out, SAYS);
+    assert.doesNotMatch(went.out, FALSE);
+    assert.deepEqual(onNames(world, LIVE_STORE), ["bill-search"], "the older tool's write is what it went on from");
+    assert.deepEqual([...lastEntry(world, LIVE_STORE).unsure].sort(), [first.id, gap, newest].sort());
+    const next = await ok(flags(world, "production", "off", [...named(["bill-search"]), ...WORD]));
+    assert.equal(next.slept, 0);
+    assert.doesNotMatch(next.out, /^!/m);
+  });
+}
+
+test("a gap in the copies and no key: the message says the key is absent, and --lost goes on from the latest copy", async () => {
+  const world = flagsWorld();
+  await ok(flags(world, "preprod", "on", named(["bill-search"])));
+  const gap = await refusedTwice(world, PREPROD_STORE, "state", (w) => flags(w, "preprod", "on", named(["mp-attendance"])));
+  delete world.site.kv.values[PREPROD_STORE].state;
+  const refused = await flags(world, "preprod", "off", named(["bill-search"]));
+  assert.equal(refused.code, 1, refused.out);
+  assert.match(refused.out, new RegExp(`The store has no "state".*--lost ${gap} goes on from the latest copy that is listed`));
+  assert.doesNotMatch(refused.out, /holds what log entry/);
+  await ok(flags(world, "preprod", "off", [...named(["bill-search"]), "--lost", gap]));
+  assert.deepEqual(onNames(world, PREPROD_STORE), ["mp-attendance"]);
+});
+
 test("rollback --broken on switch states and a record whose copies were refused twice: it switches off and records", async () => {
   for (const key of ["state", "releases"]) {
     const world = flagsWorld();

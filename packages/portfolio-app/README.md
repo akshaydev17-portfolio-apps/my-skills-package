@@ -2559,9 +2559,14 @@ stops a store for good:
   that writes that document with it, from the fleet's machine, and the gate passes after it;
 - `release-notes` stop nothing: they are worked out again.
 
+When an older version of the tool has written the key since, the key carries no entry id: the
+message says that, the command goes on from what the key holds, and every newest copy is named as
+one whose write may not be in it. When the key is absent, the message says so and the command
+goes on from the latest copy that is listed.
+
 The write that follows records it. The log entry holds `unsure`, the missing entry and any other
 newest copy that may have been written before it, and each gets a `~lost~` name, so no later
-command meets the gap. **Read the entries it names with `flags log --entry <id>`**: whether the
+command meets the gap. Only the copy the write itself is made from needs no such name. **Read the entries it names with `flags log --entry <id>`**: whether the
 store holds what they wrote is not known. A command in one environment that reads the other's
 store goes past a gap there with `--lost` too, and cannot record that there.
 
