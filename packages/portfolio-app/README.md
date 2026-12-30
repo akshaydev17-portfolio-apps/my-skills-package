@@ -2470,9 +2470,9 @@ tool looks at what the pre-prod Workers are wired to.
 
 **This version delivers only the tool's part of that plan:** the keys (which token `bootstrap`
 puts where), the `preprod-data` environment, the binding check and the audit read. Rolling the
-keys once a year, before their shared end date, is [`keys renew`](#keys-renew); the reminder, the
-daily leak check and the split of the Election Atlas's deploy job are separate tasks and are not in
-it. Rewinding a
+keys once a year, before their shared end date, is [`keys renew`](#keys-renew); the reminder and
+the leak check are [`key-watch`](#key-watch-mail-about-pre-prod-keys-and-the-settings-backup). The
+split of the Election Atlas's deploy job is a separate task and is not in it. Rewinding a
 database is Cloudflare's own D1 Time Travel.
 
 **By RELEASING.md's rule that is a major version**: `release-gate` also refuses a pre-prod Worker
@@ -2607,9 +2607,11 @@ invocation **fails**; `restore` does not take such a snapshot. The documents are
 then the log, then the copies. A store only grows, so a later version must read in bulk or copy
 only new keys before the stores together hold about 900.
 
-**Nothing tells anyone that a run failed or did not happen.** Cloudflare records the failed
-invocation and the Worker's log lines; `flags restore` without `--apply` shows the newest
-snapshot of the day you ask for.
+**The backup Worker itself tells nobody that a run failed or did not happen.** Cloudflare
+records the failed invocation and the Worker's log lines;
+[`key-watch`](#key-watch-mail-about-pre-prod-keys-and-the-settings-backup), once deployed, mails
+when a store's newest complete snapshot is too old; `flags restore` without `--apply` shows the
+newest snapshot of the day you ask for.
 
 ### `flags restore`: a store as a snapshot has it
 
@@ -2644,6 +2646,105 @@ the snapshot are no longer in the documents: record again what still holds.
 Worker config of the app needs that id and a release, and until then its Workers read every
 switch as off and the notes as empty. Then run `bootstrap-site` again, so that the backup copies
 the new store. The run prints both.
+
+## `key-watch`: mail about pre-prod keys and the settings backup
+
+```sh
+portfolio-app key-watch [--config <settings file>] [--apply]
+```
+
+Two Workers of their own, both without a route or a `workers.dev` address, and neither bound to
+any database, bucket or store:
+
+- `site-key-watch` runs on a timer (`30 1,5,9,13,17,21 * * *`), reads, decides and mails;
+- `site-key-watch-render` is a Python Worker that lays one mail out with Jinja
+  (`scripts/watch/render/templates`). It holds no secret. If it fails, the mail goes as plain text
+  lines.
+
+**`portfolio-app keys renew` ([below](#keys-renew)) has to be released before this watch is
+deployed**: the yearly renewal mail tells the owner to run it. Both read the same settings file,
+`~/.config/portfolio-app/key-watch.json`, and the mail quotes the `githubOwner` and `keys` that
+file needs, for a computer that does not have it.
+
+| Mail | When |
+|---|---|
+| A pre-prod key was used outside a real run | every run, so within about 4-5 hours of the use |
+| Yearly renewal is due | the 05:30 UTC run: 5 and 2 days before the end date, on the day, then every 3 days until the date moves |
+| The settings backup is out of date | the 05:30 UTC run, while a store's newest complete snapshot is more than 26 hours old, or it has none |
+| The key watch is broken | any run in which a check could not be made |
+
+Rolls are not reported. A roll in the log only excuses the verify that follows it.
+
+The backup check judges every store in `stores` and every other store that has a snapshot in the
+bucket. After removing a store on purpose, add its name to `retired` and deploy again: its old
+snapshots stay in the bucket, and the watch says nothing more about it.
+
+### What the leak check accepts
+
+It judges 8 hours of the account's audit log, ending 30 minutes before the run, so each
+record is judged twice and a finding can be mailed twice. It also reads the 15 minutes before
+those 8 hours, only to find a roll that accounts for a verify. A call by a `preprod-` key is accepted
+only if it was made while a job of that key's GitHub environment ran in one of its repos, from
+an address in GitHub's published Actions ranges, from one address for each job, and is a call
+`audit-read`'s rule allows. A `tokens/verify` is accepted inside such a job, or within 15
+minutes after the log shows that key rolled, from the same address.
+An API-token call the log gives no token id for, or a token list with no `preprod-` key, is
+mailed as a broken watch.
+
+**A busy day on Workers Free.** One run may make 50 calls in all, and it keeps within them at no
+cost. It asks GitHub only about the environments whose key made a call, and only about the
+deployments that could cover those calls: one call for each repo's list, one for each such
+deployment and one for each job. It keeps back two calls for each mail that may be due. When the
+rest do not reach, as after many pre-prod deploys in one day, it does not call the unread calls
+clean: it mails "The key watch is broken", with each key, how many of its calls could not be
+checked and the first one's time. Compare those with the repo's runs yourself; later runs that
+read the same calls may reach the limit again. An alert that needs no run, for an address that is
+not GitHub's or a call no deploy job makes, is still sent.
+
+**What it cannot see:** refused calls (two refused reads made on 2026-12-30 were not in the log
+9 minutes later); a pre-prod Worker wired to live data, which reads it with no API call; use
+from inside a real job, or a run started by somebody who took over the repo; what data was
+read; and its own silence, if a run never starts.
+
+### One-time setup
+
+1. Two account-owned tokens, with no end date and nothing else on them:
+
+   | Name | Permission |
+   |---|---|
+   | `key-watch` | Entire Account: Account API Tokens **Read**; Audit Logs **Read** (if the screen does not offer it: Account Settings **Read**, which reads more) |
+   | `backup-watch` | Bucket `site-settings-backup` only: Workers R2 Storage Bucket Item **Read** |
+
+2. A GitHub fine-grained token with access to public repositories only and no permission added.
+3. The three values in the keychain, service `portfolio-app`: `cloudflare-key-watch-token`,
+   `cloudflare-backup-watch-token`, `github-key-watch-token`.
+4. The recipient verified as an Email Routing destination address, and a sender address on a
+   domain of the account that has Cloudflare email.
+5. `~/.config/portfolio-app/key-watch.json`, outside any repo:
+
+   ```json
+   {
+     "recipient": "<the one address>",
+     "sender": "<key-watch at your domain>",
+     "githubOwner": "<account that holds the app repos>",
+     "keys": {
+       "preprod-<app>": { "repos": ["<repo>"], "environment": "preprod" },
+       "preprod-data": { "repos": ["<repo>", "<repo>"], "environment": "preprod-data" }
+     },
+     "stores": ["<app>-flags", "<app>-flags-preprod"],
+     "retired": []
+   }
+   ```
+
+   A key whose own job reads or writes a database takes `"d1": true`. A `preprod-` token the file
+   does not name has every call reported. A new store or key is added here and deployed again.
+6. `portfolio-app key-watch`, then with `--apply`. It uses the setup token, `uv` and `npx`.
+
+**Not shown by any run against Cloudflare or GitHub:** that the setup token may upload these two
+Workers; that account-owned tokens' audit records carry `actor.token.id` and an address as
+user-owned ones do; that a roll is logged as `PUT …/tokens/<id>/value`; that the backup key's
+S3 credentials list the bucket; and that the mail is delivered. The tests use stand-ins, and the
+two Workers have run together only in wrangler's local runtime.
 
 ## Feature switches
 
@@ -3845,6 +3946,7 @@ and its value is never written to a file, a log line or the plan output.
 | `portfolio-app` | `cloudflare-deploy-token` | the narrow deploy token the sub-apps' CI deploys live with | sent to GitHub's `production` environment as `CLOUDFLARE_API_TOKEN`; and, on this machine, the pre-prod commands that read, migrate, set a pre-prod Worker's secrets or roll back, the Workers step of both bootstraps (it asks whether each Worker exists and creates a missing one as a placeholder, which takes `Workers Scripts: Edit`, as every deploy does), and the `flags` commands but `check` and `restore`. For an app with switches it also needs `Workers KV Storage: Edit`: the `flags` commands and `rollback --broken` write the store with it, and it deploys Workers that bind the store. `flags restore` does not use it |
 | `portfolio-app` | `cloudflare-preprod-token-<repo name>` | one app's [pre-prod deploy token](#the-pre-prod-tokens), pasted by hand | sent to that repo's `preprod` environment, then deleted by `bootstrap --env preprod --apply` |
 | `portfolio-app` | `cloudflare-preprod-data-token` | the [pre-prod data token](#the-pre-prod-tokens), pasted by hand | sent to a repo's `preprod-data` environment as `CLOUDFLARE_API_TOKEN` by every `bootstrap --env preprod --apply`, over the one that is there, and kept: it must hold the current token |
+| `portfolio-app` | `cloudflare-key-watch-token`, `cloudflare-backup-watch-token`, `github-key-watch-token` | the [key watch](#one-time-setup)'s three read-only keys | stored as secrets of the `site-key-watch` Worker by `key-watch --apply` |
 | `portfolio-app` | `preprod-checks-client-id`, `preprod-checks-client-secret` | the pre-prod service token's two values | written by `bootstrap-site --env preprod --apply`; sent to a repo's `preprod` environment as `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET` |
 
 The setup token's permissions, as the Cloudflare dashboard names them. Some reads name a missing
@@ -3864,7 +3966,7 @@ after fixing the token resumes safely, since every step only fills in what is mi
 | Zone · Zone · Read, on the site's zone | `--public`: finding the zone id for the routes |
 | Zone · Workers Routes · Edit, on the site's zone | `--public`: listing, creating and replacing (deleting the old pair of) the route |
 | Account · Workers Scripts · Read | `--public`: checking the Worker is deployed before routing to it |
-| Account · Workers Scripts · Edit | `bootstrap-site`, and a `bootstrap` that creates a switch store once the backup Worker exists: uploading that Worker; `flags restore`, which reads the commit the app's Workers run |
+| Account · Workers Scripts · Edit | `bootstrap-site`, and a `bootstrap` that creates a switch store once the backup Worker exists: uploading that Worker; `flags restore`, which reads the commit the app's Workers run; `key-watch --apply`, uploading its two Workers |
 | Account · Workers KV Storage · Edit | `bootstrap-site`, which lists the stores to back up; `flags restore`, which reads and writes the store and creates one that is gone; `bootstrap --flags-only`, and any `bootstrap` of a repo with a `flags.json`: finding and creating the app's switch store. Without it the plan shows a `✗` naming this permission and this token |
 | Account · Access: Service Tokens · Edit | `bootstrap-site --env preprod`: listing and creating the service token. A token that lacks it can pass the plan and be refused at `--apply`: see "Run for real, reported by the operator" under the pre-prod research notes |
 

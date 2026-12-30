@@ -1,0 +1,42 @@
+{% extends "base.html.j2" %}
+{% from "macros.html.j2" import link, code, card, steps with context %}
+{% block head_colour %}#991b1b{% endblock %}
+{% block heading %}A pre-prod key was used outside a real run{% endblock %}
+{% block summary %}{{ code(key.name) }} {% if key.data %}<strong>can read and change every database, live included.</strong> Stop it now.{% else %}made calls GitHub cannot account for. Stop it now.{% endif %}{% endblock %}
+{% block body %}
+{% call card('What was seen', '#dc2626') %}
+{% for f in findings %}<div style="padding:8px 0;border-bottom:1px solid #e5e7eb;"><strong>{{ f.time }}</strong> from {{ f.ip }}<br>{{ f.count }} call(s), e.g. {{ code(f.call) }}<div style="font-size:14px;color:#475569;">Why flagged: {{ f.why }}</div></div>{% endfor %}
+{% endcall %}
+{% call card('1. Stop the key (phone, 1 minute)', '#dc2626') %}
+{{ link(cloudflare_url, 'Open Account API tokens') }}
+{% call steps() %}
+<li>Find {{ code(key.name) }}. Check the name letter by letter.</li>
+<li><strong>⋯</strong> → <strong>Roll</strong> → <strong>Confirm</strong>.</li>
+<li><strong>Do not copy</strong> the new value. Close the box. The old value is now dead and nobody holds the new one.</li>
+<li>No <strong>Roll</strong> there? <strong>⋯</strong> → <strong>Delete</strong> instead.</li>
+{% endcall %}
+<div>Pre-prod deploys for {{ key.used_by }} now fail. Live keeps working.</div>
+{% endcall %}
+{% call card('2. Was it you or a real run?') %}
+<div>Compare the times above (UTC) with the runs:</div>
+{% for r in key.repos %}{{ link('https://github.com/%s/%s/deployments/%s' % (owner, r, key.environment), '%s → %s runs' % (r, key.environment)) }}{% else %}<div>The watch's settings name no repo for this key, so no run accounts for these calls.</div>{% endfor %}
+<div style="font-size:14px;">A run you did not start, or a change to a workflow you do not know, means GitHub itself needs looking at: change your password and check the repo's recent commits.</div>
+{% endcall %}
+{% call card('3. Check for damage (needs your computer)') %}
+{% call steps() %}
+<li>Run {{ code('portfolio-app check-bindings') }} for every app: it finds a pre-prod Worker wired to something live.</li>
+{% if key.data %}<li>If data was changed: each database can be rewound to any minute of the last 30 days. Note the first time above.<br>{{ code('npx wrangler@4.152.0 d1 time-travel restore <database> --timestamp=<before it>') }}</li>{% endif %}
+{% endcall %}
+<div style="font-size:14px;">Copied data cannot be taken back.</div>
+{% endcall %}
+{% call card('4. Turn pre-prod back on (phone or computer)') %}
+{% call steps() %}
+<li>Only after 2 and 3. Roll {{ code(key.name) }} again and this time <strong>Copy</strong>.</li>
+{% for r in key.repos %}<li>{{ link('https://github.com/%s/%s/settings/environments' % (owner, r), 'Open %s → Environments' % r) }}{{ code(key.environment) }} → <strong>Environment secrets</strong> → pencil beside {{ code('CLOUDFLARE_API_TOKEN') }} → paste → <strong>Update secret</strong>. If the GitHub app opens, long-press the button → <strong>Open</strong>.</li>{% else %}<li>Paste it wherever you use this key. The watch's settings name no repo for it.</li>{% endfor %}
+{% if key.name == 'preprod-data' %}<li><strong>Needs your computer.</strong> Replace the keychain copy with this new value, or the next {{ code('bootstrap') }} puts the dead one back. In a terminal run {{ code('security add-generic-password -U -s portfolio-app -a cloudflare-preprod-data-token -w') }} and paste the value at the prompt.</li>{% endif %}
+<li>Back in Cloudflare: <strong>Edit</strong> the key and confirm <strong>Token expiration</strong> is still {{ key.ends }}.</li>
+{% endcall %}
+{% endcall %}
+<div style="font-size:14px;padding:12px 4px 0;">The check runs every 4 hours, so a use is mailed within about 4-5 hours of it. The same finding may be mailed twice.</div>
+<div style="font-size:14px;padding:12px 4px 0;"><strong>Silence is not proof.</strong> This check does not see refused calls, or use that looks like a real run. It cannot say what data was read.</div>
+{% endblock %}

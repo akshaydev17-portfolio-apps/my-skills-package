@@ -1,0 +1,7 @@
+{% extends "base.html.j2" %}
+{% block head_colour %}#991b1b{% endblock %}
+{% block heading %}{{ heading }}{% endblock %}
+{% block summary %}{{ summary }}{% endblock %}
+{% block body %}
+<div style="background:#ffffff;border-radius:12px;padding:14px 16px;margin-top:12px;">{% for line in lines %}<div style="padding:6px 0;overflow-wrap:anywhere;">{{ line }}</div>{% endfor %}</div>
+{% endblock %}

@@ -66,7 +66,7 @@ test("reads every page of the last 48 hours and passes when each pre-prod token 
   ]);
   assert.equal(r.code, 0, r.out);
   assert.equal(r.urls.length, 2);
-  assert.equal(r.urls[0].searchParams.get("since"), "2026-12-28T12:00:00.000Z");
+  assert.equal(r.urls[0].searchParams.get("since"), "2026-12-28T11:45:00Z");
   assert.match(r.out, /by pre-prod tokens: preprod-data 1, preprod-demo 1/);
   assert.match(r.out, /1 call\(s\) by tokens that are not the account's .* were not checked/);
   assert.match(r.out, /no pre-prod token called anything outside its rule/);
@@ -100,6 +100,14 @@ test("a token's verify is excused only just after its own successful roll, from 
     assert.equal(r.code, 1, r.out);
     assert.match(r.out, /✗ preprod-demo called GET \/accounts\/<account>\/tokens\/verify/);
   }
+});
+
+test("a roll just before the 48 hours excuses its verify, and no call before them is judged", async () => {
+  const roll = call("t-maker", "PUT", `${base}/tokens/t-demo/value`, { status: 200, time: "2026-12-28T11:59:58Z", name: "key-maker" });
+  const early = call("t-demo", "GET", `${base}/d1/database`, { time: "2026-12-28T11:50:00Z" });
+  const r = await cli([[early, roll, call("t-demo", "GET", `${base}/tokens/verify`, { time: "2026-12-28T12:00:03Z" })]]);
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /: 1 call\(s\)\n/);
 });
 
 test("a call is matched by its token id when the record has no name, and a record with only a name still counts", async () => {

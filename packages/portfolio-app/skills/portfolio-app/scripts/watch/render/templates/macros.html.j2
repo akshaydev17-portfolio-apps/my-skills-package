@@ -1,0 +1,5 @@
+{#- Shared frame. Inline styles and one column only: mail apps drop style sheets. -#}
+{%- macro link(url, label) -%}<a href="{{ url }}" style="display:block;background:#1d4ed8;color:#ffffff;text-decoration:none;font-weight:700;text-align:center;border-radius:8px;padding:13px 10px;margin:8px 0;">{{ label }}</a>{%- endmacro -%}
+{%- macro code(x) -%}<span style="font-family:Menlo,Consolas,monospace;font-size:14px;background:#f1f5f9;color:#111827;border-radius:4px;padding:1px 4px;overflow-wrap:anywhere;">{{ x }}</span>{%- endmacro -%}
+{%- macro card(title, edge='#ffffff') -%}<div style="background:#ffffff;border-radius:12px;padding:14px 16px;margin-top:12px;border-top:5px solid {{ edge }};"><div style="font-size:17px;font-weight:800;margin-bottom:6px;">{{ title }}</div>{{ caller() }}</div>{%- endmacro -%}
+{%- macro steps() -%}<ol style="padding-left:22px;margin:8px 0;">{{ caller() }}</ol>{%- endmacro -%}
