@@ -11,7 +11,7 @@
 //
 // and, for feature switches (one key-value store for each app and environment):
 //
-//   portfolio-app flags check | status | on | off | record-check | report | release | rolled-back | before-notes | withdraw-note | notes | log
+//   portfolio-app flags check | status | on | off | record-check | report | release | rolled-back | before-notes | withdraw-note | notes | log | restore
 //   portfolio-app bootstrap [--env preprod] --flags-only
 //
 // This file only wires the real world (fetch, child processes, the filesystem) into the
@@ -27,7 +27,9 @@ import { parseArgs } from "node:util";
 import { normalizePrefix, normalizePublicPath, workerRoute } from "./lib/prefix.mjs";
 import { verifyHost, verifyPath } from "./lib/verify.mjs";
 import { resolveWranglerPath } from "./lib/wrangler-config.mjs";
+import { BACKUP_BUCKET, applyBackup, planBackup } from "./lib/backup.mjs";
 import { applyBootstrap, formatPlan, planBootstrap } from "./lib/bootstrap.mjs";
+import { applyRestore, confirmRestore, formatRestorePlan, listSnapshots, pickSnapshot, planRestore, readSnapshot } from "./lib/restore.mjs";
 import {
   POLICY_NAME, SETUP_TOKEN_ACCOUNT, defaultConfigPath, deployCredentials, isInsideGitWorkTree, keychainRead, parseConfig,
 } from "./lib/local.mjs";
@@ -52,7 +54,7 @@ import { isVersion } from "../reader/flags-provider.mjs";
 import { applyFlagStore, formatFlagStorePlan, planFlagStore, usesFlags } from "./lib/flags-bootstrap.mjs";
 import { FLAGS_FILE, emptyDeclaration, isScanned, lineProblem, parseFlagsFile, scanReads, usageFindings } from "./lib/flags-file.mjs";
 import { ENTRY_ID, LostWrite, SEEN_WAIT, openStore } from "./lib/flags-docs.mjs";
-import { FLAGS_BINDING, readKey } from "./lib/flags-store.mjs";
+import { FLAGS_BINDING, createStore, listStores, permissionError, readKey, storeName } from "./lib/flags-store.mjs";
 import { cloneRepo } from "./lib/local.mjs";
 import { RELEASE_BRANCH, applyBranchRestriction, checkBranchRestriction, planBranchRestriction } from "./lib/branch-policy.mjs";
 import { applyPreprodBootstrap, formatPreprodPlan, planPreprodBootstrap } from "./lib/preprod.mjs";
@@ -106,6 +108,9 @@ pre-prod (preprod.<domain>, every app behind one sign-in app; the README has the
       Once for the site. Plans (default) or applies the one Access app that covers the whole
       pre-prod hostname, and the service token "preprod-checks" (it never expires) with its
       Service Auth policy on that app only. The token's secret goes to the keychain.
+      The same run sets up the backup of the switch stores, live and pre-prod: a private bucket
+      "site-settings-backup" whose objects cannot be deleted for 90 days and go after 400, and a
+      Worker of that name, holding no API key, that copies every store into it daily.
   portfolio-app bootstrap --env preprod --repo <owner/name> [--clone <dir>] [--wrangler <path>…]
                           [--access-vars] [--config <file>] [--apply]
       An app's pre-prod twins: D1 <db>-preprod (its id written into env.preprod), R2
@@ -278,6 +283,12 @@ feature switches (one key-value store for each app and environment; the README h
       Prints what the app's release-notes page serves: released features and approved notes.
   portfolio-app flags log --env <env> [--entry <id>]
       The newest flips, recorded checks, releases, rollbacks, recorded and withdrawn notes; with --entry, one of them (and its after-report).
+  portfolio-app flags restore --env <env> --from <YYYY-MM-DD> [--repo <owner/name>] [--clone <dir>] [--wrangler <path>…]
+                          [--by <name> --word "<the owner's words>" --apply]
+      Plans (default) or writes back what the app's switch store held in the backup's snapshot
+      of that day. --from also takes a whole stamp, as a snapshot's name holds it. --apply
+      needs --by, and in production --word. Nothing is deleted from the store. A store that no
+      longer exists is created again, with a new id that the Worker configs then need.
   The flags commands other than check read the deploy token, as status does.
   A read of the store can answer with what a key held before its last write, for a minute or
   more. So every command that writes to a store keeps a copy of each document it writes under
@@ -1464,6 +1475,88 @@ async function flagsReportCommand(values, deps) {
   return 0;
 }
 
+/** A read of the backup bucket, with the permission named when the deploy token is refused it. */
+async function fromBucket(read) {
+  try {
+    return await read();
+  } catch (err) {
+    if (err.status !== 401 && err.status !== 403) throw err;
+    throw new Error(`the deploy token may not read the bucket "${BACKUP_BUCKET}" — add "Workers R2 Storage: Read" to it (${withoutAccount(err.message)})`);
+  }
+}
+
+/**
+ * `flags restore`: an app's switch store as one of the backup's snapshots has it. It does not go
+ * through flagsContext: the store may be gone, or hold what no other command can read.
+ */
+async function flagsRestoreCommand(values, deps) {
+  if (values.env === undefined) throw new UsageError(`flags restore needs --env ${PREPROD} or --env ${PRODUCTION}`);
+  const environment = environmentArg(values);
+  if (!/^\d{4}-\d\d-\d\d(T\d{6}Z)?$/.test(values.from ?? "")) throw new UsageError("flags restore needs --from <YYYY-MM-DD>, the day of the snapshot");
+  // Only a write needs to be asked for by name, and in live on the owner's word.
+  const request = values.apply ? flipRequest(values, deps, environment, "restore") : null;
+  const { cloneDir, configs } = workerConfigs(values, deps.run);
+  const repo = flagsRepo(values, deps.run, cloneDir, "flags restore");
+  const cf = deployCf(values, deps);
+  const title = storeName(repo, environment);
+  let store;
+  try {
+    store = (await listStores(cf)).find((s) => s.title === title) ?? null;
+  } catch (err) {
+    throw permissionError(err, { token: "deploy token", doing: "read the account's key-value stores" });
+  }
+  deps.log(`portfolio-app flags restore --env ${environment} --from ${values.from} — ${repo} (store "${title}") — ${values.apply ? "applying" : "plan only; nothing changes without --apply"}`);
+  const picked = pickSnapshot(await fromBucket(() => listSnapshots(cf, title)), values.from, title);
+  if (picked.problem) {
+    deps.log(`✗ ${picked.problem}`);
+    return 1;
+  }
+  const snapshot = picked.snapshot.name;
+  const keys = await fromBucket(() => readSnapshot(cf, snapshot, title));
+  const plan = await planRestore(cf, { store, keys });
+  deps.log(`  snapshot ${snapshot}: ${Object.keys(keys).length} key(s)`);
+  if (!store) deps.log(`  + the store "${title}" does not exist: it is created, with a new id`);
+  for (const line of formatRestorePlan(plan)) deps.log(line);
+  const changes = plan.documents.length + plan.once.length;
+  if (store && changes === 0) {
+    deps.log("the store holds everything the snapshot holds; nothing to restore");
+    return 0;
+  }
+  if (!values.apply) {
+    deps.log(`${changes} key(s) to write; with the owner's word, run it again with --apply`);
+    return 0;
+  }
+
+  const created = !store;
+  if (created) {
+    try {
+      store = await createStore(cf, title);
+    } catch (err) {
+      throw permissionError(err, { token: "deploy token", doing: `create the store "${title}"` });
+    }
+    deps.log(`  + created key-value store "${title}" (id ${store.id})`);
+  }
+  let commit;
+  try {
+    commit = await runningCommit(cf, workersOf(configs, environment).map((w) => w.worker));
+  } catch (err) {
+    commit = { sha: null, problem: withoutAccount(err.message) };
+  }
+  const { entry, pairs } = await applyRestore({ cf, randomBytes: deps.randomBytes ?? randomBytes, now: deps.now ?? Date.now }, { store, keys, plan, snapshot, environment, request, commit });
+  deps.log(`  recorded as ${entry.id} by ${entry.by}${entry.word ? `, on the owner's word: "${entry.word}"` : ""}`);
+  deps.log(`  written. Waiting for the store to show it, up to ${SEEN_WAIT.forMs / 1000} seconds`);
+  const unshown = await confirmRestore({ cf, sleep: deps.sleep ?? sleep }, { store, pairs });
+  if (unshown.length > 0) deps.log(`✗ it was written, but the store still does not show ${unshown.map((k) => `"${k}"`).join(", ")}. Run "flags status" and this plan again before relying on it`);
+  const bound = configs.flatMap(({ file, config }) => (bindingsOf(config, environment).kv_namespaces ?? [])
+    .filter((e) => e?.binding === FLAGS_BINDING && e.id !== store.id).map(() => file));
+  if (created || bound.length > 0) {
+    deps.log(`! the store's id is ${store.id}${bound.length > 0 ? `, and ${bound.join(", ")} binds another` : ""}. Until every Worker config of the app holds this id as ${FLAGS_BINDING} and is released, its Workers read every switch as off and the release notes as empty`);
+    deps.log(`! then, on the owner's machine, run "portfolio-app bootstrap-site --env ${PREPROD}" and again with --apply, so that the backup copies this store`);
+  }
+  deps.log(unshown.length === 0 ? "done" : "written, but not confirmed");
+  return unshown.length === 0 ? 0 : 1;
+}
+
 const FLAGS_COMMANDS = {
   check: flagsCheckCommand,
   status: flagsStatusCommand,
@@ -1477,6 +1570,7 @@ const FLAGS_COMMANDS = {
   "withdraw-note": flagsWithdrawNoteCommand,
   notes: flagsNotesCommand,
   log: flagsLogCommand,
+  restore: flagsRestoreCommand,
 };
 
 /**
@@ -1523,13 +1617,14 @@ async function bootstrapSiteCommand(values, { fetch, run, log }) {
   environmentArg(values, { only: PREPROD });
   const config = loadConfig(values.config ?? defaultConfigPath(), run);
   const cf = { fetch, accountId: config.accountId, token: keychainRead(run, SETUP_TOKEN_ACCOUNT) };
-  const actions = await planSite({ cf, run, fetch }, { config });
+  const actions = [...await planSite({ cf, run, fetch }, { config }), ...await planBackup({ cf })];
   const hasConflict = actions.some((a) => a.state === "conflict");
   log(formatSitePlan(actions, { config, apply: values.apply && !hasConflict }));
   if (hasConflict) return 2;
   if (!values.apply) return 0;
   log("applying:");
-  await applySite({ cf, run, log }, actions);
+  await applySite({ cf, run, log }, actions.filter((a) => a.step !== "backup"));
+  await applyBackup({ cf, log }, actions.filter((a) => a.step === "backup"));
   log("done");
   return 0;
 }
@@ -1715,6 +1810,7 @@ export const OPTIONS = {
   note: { type: "string", multiple: true },
   reason: { type: "string" },
   entry: { type: "string" },
+  from: { type: "string" },
   lost: { type: "string", multiple: true },
   checked: { type: "string" },
   run: { type: "string" },

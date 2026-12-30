@@ -140,7 +140,7 @@ function formatSteps(title, headings, actions, apply) {
 
 export function formatSitePlan(actions, { config, apply }) {
   return formatSteps(`portfolio-app bootstrap-site --env ${PREPROD} (${preprodHost(config.domain)})`,
-    { access: "Cloudflare Access", token: "Service token for machine checks" }, actions, apply);
+    { access: "Cloudflare Access", token: "Service token for machine checks", backup: "Backup of the switch stores" }, actions, apply);
 }
 
 /** Stores a token's two values in the keychain; they are never logged. */

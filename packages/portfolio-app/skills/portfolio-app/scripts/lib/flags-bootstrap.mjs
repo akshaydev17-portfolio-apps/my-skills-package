@@ -14,6 +14,7 @@
 
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { planBackupStore, rebindBackup } from "./backup.mjs";
 import { bindingsOf } from "./configs.mjs";
 import { PREPROD, PRODUCTION } from "./env.mjs";
 import { FLAGS_FILE } from "./flags-file.mjs";
@@ -32,7 +33,7 @@ const bindingLine = (id) => `"kv_namespaces": [{ "binding": "${FLAGS_BINDING}", 
 
 /**
  * The actions for `repo`'s switch store in `environment`:
- * `[{ step: "flags", kind: "store" | "deploy-token" | "binding", state, summary, … }]`.
+ * `[{ step: "flags", kind: "store" | "deploy-token" | "binding" | "backup", state, summary, … }]`.
  * `cf` carries the setup token; `deployCf()` gives the deploy token when it is needed.
  */
 export async function planFlagStore({ cf, deployCf }, { repo, environment, configs }) {
@@ -61,6 +62,9 @@ export async function planFlagStore({ cf, deployCf }, { repo, environment, confi
     line("deploy-token", "warn", `the deploy token (keychain account ${DEPLOY_TOKEN_ACCOUNT}, and the CLOUDFLARE_API_TOKEN secret of the GitHub environments) may not read key-value stores — add "${KV_PERMISSION}" to it; until then no switch can be shown or turned, and a deploy of a Worker that binds the store may be refused`);
   }
   if (!known) return actions;
+
+  const backup = await planBackupStore(cf, { title, store });
+  line("backup", backup.state, backup.summary);
 
   for (const { file, path, config } of configs) {
     const entry = (bindingsOf(config, environment).kv_namespaces ?? []).find((e) => e?.binding === FLAGS_BINDING);
@@ -108,5 +112,13 @@ export async function applyFlagStore({ cf, log }, actions) {
       log(`  + wrote the store's id into ${action.file}`);
     }
     if (action.kind === "binding" && action.add && action.state === "info" && id) log(`  · ${action.file}: ${bindingLine(id)}`);
+  }
+  // Last: the store exists by now, and a failure here leaves the app's own setup whole.
+  if (actions.some((a) => a.kind === "backup" && a.state === "create")) {
+    try {
+      await rebindBackup({ cf, log });
+    } catch (err) {
+      throw new Error(`the store is set up, but the backup Worker could not be given it (${err.message}); run "portfolio-app bootstrap-site --env ${PREPROD} --apply"`);
+    }
   }
 }

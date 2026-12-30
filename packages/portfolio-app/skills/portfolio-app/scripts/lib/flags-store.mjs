@@ -108,9 +108,24 @@ export async function readKey(cf, storeId, key) {
   }
 }
 
+/** What `key` holds, as the text the store has, or null when the key does not exist. */
+export async function readText(cf, storeId, key) {
+  try {
+    return (await kvFetch(cf, "GET", `/namespaces/${storeId}/values/${encodeURIComponent(key)}`, { raw: true })).text;
+  } catch (err) {
+    if (err.status === 404) return null;
+    throw err;
+  }
+}
+
 /** Writes every `{ key, value }` in one request, each value as JSON. Throws when any key was not written. */
 export async function writeKeys(cf, storeId, pairs) {
-  const json = await kvFetch(cf, "PUT", `/namespaces/${storeId}/bulk`, { body: pairs.map(({ key, value }) => ({ key, value: JSON.stringify(value) })) });
+  await writeTexts(cf, storeId, pairs.map(({ key, value }) => ({ key, value: JSON.stringify(value) })));
+}
+
+/** As writeKeys, with each value already the text to store. */
+export async function writeTexts(cf, storeId, pairs) {
+  const json = await kvFetch(cf, "PUT", `/namespaces/${storeId}/bulk`, { body: pairs });
   const failed = json.result?.unsuccessful_keys ?? [];
   if (failed.length > 0) throw new Error(`the store did not take ${failed.map((k) => `"${k}"`).join(", ")}; nothing else is known to be wrong — run "flags status" and repeat the command`);
 }

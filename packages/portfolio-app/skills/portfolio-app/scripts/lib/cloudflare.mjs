@@ -330,9 +330,9 @@ export async function workerReportedOn(cf, endpoint, name) {
  * Uploads one ES module as the Worker `name`. This call replaces a Worker that exists: the
  * caller has made sure, immediately before, that Cloudflare reports none of that name.
  */
-export async function uploadWorkerModule(cf, name, { module, source, compatibilityDate, message }) {
+export async function uploadWorkerModule(cf, name, { module, source, compatibilityDate, message, bindings, observability }) {
   const form = new FormData();
-  form.set("metadata", JSON.stringify({ main_module: module, compatibility_date: compatibilityDate, annotations: { "workers/message": message } }));
+  form.set("metadata", JSON.stringify({ main_module: module, compatibility_date: compatibilityDate, annotations: { "workers/message": message }, ...(bindings ? { bindings } : {}), ...(observability ? { observability } : {}) }));
   form.set(module, new Blob([source], { type: "application/javascript+module" }), module);
   return (await cfRequest(cf, "PUT", scriptPath(cf, name), form)).result;
 }
@@ -346,6 +346,74 @@ export async function getWorkerSubdomain(cf, name) {
 /** Sets whether the Worker answers on workers.dev and on preview addresses: `{ enabled, previews_enabled }` as Cloudflare then has them. */
 export async function setWorkerSubdomain(cf, name, { enabled, previewsEnabled }) {
   return (await cfRequest(cf, "POST", `${scriptPath(cf, name)}/subdomain`, { enabled, previews_enabled: previewsEnabled })).result ?? {};
+}
+
+// --- The settings backup: its Worker's bindings and timer, and its bucket ------------------
+//
+// API shape (Cloudflare's public API schema and docs, read 2026-12-30; README "Research notes:
+// the settings backup"). Not called on the account.
+//   settings    GET …/workers/scripts/{name}/settings — `{ bindings: [{ type, name, … }] }`
+//   schedules   GET/PUT …/workers/scripts/{name}/schedules — PUT takes `[{ cron }]`, the whole
+//               list; GET answers `{ schedules: [{ cron }] }`
+//   bucket lock GET/PUT /accounts/{id}/r2/buckets/{name}/lock — `{ rules: [{ id, enabled, prefix,
+//               condition: { type: "Age", maxAgeSeconds } }] }`, PUT the whole list
+//   lifecycle   GET/PUT …/r2/buckets/{name}/lifecycle — `{ rules: [{ id, enabled, conditions:
+//               { prefix }, deleteObjectsTransition: { condition: { type: "Age", maxAge } } }] }`,
+//               maxAge in seconds, PUT the whole list
+//   public      GET …/domains/managed `{ enabled }`, GET …/domains/custom `{ domains }`
+//   objects     GET …/objects?prefix=&per_page=&cursor= — `result[].key`, `result_info`
+//               `{ cursor, is_truncated }`; GET …/objects/{key} answers the object's bytes
+
+/** The Worker's bindings, or null when Cloudflare reports no such Worker. */
+export async function getWorkerBindings(cf, name) {
+  const json = await orNoWorker(() => cfRequest(cf, "GET", `${scriptPath(cf, name)}/settings`));
+  return json ? json.result?.bindings ?? [] : null;
+}
+
+export async function getWorkerSchedules(cf, name) {
+  return ((await cfRequest(cf, "GET", `${scriptPath(cf, name)}/schedules`)).result?.schedules ?? []).map((s) => s.cron);
+}
+
+export async function setWorkerSchedules(cf, name, crons) {
+  await cfRequest(cf, "PUT", `${scriptPath(cf, name)}/schedules`, crons.map((cron) => ({ cron })));
+}
+
+const bucketPath = (cf, bucket) => `/accounts/${cf.accountId}/r2/buckets/${encodeURIComponent(bucket)}`;
+
+/** The rules of a bucket's "lock" or "lifecycle" configuration. */
+export async function getBucketRules(cf, bucket, kind) {
+  return (await cfRequest(cf, "GET", `${bucketPath(cf, bucket)}/${kind}`)).result?.rules ?? [];
+}
+
+export async function putBucketRules(cf, bucket, kind, rules) {
+  await cfRequest(cf, "PUT", `${bucketPath(cf, bucket)}/${kind}`, { rules });
+}
+
+/** The addresses at which the bucket is public: empty for a private one. */
+export async function bucketPublicAddresses(cf, bucket) {
+  const managed = (await cfRequest(cf, "GET", `${bucketPath(cf, bucket)}/domains/managed`)).result;
+  const custom = (await cfRequest(cf, "GET", `${bucketPath(cf, bucket)}/domains/custom`)).result?.domains ?? [];
+  return [...(managed?.enabled ? [managed.domain ?? "its r2.dev address"] : []), ...custom.map((d) => d.domain)];
+}
+
+/** Every object name starting with `prefix`. */
+export async function listObjectKeys(cf, bucket, prefix) {
+  const names = [];
+  for (let cursor = ""; ;) {
+    const qs = new URLSearchParams({ prefix, per_page: "1000", ...(cursor ? { cursor } : {}) });
+    const json = await cfRequest(cf, "GET", `${bucketPath(cf, bucket)}/objects?${qs}`);
+    names.push(...(json.result ?? []).map((o) => o.key));
+    cursor = json.result_info?.is_truncated ? json.result_info.cursor ?? "" : "";
+    if (!cursor) return names;
+  }
+}
+
+/** One object's text. The answer is the object itself, not an envelope. */
+export async function getObjectText(cf, bucket, key) {
+  const path = `${bucketPath(cf, bucket)}/objects/${encodeURIComponent(key)}`;
+  const res = await cf.fetch(`${API}${path}`, { method: "GET", headers: { Authorization: `Bearer ${cf.token}` } });
+  if (!res.ok) throw Object.assign(new Error(`Cloudflare GET ${path} failed — HTTP ${res.status}`), { status: res.status });
+  return await res.text();
 }
 
 export async function getD1(cf, databaseId) {

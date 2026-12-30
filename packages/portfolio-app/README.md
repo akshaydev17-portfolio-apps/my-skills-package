@@ -611,6 +611,9 @@ to delete it), or if the setup token may not read service tokens.
 A machine passes the gate by sending the two values as the headers `CF-Access-Client-Id` and
 `CF-Access-Client-Secret`.
 
+The same command also plans and sets up [the backup of the switch stores](#the-backup-of-the-switch-stores),
+live's and pre-prod's. A conflict in either part applies neither.
+
 ### `bootstrap --env preprod`: an app's twins
 
 ```sh
@@ -2319,6 +2322,70 @@ before versions.
 version does not look for them: compare `flags log --env <env>` with `flags notes --env <env>`
 by eye, and record again what the log holds and the notes do not.**
 
+## The backup of the switch stores
+
+A key that may write the key-value stores can delete one, the tool's own copies under
+`versions/` with it. So each switch store is also copied, once a day, somewhere such a key does
+not reach.
+
+`bootstrap-site --env preprod --apply` sets it up, with the setup token, on the owner's machine:
+
+- a **private bucket** `site-settings-backup`, with a bucket lock under which no object can be
+  deleted or overwritten for 90 days, and a lifecycle rule that deletes objects after 400;
+- a **Worker** `site-settings-backup` that **holds no API key**: its bindings, the bucket and
+  every store of the account named `<repo>-flags` or `<repo>-flags-preprod`, are its whole
+  access. It runs daily (cron `23 3 * * *`, UTC) and has no fetch handler, no route and no
+  workers.dev or preview address.
+
+The plan is a conflict, and nothing is applied, if the bucket is public, if a lifecycle rule
+would delete its objects before 400 days, if a Worker of that name exists that the tool did not
+make, or if the setup token is refused. Rules the bucket already has are kept. A re-run uploads
+the Worker again when its code or the account's stores have changed. A `bootstrap` that creates
+a store does that itself, so a new app needs no step of its own; with no backup Worker yet, its
+plan says so and names `bootstrap-site`.
+
+**What a snapshot is.** One object for each store and run, `<store>.<YYYY-MM-DDTHHMMSSZ>.json`,
+with every key and its value as text. A run makes at most 1,000 operations on the stores and the
+bucket (Cloudflare's published figure for one invocation), one read for each key. A store it
+could not read whole is written as `….partial.json`, marked `complete: false`, and the
+invocation **fails**; `restore` does not take such a snapshot. The documents are read first,
+then the log, then the copies. A store only grows, so a later version must read in bulk or copy
+only new keys before the stores together hold about 900.
+
+**Nothing tells anyone that a run failed or did not happen.** Cloudflare records the failed
+invocation and the Worker's log lines; `flags restore` without `--apply` shows the newest
+snapshot of the day you ask for.
+
+### `flags restore`: a store as a snapshot has it
+
+```sh
+portfolio-app flags restore --env production --from 2027-01-19                     # plan
+portfolio-app flags restore --env production --from 2027-01-19 --by <name> --word "<the owner's words>" --apply
+```
+
+The plan reads the newest complete snapshot of that day (`--from` also takes the whole stamp of
+one) and says which keys differ. It writes nothing. `--apply` needs `--by`, and in production
+`--word`. It reads the bucket and writes the store with the deploy token, which needs
+`Workers R2 Storage: Read` besides the key-value permission.
+
+- The switch states, the release record, the release notes and recorded checks are written **as
+  a new write** with the snapshot's content, on top of the copies the store has. Putting the old
+  values back as they were would not hold: every command reads the newest copy under
+  `versions/`, and the next one would write that back over the restored key.
+- Log entries and copies that are missing or changed go back as they were. Nothing is deleted:
+  keys newer than the snapshot stay.
+- The run adds one log entry of kind `restore`, then waits up to three minutes for the store to
+  show what it wrote.
+
+**What it brings back is the whole state of that moment.** A switch that was on then is on
+again, with no recorded pre-prod check asked for, and releases, notes and checks recorded after
+the snapshot are no longer in the documents: record again what still holds.
+
+**A store that was deleted** is created again under the same name. It gets a new id: every
+Worker config of the app needs that id and a release, and until then its Workers read every
+switch as off and the notes as empty. Then run `bootstrap-site` again, so that the backup copies
+the new store. The run prints both.
+
 ## Feature switches
 
 Code for an unfinished feature is merged to `main` behind a switch that is off, so `main` stays
@@ -3512,7 +3579,7 @@ and its value is never written to a file, a log line or the plan output.
 | service | account | token | used for |
 |---|---|---|---|
 | `portfolio-app` | `cloudflare-setup-token` | broad setup token; permissions below | Cloudflare API calls from this machine only |
-| `portfolio-app` | `cloudflare-deploy-token` | the narrow deploy token the sub-apps' CI deploys with | sent to GitHub as `CLOUDFLARE_API_TOKEN`; and, on this machine, the pre-prod commands that read, migrate, set a pre-prod Worker's secrets or roll back, the Workers step of both bootstraps (it asks whether each Worker exists and creates a missing one as a placeholder, which takes `Workers Scripts: Edit`, as every deploy does), and the `flags` commands. For an app with switches it also needs `Workers KV Storage: Edit`: the `flags` commands and `rollback --broken` write the store with it, and it deploys Workers that bind the store |
+| `portfolio-app` | `cloudflare-deploy-token` | the narrow deploy token the sub-apps' CI deploys with | sent to GitHub as `CLOUDFLARE_API_TOKEN`; and, on this machine, the pre-prod commands that read, migrate, set a pre-prod Worker's secrets or roll back, the Workers step of both bootstraps (it asks whether each Worker exists and creates a missing one as a placeholder, which takes `Workers Scripts: Edit`, as every deploy does), and the `flags` commands. For an app with switches it also needs `Workers KV Storage: Edit`: the `flags` commands and `rollback --broken` write the store with it, and it deploys Workers that bind the store. `flags restore` also needs `Workers R2 Storage: Read`, to read the backup bucket |
 | `portfolio-app` | `preprod-checks-client-id`, `preprod-checks-client-secret` | the pre-prod service token's two values | written by `bootstrap-site --env preprod --apply`; sent to a repo's `preprod` environment as `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET` |
 
 The setup token's permissions, as the Cloudflare dashboard names them. Some reads name a missing
@@ -3527,11 +3594,12 @@ after fixing the token resumes safely, since every step only fills in what is mi
 |---|---|
 | Account · Access: Apps and Policies · Edit | every run: Access policies and apps (a `--public` run only reads the apps) |
 | Account · D1 · Edit | every `bootstrap` run: the D1 database |
-| Account · Workers R2 Storage · Edit | `--public` or `--env preprod`, when the clone binds an R2 bucket |
+| Account · Workers R2 Storage · Edit | `--public` or `--env preprod`, when the clone binds an R2 bucket; `bootstrap-site`, for the backup bucket and its rules |
 | Zone · Zone · Read, on the site's zone | `--public`: finding the zone id for the routes |
 | Zone · Workers Routes · Edit, on the site's zone | `--public`: listing, creating and replacing (deleting the old pair of) the route |
 | Account · Workers Scripts · Read | `--public`: checking the Worker is deployed before routing to it |
-| Account · Workers KV Storage · Edit | `bootstrap --flags-only`, and any `bootstrap` of a repo with a `flags.json`: finding and creating the app's switch store. Without it the plan shows a `✗` naming this permission and this token |
+| Account · Workers Scripts · Edit | `bootstrap-site`, and a `bootstrap` that creates a switch store once the backup Worker exists: uploading that Worker |
+| Account · Workers KV Storage · Edit | `bootstrap-site`, which lists the stores to back up; `bootstrap --flags-only`, and any `bootstrap` of a repo with a `flags.json`: finding and creating the app's switch store. Without it the plan shows a `✗` naming this permission and this token |
 | Account · Access: Service Tokens · Edit | `bootstrap-site --env preprod`: listing and creating the service token. A token that lacks it can pass the plan and be refused at `--apply`: see "Run for real, reported by the operator" under the pre-prod research notes |
 
 Create each once (the `-w` with no value makes `security` prompt for it, so it stays out of
@@ -4172,3 +4240,25 @@ two other ways that were weighed, and why not:
   "branch" }`. The calls that set it (`PUT …/environments/{env}`, `POST
   …/deployment-branch-policies`) are from the REST reference and were not run.
 - **The OpenFeature SDK in workerd**: see [The reader](#the-reader-an-openfeature-provider).
+
+## Research notes: the settings backup (read 2026-12-30; nothing run)
+
+From Cloudflare's documentation and public API schema. No call was made on the account.
+
+- A Worker invocation may make 1,000 operations to external services, a bulk Workers KV request
+  counting as one (Workers KV limits). The Workers limits page gives Workers Paid 10,000
+  subrequests by default and Free 50; the Worker keeps to 1,000, and would fail on Free with
+  more than about 50 keys.
+- A bucket lock prevents deletion and overwriting for its period and takes precedence over a
+  lifecycle rule (R2 bucket locks). Removing a lock rule takes the account-wide bucket
+  permission. **Not shown:** that a delete or overwrite through a Worker's binding is refused
+  like one through the API.
+- Lock ages are `maxAgeSeconds`, lifecycle ages `maxAge`, both in seconds (API schema;
+  wrangler's `r2 bucket lifecycle` multiplies days by 86,400).
+- The upload, the settings read and the schedules accept `Workers Scripts Write`.
+- The Worker's code ran once in `workerd` on the owner's machine (`wrangler@4.152.0 dev
+  --test-scheduled`, local key-value and bucket, no account): the scheduled handler wrote a
+  complete snapshot. That run is what showed an entry module may export only handlers and
+  functions.
+- Only a real run shows: that the calls are accepted as sent, that the timer fires, that the
+  snapshot is read back, and that the lock refuses a delete.

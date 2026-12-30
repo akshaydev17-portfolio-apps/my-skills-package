@@ -12,6 +12,7 @@ import { inspectHostAccess } from "../skills/portfolio-app/scripts/lib/check-acc
 import { applySite, formatSitePlan, planSite } from "../skills/portfolio-app/scripts/lib/site.mjs";
 import { main } from "../skills/portfolio-app/scripts/portfolio-app.mjs";
 import { ACCOUNT, DEPLOY_TOKEN, SETUP_TOKEN, config } from "./helpers.mjs";
+import { backupFetch } from "./backup-helpers.mjs";
 import { PREPROD_HOST, isWrite, preprodFetch, preprodRun, preprodWorld, serviceAuthPolicy, serviceToken } from "./preprod-helpers.mjs";
 
 const CLIENT_SECRET = "client-secret-value-not-for-output";
@@ -140,7 +141,7 @@ function writeConfig() {
 }
 
 async function cli(world, argv) {
-  const http = preprodFetch(world.site);
+  const http = backupFetch(world.site);
   const proc = preprodRun(world.local);
   const out = [];
   const code = await main(argv, { fetch: http.fetch, run: proc.run, log: (l) => out.push(l), error: (l) => out.push(l), env: {} });
